@@ -3107,6 +3107,109 @@ main:focus {
 .insp-val-num {
   font-variant-numeric: tabular-nums;
 }
+.insp-val-strategy {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.insp-strategy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-xs);
+  background: var(--strip);
+  color: var(--text-1);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  cursor: help;
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+.insp-strategy-chip.has-fallback {
+  border-color: var(--hairline-strong);
+}
+.insp-strategy-chip.is-failed {
+  border-color: color-mix(in srgb, var(--err) 28%, var(--hairline));
+  background: var(--err-wash);
+}
+.insp-strategy-chip.is-failed .insp-strategy-meta,
+.insp-strategy-chip.is-failed .insp-strategy-icon {
+  color: var(--text-2);
+}
+.insp-strategy-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-1);
+}
+.insp-strategy-tag.is-failed {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--err);
+}
+.insp-strategy-meta {
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.insp-strategy-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+}
+.strategy-tip {
+  display: grid;
+  gap: 6px;
+}
+.strategy-tip-head {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--text-3);
+}
+.strategy-tip-chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.strategy-tip-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.strategy-tip-arrow {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  user-select: none;
+}
+.strategy-tip-step {
+  padding: 1px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-box);
+  background: var(--strip);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.strategy-tip-step.is-final {
+  border-color: var(--hairline-strong);
+  color: var(--text-1);
+  font-weight: 600;
+}
+.strategy-tip-step.is-failed {
+  border-color: color-mix(in srgb, var(--err) 28%, var(--hairline));
+  background: var(--err-wash);
+  color: var(--err);
+  font-weight: 600;
+}
+.strategy-tip-note {
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  line-height: 1.5;
+}
 .insp-card-req {
   padding: 6px 14px;
   border-top: 1px solid var(--hairline);
@@ -8960,6 +9063,12 @@ mark.find-hit.is-active {
     background: var(--strip);
     color: var(--text-1);
   }
+  .insp-strategy-chip:hover {
+    border-color: var(--hairline-strong);
+  }
+  .insp-strategy-chip:hover .insp-strategy-icon {
+    color: var(--text-1);
+  }
 }
 
 /* ---------------------------------------------------------------- focus */
@@ -8983,6 +9092,7 @@ mark.find-hit.is-active {
 .opt-choice:focus-visible,
 .build-commit:focus-visible,
 .help-anchor:focus-visible,
+.insp-strategy-chip:focus-visible,
 .view-menu-btn:focus-visible,
 .toc-fab:focus-visible,
 .secret-toggle:focus-visible,

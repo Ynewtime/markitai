@@ -499,6 +499,24 @@ fn read_job(path: &Path) -> Value {
         }
         // No PDF among these: no page records where its text came from.
         assert_eq!(item["page_sources"], json!([]));
+        if let Some(strategy) = item.get("fetch_strategy") {
+            assert_eq!(item["kind"], "url", "{item}");
+            assert_ne!(item["status"], "error", "{item}");
+            assert!(strategy.as_str().is_some_and(|s| !s.is_empty()), "{item}");
+            item_keys.push("fetch_strategy");
+        }
+        if let Some(chain) = item.get("fetch_chain") {
+            assert_eq!(item["kind"], "url", "{item}");
+            let entries = chain.as_array().unwrap();
+            assert!(!entries.is_empty(), "{item}");
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| entry.as_str().is_some_and(|s| !s.is_empty())),
+                "{item}"
+            );
+            item_keys.push("fetch_chain");
+        }
         if let Some(diagnostics) = item.get("diagnostics") {
             item_keys.push("diagnostics");
             keys(diagnostics, &["last_attempt"]);

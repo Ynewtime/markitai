@@ -717,7 +717,11 @@ impl PythonPlan {
                 PythonExtras { descriptions },
             ))
         })();
-        result.map_err(|error| ConversionFailure { error, usage })
+        result.map_err(|error| ConversionFailure {
+            error,
+            usage,
+            fetch_chain: Vec::new(),
+        })
     }
 }
 

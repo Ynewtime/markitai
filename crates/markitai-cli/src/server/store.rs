@@ -1274,4 +1274,129 @@ mod recovery_tests {
         assert!(stage.exists());
         assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
     }
+
+    #[test]
+    fn meta_json_loads_without_fetch_strategy_fields_and_roundtrips_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("jobs");
+        create_private_dir(&root).unwrap();
+
+        // 1. Legacy v2 meta.json without fetch_strategy or fetch_chain loads cleanly.
+        let legacy_id = "111111111111";
+        let legacy_dir = root.join(legacy_id);
+        create_private_dir(&legacy_dir).unwrap();
+        let legacy_meta = json!({
+            "job_id": legacy_id,
+            "created_at": "2026-10-01T00:00:00.000Z",
+            "finished_at": "2026-10-01T00:00:02.000Z",
+            "status": "done",
+            "options": {"preset": "minimal"},
+            "dir_size_bytes": 0,
+            "version": FORMAT,
+            "items": [{
+                "item_id": "i1",
+                "name": "https://example.test/legacy",
+                "kind": "url",
+                "status": "done",
+                "error": null,
+                "output": "legacy.md",
+                "output_name": "legacy.md",
+                "duration_ms": 120,
+                "finished_at": "2026-10-01T00:00:02.000Z",
+                "cost_usd": 0.0,
+                "llm_enhanced": false,
+                "operation": "convert",
+                "skipped": false,
+                "skip_reason": null,
+                "retryable": true,
+                "warnings": []
+            }]
+        });
+        fs::write(
+            legacy_dir.join("meta.json"),
+            serde_json::to_vec_pretty(&legacy_meta).unwrap(),
+        )
+        .unwrap();
+
+        // 2. Round-trip persist + load with fetch_strategy and fetch_chain (and file item omission).
+        let current_id = "222222222222";
+        let current_dir = root.join(current_id);
+        create_private_dir(&current_dir).unwrap();
+        let mut url_item = Item::url(1, "https://example.test/post".into(), None);
+        url_item.status = "done".into();
+        url_item.output = Some("post.md".into());
+        url_item.fetch_strategy = Some("builtin_browser".into());
+        url_item.fetch_chain = vec![
+            "static".into(),
+            "playwright".into(),
+            "builtin_browser".into(),
+        ];
+        let mut file_item = Item::new(2, "notes.txt".into(), "file", None);
+        file_item.status = "done".into();
+        file_item.output = Some("notes.md".into());
+        let data = JobData {
+            id: current_id.into(),
+            created_at: "2026-10-01T00:00:00.000Z".into(),
+            finished_at: Some("2026-10-01T00:00:02.000Z".into()),
+            status: "done".into(),
+            persistence_error: None,
+            options: json!({}),
+            items: vec![url_item, file_item],
+            size: 0,
+            bases: HashMap::new(),
+            assets: HashMap::new(),
+            item_options: HashMap::new(),
+            transactions: Vec::new(),
+            label: None,
+            owner: None,
+        };
+        persist(&current_dir, &data).unwrap();
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(current_dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(persisted["items"][0]["fetch_strategy"], "builtin_browser");
+        assert_eq!(
+            persisted["items"][0]["fetch_chain"],
+            json!(["static", "playwright", "builtin_browser"])
+        );
+        assert!(persisted["items"][1].get("fetch_strategy").is_none());
+        assert!(persisted["items"][1].get("fetch_chain").is_none());
+
+        // 3. Malformed optional fetch_strategy / fetch_chain in meta.json are dropped safely.
+        let damaged_fields_id = "333333333333";
+        let damaged_dir = root.join(damaged_fields_id);
+        create_private_dir(&damaged_dir).unwrap();
+        let mut malformed_meta = legacy_meta.clone();
+        malformed_meta["job_id"] = json!(damaged_fields_id);
+        malformed_meta["items"][0]["fetch_strategy"] = json!(123);
+        malformed_meta["items"][0]["fetch_chain"] = json!(["static", 42, "", "playwright"]);
+        fs::write(
+            damaged_dir.join("meta.json"),
+            serde_json::to_vec_pretty(&malformed_meta).unwrap(),
+        )
+        .unwrap();
+
+        let known = Mutex::new(HashMap::new());
+        rehydrate(&root, &known).unwrap();
+        let registry = known.lock().unwrap();
+
+        let legacy = registry[legacy_id].data.lock().unwrap();
+        assert_eq!(legacy.items[0].fetch_strategy, None);
+        assert!(legacy.items[0].fetch_chain.is_empty());
+
+        let current = registry[current_id].data.lock().unwrap();
+        assert_eq!(
+            current.items[0].fetch_strategy.as_deref(),
+            Some("builtin_browser")
+        );
+        assert_eq!(
+            current.items[0].fetch_chain,
+            ["static", "playwright", "builtin_browser"]
+        );
+        assert_eq!(current.items[1].fetch_strategy, None);
+        assert!(current.items[1].fetch_chain.is_empty());
+
+        let sanitized = registry[damaged_fields_id].data.lock().unwrap();
+        assert_eq!(sanitized.items[0].fetch_strategy, None);
+        assert_eq!(sanitized.items[0].fetch_chain, ["static", "playwright"]);
+    }
 }

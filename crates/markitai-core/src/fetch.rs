@@ -737,6 +737,45 @@ impl FetchContent {
     }
 }
 
+/// Ordered trace of fetch strategies attempted during one URL fetch.
+#[derive(Default)]
+pub(super) struct Trace(std::cell::RefCell<Vec<String>>);
+
+impl Trace {
+    pub(super) fn push(&self, step: &str) {
+        let mut chain = self.0.borrow_mut();
+        if chain.last().map(String::as_str) != Some(step) {
+            chain.push(step.to_owned());
+        }
+    }
+
+    pub(super) fn replace_last_if(&self, expected: &str, replacement: &str) {
+        let mut chain = self.0.borrow_mut();
+        if chain.last().map(String::as_str) == Some(expected) {
+            let len = chain.len();
+            if len >= 2 && chain[len - 2] == replacement {
+                chain.pop();
+            } else {
+                chain[len - 1] = replacement.to_owned();
+            }
+        } else if chain.is_empty() {
+            chain.push(replacement.to_owned());
+        }
+    }
+
+    pub(super) fn into_vec(self) -> Vec<String> {
+        self.0.into_inner()
+    }
+}
+
+fn browser_step(cfg: &Value) -> &'static str {
+    if browser::attach::attach_mode(cfg) == browser::attach::AttachMode::Always {
+        "attach"
+    } else {
+        "playwright"
+    }
+}
+
 pub(crate) struct FetchOutcome {
     pub content: FetchContent,
     /// Mail downloads that must stay byte-for-byte intact during asset preparation.
@@ -757,6 +796,8 @@ pub(crate) struct FetchOutcome {
     /// Whether this outcome was read through an authenticated live browser session
     /// (must never trigger anonymous post-processing requests such as t.co expansion).
     pub authenticated: bool,
+    /// Ordered fetch strategies attempted to produce this outcome.
+    pub strategy_chain: Vec<String>,
 }
 
 /// The largest page HTML an outcome keeps for a caller's snapshot.
@@ -796,6 +837,7 @@ fn fetch_with_context(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_with_runtime(
     source: &str,
     cfg: &Value,
@@ -805,9 +847,34 @@ pub(crate) fn fetch_with_runtime(
     public_only: bool,
     remote_services_refused: bool,
 ) -> Result<FetchOutcome> {
+    let mut chain = Vec::new();
+    fetch_with_runtime_traced(
+        source,
+        cfg,
+        explicit_strategy,
+        output_available,
+        runtime,
+        public_only,
+        remote_services_refused,
+        &mut chain,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_with_runtime_traced(
+    source: &str,
+    cfg: &Value,
+    explicit_strategy: Option<&str>,
+    output_available: bool,
+    runtime: Option<&crate::BrowserRuntime>,
+    public_only: bool,
+    remote_services_refused: bool,
+    out_chain: &mut Vec<String>,
+) -> Result<FetchOutcome> {
     let mut services = Services::production();
     services.refused = remote_services_refused;
-    fetch_with_services(
+    let trace = Trace::default();
+    let result = fetch_with_services_traced(
         source,
         cfg,
         explicit_strategy,
@@ -815,7 +882,14 @@ pub(crate) fn fetch_with_runtime(
         runtime,
         public_only,
         &services,
-    )
+        &trace,
+    );
+    let chain = trace.into_vec();
+    *out_chain = chain.clone();
+    result.map(|mut outcome| {
+        outcome.strategy_chain = chain;
+        outcome
+    })
 }
 
 /// Like [`fetch_with_runtime`] for on-demand Compare capture: always defers
@@ -878,13 +952,15 @@ fn local_after(
     services: &Services<'_>,
     strategy: &str,
     failure: Error,
+    trace: &Trace,
 ) -> Result<FetchOutcome> {
+    trace.push(strategy);
     let label = service_label(strategy);
     let mut local_cfg = cfg.clone();
     local_cfg["fetch"]["strategy"] = json!("auto");
     let mut local = services.clone();
     local.local_only = true;
-    match fetch_with_services(
+    match fetch_with_services_traced(
         source,
         &local_cfg,
         None,
@@ -892,6 +968,7 @@ fn local_after(
         runtime,
         public_only,
         &local,
+        trace,
     ) {
         Ok(mut outcome) => {
             outcome.content.warnings_mut().push(format!(
@@ -941,6 +1018,35 @@ fn fetch_with_services(
     public_only: bool,
     services: &Services<'_>,
 ) -> Result<FetchOutcome> {
+    let trace = Trace::default();
+    let result = fetch_with_services_traced(
+        source,
+        cfg,
+        explicit_strategy,
+        output_available,
+        runtime,
+        public_only,
+        services,
+        &trace,
+    );
+    let chain = trace.into_vec();
+    result.map(|mut outcome| {
+        outcome.strategy_chain = chain;
+        outcome
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_with_services_traced(
+    source: &str,
+    cfg: &Value,
+    explicit_strategy: Option<&str>,
+    output_available: bool,
+    runtime: Option<&crate::BrowserRuntime>,
+    public_only: bool,
+    services: &Services<'_>,
+    trace: &Trace,
+) -> Result<FetchOutcome> {
     let url = Url::parse(source).map_err(|_| Error::InvalidInput("Invalid URL".into()))?;
     if !["http", "https"].contains(&url.scheme()) || url.host_str().is_none() {
         return Err(Error::InvalidInput(
@@ -988,6 +1094,7 @@ fn fetch_with_services(
         runtime,
         public_only,
         services,
+        trace,
     );
     // Links X left as t.co shortlinks: their destinations. Never expand via
     // anonymous HEAD requests when the document came from an authenticated session,
@@ -1023,6 +1130,7 @@ fn fetch_strategies(
     runtime: Option<&crate::BrowserRuntime>,
     public_only: bool,
     services: &Services<'_>,
+    trace: &Trace,
 ) -> Result<FetchOutcome> {
     let strategy = cfg
         .pointer("/fetch/strategy")
@@ -1063,6 +1171,7 @@ fn fetch_strategies(
     {
         match spa_domains::take_hint(cfg, &url) {
             Ok(true) if capture => {
+                trace.push(browser_step(cfg));
                 learned_capture_result = Some(
                     fetch_browser(
                         source,
@@ -1082,6 +1191,7 @@ fn fetch_strategies(
                             runtime,
                             services,
                             error,
+                            trace,
                         )
                     }),
                 );
@@ -1095,28 +1205,38 @@ fn fetch_strategies(
         learned_result
     } else {
         match strategy {
-            "playwright" => fetch_browser(
-                source,
-                cfg,
-                capture,
-                output_available,
-                runtime,
-                Some(x_video_mirror),
-            ),
+            "playwright" => {
+                trace.push(browser_step(cfg));
+                fetch_browser(
+                    source,
+                    cfg,
+                    capture,
+                    output_available,
+                    runtime,
+                    Some(x_video_mirror),
+                )
+            }
             // A configured browser identity must not read an anonymous cache entry
             // or send an unauthenticated PDF probe before challenge authentication.
-            "auto" if browser::identity_configured(cfg) => fetch_browser(
-                source,
-                cfg,
-                capture,
-                output_available,
-                runtime,
-                Some(x_video_mirror),
-            ),
+            "auto" if browser::identity_configured(cfg) => {
+                trace.push(browser_step(cfg));
+                fetch_browser(
+                    source,
+                    cfg,
+                    capture,
+                    output_available,
+                    runtime,
+                    Some(x_video_mirror),
+                )
+            }
             "auto" if capture => match probe_pdf(source, &url, cfg, explicit_strategy, learn) {
-                Ok((Some(outcome), _)) => Ok(outcome),
+                Ok((Some(outcome), _)) => {
+                    trace.push("static");
+                    Ok(outcome)
+                }
                 Ok((None, needs_javascript)) => {
                     require_capture_output(cfg, output_available)?;
+                    trace.push("playwright");
                     fetch_browser_and_learn(
                         source,
                         &url,
@@ -1137,14 +1257,19 @@ fn fetch_strategies(
                             runtime,
                             services,
                             error,
+                            trace,
                         )
                     })
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    trace.push("static");
+                    Err(error)
+                }
             },
             "static" if capture => {
                 // Explicit static keeps its chosen text representation, even when
                 // Chromium is additionally needed for a rendered screenshot.
+                trace.push("static");
                 let mut outcome = match fetch_static(
                     source,
                     &url,
@@ -1152,9 +1277,11 @@ fn fetch_strategies(
                     explicit_strategy,
                     services.defer_pdf,
                     services.prefer_html,
+                    Some(trace),
                 ) {
                     Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
                         require_capture_output(cfg, output_available)?;
+                        trace.push(browser_step(cfg));
                         return fetch_browser(
                             source,
                             cfg,
@@ -1183,16 +1310,21 @@ fn fetch_strategies(
                 learn,
                 learned_route,
                 services,
+                trace,
             ),
-            "static" => fetch_static(
-                source,
-                &url,
-                cfg,
-                explicit_strategy,
-                services.defer_pdf,
-                services.prefer_html,
-            )
-            .map_err(static_javascript_error),
+            "static" => {
+                trace.push("static");
+                fetch_static(
+                    source,
+                    &url,
+                    cfg,
+                    explicit_strategy,
+                    services.defer_pdf,
+                    services.prefer_html,
+                    Some(trace),
+                )
+                .map_err(static_javascript_error)
+            }
             // serve refuses the option for a user token; this guards any other
             // way a remote strategy could reach its fetch.
             "defuddle" | "jina" | "cloudflare" if services.refused => {
@@ -1222,6 +1354,7 @@ fn fetch_strategies(
                         (services.public_dns)(&url)?;
                     }
                     services.gate.strategy(service.name());
+                    trace.push(service.name());
                     let document = remote::fetch(service, source, &url, cfg, services)
                         .map_err(|error| with_what_works(error, &url))?;
                     let mut outcome = remote::outcome(document);
@@ -1246,6 +1379,7 @@ fn fetch_strategies(
                             services,
                             strategy,
                             error,
+                            trace,
                         )
                     }
                     result => result,
@@ -1265,6 +1399,7 @@ fn fetch_strategies(
             browser::attach::AttachMode::Fallback => {
                 let inventory = browser::attach::inspect_live_browsers();
                 if let Some(endpoint) = inventory.live_browsers.into_iter().next() {
+                    trace.push("attach");
                     match fetch_attached_browser_endpoint(
                         &endpoint,
                         source,
@@ -1412,6 +1547,7 @@ fn auto_chain(
     learn: bool,
     learned_route: bool,
     services: &Services<'_>,
+    trace: &Trace,
 ) -> Result<FetchOutcome> {
     chain_after(
         source,
@@ -1425,6 +1561,7 @@ fn auto_chain(
         learned_route,
         services,
         None,
+        trace,
     )
 }
 
@@ -1443,7 +1580,8 @@ fn past_refusal(
     services: &Services<'_>,
     refusal: Error,
 ) -> Result<FetchOutcome> {
-    past_refusal_with_credentials(
+    let trace = Trace::default();
+    let result = past_refusal_with_credentials(
         source,
         url,
         false,
@@ -1452,7 +1590,13 @@ fn past_refusal(
         runtime,
         services,
         refusal,
-    )
+        &trace,
+    );
+    let chain = trace.into_vec();
+    result.map(|mut outcome| {
+        outcome.strategy_chain = chain;
+        outcome
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1465,6 +1609,7 @@ fn past_refusal_with_credentials(
     runtime: Option<&crate::BrowserRuntime>,
     services: &Services<'_>,
     refusal: Error,
+    trace: &Trace,
 ) -> Result<FetchOutcome> {
     if !matches!(&refusal, Error::Fetch(message) if sites::refusal_page(message))
         || browser::identity_configured(cfg)
@@ -1483,6 +1628,7 @@ fn past_refusal_with_credentials(
         false,
         services,
         Some(refusal),
+        trace,
     )
 }
 
@@ -1501,8 +1647,9 @@ fn chain_after(
     learned_route: bool,
     services: &Services<'_>,
     rendered: Option<Error>,
+    trace: &Trace,
 ) -> Result<FetchOutcome> {
-    chain_after_with_vxtwitter(
+    chain_after_with_vxtwitter_traced(
         source,
         url,
         input_credentialed,
@@ -1515,9 +1662,11 @@ fn chain_after(
         services,
         rendered,
         default_vxtwitter_api(),
+        trace,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn chain_after_with_vxtwitter(
     source: &str,
@@ -1532,6 +1681,45 @@ fn chain_after_with_vxtwitter(
     services: &Services<'_>,
     rendered: Option<Error>,
     vxtwitter_api: Option<&str>,
+) -> Result<FetchOutcome> {
+    let trace = Trace::default();
+    let result = chain_after_with_vxtwitter_traced(
+        source,
+        url,
+        input_credentialed,
+        cfg,
+        explicit_strategy,
+        output_available,
+        runtime,
+        learn,
+        learned_route,
+        services,
+        rendered,
+        vxtwitter_api,
+        &trace,
+    );
+    let chain = trace.into_vec();
+    result.map(|mut outcome| {
+        outcome.strategy_chain = chain;
+        outcome
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_after_with_vxtwitter_traced(
+    source: &str,
+    url: &Url,
+    input_credentialed: bool,
+    cfg: &Value,
+    explicit_strategy: Option<&str>,
+    output_available: bool,
+    runtime: Option<&crate::BrowserRuntime>,
+    learn: bool,
+    learned_route: bool,
+    services: &Services<'_>,
+    rendered: Option<Error>,
+    vxtwitter_api: Option<&str>,
+    trace: &Trace,
 ) -> Result<FetchOutcome> {
     let mut steps = auto_order(url, cfg, learned_route, services);
     // A user token's job: the remote readers are off for it.
@@ -1549,7 +1737,7 @@ fn chain_after_with_vxtwitter(
     // The target and consent are settled once, at the first remote step.
     let mut settled: Option<std::result::Result<(), Option<String>>> = None;
     let x_tombstone_tried = std::cell::Cell::new(false);
-    let result = chain::run(
+    let result = chain::run_traced(
         &steps,
         chain::Attempts {
             static_fetch: &mut || match fetch_static(
@@ -1559,6 +1747,7 @@ fn chain_after_with_vxtwitter(
                 explicit_strategy,
                 services.defer_pdf,
                 services.prefer_html,
+                Some(trace),
             ) {
                 Err(error)
                     if !x_tombstone_tried.get()
@@ -1572,6 +1761,7 @@ fn chain_after_with_vxtwitter(
                         cfg,
                         services,
                         &error,
+                        trace,
                     ) {
                         Some(outcome) => Ok(outcome),
                         None => Err(error),
@@ -1613,6 +1803,7 @@ fn chain_after_with_vxtwitter(
                             cfg,
                             services,
                             &error,
+                            trace,
                         ) {
                             Some(outcome) => Ok(outcome),
                             None => Err(error),
@@ -1660,6 +1851,7 @@ fn chain_after_with_vxtwitter(
             },
             what_works: sites::what_works(url),
         },
+        trace,
     );
     match result {
         // Said where it mattered: the local strategies did not get the page.
@@ -1768,7 +1960,7 @@ fn fetch_browser_response(
     cfg: &Value,
     capture: bool,
     runtime: Option<&crate::BrowserRuntime>,
-) -> Result<(browser::BrowserResponse, bool)> {
+) -> Result<(browser::BrowserResponse, bool, bool)> {
     if browser::attach::attach_mode(cfg) == browser::attach::AttachMode::Always {
         let response = browser::attach::fetch_attached(
             source,
@@ -1776,10 +1968,10 @@ fn fetch_browser_response(
             capture,
             runtime.is_some_and(|r| r.compare_screenshots),
         )?;
-        Ok((response, true))
+        Ok((response, true, true))
     } else {
         let response = browser::fetch_with_runtime(source, cfg, capture, runtime)?;
-        Ok((response, browser::identity_configured(cfg)))
+        Ok((response, browser::identity_configured(cfg), false))
     }
 }
 
@@ -1791,7 +1983,7 @@ fn attach_screenshot(
 ) -> Result<()> {
     match fetch_browser_response(source, cfg, true, runtime) {
         // A verification or error page is not the page: no screenshot of it.
-        Ok((browser::BrowserResponse::Page(page), _)) if browser_refusal(&page).is_some() => {
+        Ok((browser::BrowserResponse::Page(page), _, _)) if browser_refusal(&page).is_some() => {
             let refusal = browser_refusal(&page).expect("a refusal");
             if visual_only(cfg) {
                 return Err(Error::Fetch(refusal));
@@ -1805,8 +1997,8 @@ fn attach_screenshot(
             };
             outcome.content.warnings_mut().push(warning.into());
         }
-        Ok((browser::BrowserResponse::Page(page), used_attach)) => {
-            outcome.authenticated |= used_attach;
+        Ok((browser::BrowserResponse::Page(page), authenticated, _)) => {
+            outcome.authenticated |= authenticated;
             outcome.screenshots = page.screenshots;
             outcome.view = page.view;
             // The text came from elsewhere; the page this browser loaded
@@ -1820,10 +2012,10 @@ fn attach_screenshot(
             }
             outcome.content.warnings_mut().extend(page.warnings);
         }
-        Ok((browser::BrowserResponse::Pdf(_), _)) if visual_only(cfg) => {
+        Ok((browser::BrowserResponse::Pdf(_), _, _)) if visual_only(cfg) => {
             return Err(Error::Fetch("Browser received a PDF instead of the selected webpage; use the playwright strategy to convert that PDF".into()));
         }
-        Ok((browser::BrowserResponse::Pdf(_), _)) => outcome.content.warnings_mut().push(
+        Ok((browser::BrowserResponse::Pdf(_), _, _)) => outcome.content.warnings_mut().push(
             "Browser received a PDF instead of a webpage screenshot; retained the selected text representation.".into(),
         ),
         Err(error) if visual_only(cfg) => return Err(error),
@@ -1882,6 +2074,7 @@ fn fetch_attached_browser_endpoint(
         output_available,
         None,
         true,
+        true,
     )
 }
 
@@ -1893,14 +2086,16 @@ fn fetch_browser(
     runtime: Option<&crate::BrowserRuntime>,
     mirror: Option<XVideoMirror<'_>>,
 ) -> Result<FetchOutcome> {
-    let (response, authenticated) = fetch_browser_response(source, cfg, capture, runtime)
-        .map_err(|error| browser_failure(source, error))?;
+    let (response, authenticated, used_attach) =
+        fetch_browser_response(source, cfg, capture, runtime)
+            .map_err(|error| browser_failure(source, error))?;
     browser_response_outcome_inner(
         response,
         cfg,
         output_available,
         if authenticated { None } else { mirror },
         authenticated,
+        used_attach,
     )
 }
 
@@ -1910,7 +2105,7 @@ fn browser_response_outcome(
     cfg: &Value,
     output_available: bool,
 ) -> Result<FetchOutcome> {
-    browser_response_outcome_inner(response, cfg, output_available, None, false)
+    browser_response_outcome_inner(response, cfg, output_available, None, false, false)
 }
 
 fn browser_response_outcome_with_mirror(
@@ -1919,7 +2114,7 @@ fn browser_response_outcome_with_mirror(
     output_available: bool,
     mirror: Option<XVideoMirror<'_>>,
 ) -> Result<FetchOutcome> {
-    browser_response_outcome_inner(response, cfg, output_available, mirror, false)
+    browser_response_outcome_inner(response, cfg, output_available, mirror, false, false)
 }
 
 fn browser_response_outcome_inner(
@@ -1928,18 +2123,20 @@ fn browser_response_outcome_inner(
     output_available: bool,
     mirror: Option<XVideoMirror<'_>>,
     authenticated: bool,
+    used_attach: bool,
 ) -> Result<FetchOutcome> {
+    let strategy = if used_attach { "attach" } else { "playwright" };
     match response {
         browser::BrowserResponse::Page(page) => {
             require_capture_output(cfg, output_available)?;
-            browser_outcome_inner(page, cfg, mirror, authenticated)
+            browser_outcome_inner(page, cfg, mirror, authenticated, strategy)
         }
         browser::BrowserResponse::Pdf(pdf) => Ok(FetchOutcome {
             content: FetchContent::Pdf(DownloadedPdf {
                 bytes: pdf.bytes,
                 final_url: pdf.final_url,
                 warnings: pdf.warnings,
-                strategy: "playwright",
+                strategy,
             }),
             original_attachments: Default::default(),
             cache_hit: false,
@@ -1949,6 +2146,7 @@ fn browser_response_outcome_inner(
             pdf: None,
             view: None,
             authenticated,
+            strategy_chain: Vec::new(),
         }),
     }
 }
@@ -1968,7 +2166,7 @@ fn browser_refusal(page: &browser::BrowserPage) -> Option<String> {
 
 #[cfg(test)]
 fn browser_outcome(page: browser::BrowserPage, cfg: &Value) -> Result<FetchOutcome> {
-    browser_outcome_inner(page, cfg, None, false)
+    browser_outcome_inner(page, cfg, None, false, "playwright")
 }
 
 #[cfg(test)]
@@ -1977,7 +2175,7 @@ fn browser_outcome_with_mirror(
     cfg: &Value,
     mirror: Option<XVideoMirror<'_>>,
 ) -> Result<FetchOutcome> {
-    browser_outcome_inner(page, cfg, mirror, false)
+    browser_outcome_inner(page, cfg, mirror, false, "playwright")
 }
 
 fn browser_outcome_inner(
@@ -1985,6 +2183,7 @@ fn browser_outcome_inner(
     cfg: &Value,
     mirror: Option<XVideoMirror<'_>>,
     authenticated: bool,
+    strategy: &'static str,
 ) -> Result<FetchOutcome> {
     // Neither its copy nor its screenshot is kept.
     if let Some(message) = browser_refusal(&page) {
@@ -2064,10 +2263,8 @@ fn browser_outcome_inner(
     }
     document
         .metadata
-        .insert("fetch_strategy".into(), json!("playwright"));
-    document
-        .metadata
-        .insert("renderer".into(), json!("playwright"));
+        .insert("fetch_strategy".into(), json!(strategy));
+    document.metadata.insert("renderer".into(), json!(strategy));
     document.metadata.insert(
         "source_url".into(),
         json!(output::redact_url(&page.final_url)),
@@ -2086,6 +2283,7 @@ fn browser_outcome_inner(
         pdf: None,
         view: page.view,
         authenticated,
+        strategy_chain: Vec::new(),
     })
 }
 
@@ -2296,6 +2494,7 @@ fn try_x_tombstone_fallback_at(
     cfg: &Value,
     services: &Services<'_>,
     error: &Error,
+    trace: &Trace,
 ) -> Option<FetchOutcome> {
     let base_api = base_api?;
     if !matches!(error, Error::Fetch(message) if sites::is_x_login_refusal(message)) {
@@ -2304,6 +2503,7 @@ fn try_x_tombstone_fallback_at(
     if !x_tombstone_fallback_allowed(url, input_credentialed, cfg, services) {
         return None;
     }
+    trace.push("vxtwitter");
     fetch_x_vxtwitter_from(base_api, url, cfg).ok()
 }
 
@@ -2820,6 +3020,7 @@ fn fetch_static(
     explicit_strategy: Option<&str>,
     always_defer_pdf: bool,
     prefer_html: bool,
+    trace: Option<&Trace>,
 ) -> Result<FetchOutcome> {
     let defer = always_defer_pdf || defer_pdf(cfg);
     let accept = if prefer_html {
@@ -2846,6 +3047,9 @@ fn fetch_static(
                 && entry.last_modified.as_deref().is_none_or(str::is_empty) =>
         {
             // The store enforces TTL and updates access time on reads.
+            if let Some(trace) = trace {
+                trace.replace_last_if("static", &entry.strategy_used);
+            }
             let mut content = FetchContent::Document(cached_document(entry));
             cache_warning(&mut content, cache_unavailable);
             return Ok(FetchOutcome {
@@ -2858,6 +3062,7 @@ fn fetch_static(
                 pdf: None,
                 view: None,
                 authenticated: false,
+                strategy_chain: Vec::new(),
             });
         }
         entry => entry,
@@ -2880,6 +3085,9 @@ fn fetch_static(
                 if let Some(cache) = &cache {
                     cache_unavailable |= cache.touch(source, explicit_strategy).is_err();
                 }
+                if let Some(trace) = trace {
+                    trace.replace_last_if("static", &entry.strategy_used);
+                }
                 let mut content = FetchContent::Document(cached_document(entry));
                 cache_warning(&mut content, cache_unavailable);
                 return Ok(FetchOutcome {
@@ -2892,6 +3100,7 @@ fn fetch_static(
                     pdf: None,
                     view: None,
                     authenticated: false,
+                    strategy_chain: Vec::new(),
                 });
             }
             // A failed status, unreadable body or unusable extracted page takes
@@ -2980,6 +3189,7 @@ fn fetch_static(
         pdf: page.pdf,
         view: None,
         authenticated: false,
+        strategy_chain: Vec::new(),
     })
 }
 
@@ -3395,6 +3605,7 @@ fn probe_pdf(
             pdf: None,
             view: None,
             authenticated: false,
+            strategy_chain: Vec::new(),
         }),
         false,
     ))
@@ -5550,6 +5761,7 @@ mod cache_tests {
             doc.markdown
         );
         assert_eq!(doc.metadata["fetch_strategy"], "vxtwitter");
+        assert_eq!(outcome.strategy_chain, ["playwright", "vxtwitter"]);
         assert_eq!(doc.metadata["author"], "@foxshuo");
         assert_eq!(doc.metadata["author_name"], "阑夕");
         assert_eq!(doc.metadata["published"], "2026-12-08");
@@ -5622,6 +5834,10 @@ mod cache_tests {
         .unwrap();
         assert_eq!(outcome.document().markdown, "From defuddle fallback.");
         assert_eq!(outcome.document().metadata["fetch_strategy"], "defuddle");
+        assert_eq!(
+            outcome.strategy_chain,
+            ["playwright", "vxtwitter", "defuddle"]
+        );
         assert_eq!(mirror_down.requests().len(), 1);
         assert_eq!(defuddle_server.requests().len(), 1);
     }
@@ -6039,6 +6255,222 @@ mod cache_tests {
             doc.markdown
         );
         assert!(doc.markdown.contains("Reply body."), "{}", doc.markdown);
+    }
+
+    #[test]
+    fn fetch_and_convert_record_strategy_chains_for_success_cache_failure_attach_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config::defaults();
+        cfg["cache"]["global_dir"] = json!(dir.path().to_string_lossy().as_ref());
+        cfg["cache"]["enabled"] = json!(true);
+        cfg["fetch"]["remote_consent"] = json!("never");
+
+        // 1. Direct static hit and subsequent cache hit record ["static"].
+        let server = Server::new(vec![Reply::html(
+            "<html><body><article><h1>Cached Article</h1><p>Static content with enough words to pass extraction cleanly.</p></article></body></html>",
+        )]);
+        let url = server.url("/article");
+        let mut chain = Vec::new();
+        let first =
+            fetch_with_runtime_traced(&url, &cfg, None, true, None, false, false, &mut chain)
+                .unwrap();
+        assert!(!first.cache_hit);
+        assert_eq!(first.strategy_chain, ["static"]);
+        assert_eq!(chain, ["static"]);
+        assert_eq!(first.document().metadata["fetch_strategy"], "static");
+
+        let mut cached_chain = Vec::new();
+        let second = fetch_with_runtime_traced(
+            &url,
+            &cfg,
+            None,
+            true,
+            None,
+            false,
+            false,
+            &mut cached_chain,
+        )
+        .unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(second.strategy_chain, ["static"]);
+        assert_eq!(cached_chain, ["static"]);
+
+        // 2. Failed static fetch propagates ["static"] into ConversionFailure.fetch_chain.
+        let fail_server = Server::new(vec![Reply::text("not found").status(404)]);
+        let fail_url = fail_server.url("/missing");
+        let failure = crate::convert_with_context_detailed(
+            &fail_url,
+            crate::ConvertOptions {
+                config: Some(cfg.clone()),
+                ..Default::default()
+            },
+            crate::ConvertContext::default(),
+        )
+        .unwrap_err();
+        assert_eq!(failure.fetch_chain, ["static"]);
+
+        // 3. Explicit remote strategy failing over locally records ["jina", "static"].
+        let local_server = Server::new(vec![Reply::html(
+            "<html><body><article><h1>Local Fallback</h1><p>Read locally after chosen remote strategy was refused.</p></article></body></html>",
+        )]);
+        let local_url = local_server.url("/local-fallback");
+        let mut jina_cfg = cfg.clone();
+        jina_cfg["fetch"]["strategy"] = json!("jina");
+        jina_cfg["fetch"]["remote_consent"] = json!("never");
+        let remote_fixture = remote::Fixture::new(consent::Gate::new(None, None));
+        let mut services = remote_fixture.services("http://127.0.0.1:1");
+        services.local_fallback = true;
+        let outcome = fetch_with_services(
+            &local_url,
+            &jina_cfg,
+            Some("jina"),
+            true,
+            None,
+            false,
+            &services,
+        )
+        .unwrap();
+        assert_eq!(outcome.document().metadata["fetch_strategy"], "static");
+        assert_eq!(outcome.strategy_chain, ["jina", "static"]);
+
+        // 4. Live CDP attach browser outcomes report "attach" while headless reports "playwright".
+        let page = |url: &str| {
+            browser::BrowserPage {
+            html: "<html><body><article><h1>Browser Page</h1><p>Rendered text with plenty of words for extraction.</p></article></body></html>".into(),
+            final_url: url.into(),
+            title: "Browser Page".into(),
+            screenshots: Vec::new(),
+            warnings: Vec::new(),
+            view: None,
+            x_video_script: None,
+        }
+        };
+        let attached = browser_response_outcome_inner(
+            browser::BrowserResponse::Page(page("https://example.test/attached")),
+            &cfg,
+            true,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(attached.document().metadata["fetch_strategy"], "attach");
+        assert_eq!(attached.document().metadata["renderer"], "attach");
+        let headless = browser_response_outcome_inner(
+            browser::BrowserResponse::Page(page("https://example.test/headless")),
+            &cfg,
+            true,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(headless.document().metadata["fetch_strategy"], "playwright");
+        assert_eq!(headless.document().metadata["renderer"], "playwright");
+
+        // 5. Local file conversion leaves fetch_strategy None and fetch_chain empty.
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "Plain local text document.").unwrap();
+        let file_out = crate::convert_with_context_detailed(
+            file.to_str().unwrap(),
+            crate::ConvertOptions {
+                config: Some(cfg),
+                ..Default::default()
+            },
+            crate::ConvertContext::default(),
+        )
+        .unwrap();
+        assert_eq!(file_out.fetch_strategy(), None);
+        assert!(file_out.fetch_chain().is_empty());
+    }
+
+    #[test]
+    fn trace_replace_last_dedups_and_auto_capture_probe_pdf_avoids_false_static_step() {
+        // 1. Trace::replace_last_if avoids adjacent duplicates when a fallback hits a cached step.
+        let dedup = Trace::default();
+        dedup.push("jina");
+        dedup.push("static");
+        dedup.replace_last_if("static", "jina");
+        assert_eq!(dedup.into_vec(), ["jina"]);
+
+        let replaced = Trace::default();
+        replaced.push("static");
+        replaced.replace_last_if("static", "playwright");
+        assert_eq!(replaced.into_vec(), ["playwright"]);
+
+        let empty = Trace::default();
+        empty.replace_last_if("static", "static");
+        assert_eq!(empty.into_vec(), ["static"]);
+
+        let untouched = Trace::default();
+        untouched.push("static");
+        untouched.push("playwright");
+        untouched.replace_last_if("static", "jina");
+        assert_eq!(untouched.into_vec(), ["static", "playwright"]);
+
+        // 2. "auto" with screenshot capture on an HTML page does NOT record "static" for probe_pdf.
+        let dir = tempfile::tempdir().unwrap();
+        let mut capture_cfg = config::defaults();
+        capture_cfg["cache"]["global_dir"] = json!(dir.path().to_string_lossy().as_ref());
+        capture_cfg["cache"]["enabled"] = json!(false);
+        capture_cfg["screenshot"]["enabled"] = json!(true);
+        capture_cfg["fetch"]["remote_consent"] = json!("never");
+        capture_cfg["fetch"]["playwright"]["executable_path"] = json!(
+            dir.path()
+                .join("missing-browser")
+                .to_string_lossy()
+                .as_ref()
+        );
+
+        let html_server = Server::new(vec![Reply::html(
+            "<html><body><article><h1>Capture Page</h1><p>Page that will render with browser screenshots.</p></article></body></html>",
+        )]);
+        let mut html_chain = Vec::new();
+        let html_err = fetch_with_runtime_traced(
+            &html_server.url("/page"),
+            &capture_cfg,
+            None,
+            true,
+            None,
+            false,
+            false,
+            &mut html_chain,
+        );
+        assert!(html_err.is_err());
+        assert_eq!(html_chain, ["playwright"]);
+
+        // 3. "auto" with screenshot capture on a PDF URL records ["static"].
+        let pdf_server = Server::new(vec![Reply::bytes("application/pdf", b"%PDF-1.4\n%%EOF\n")]);
+        let mut pdf_chain = Vec::new();
+        let pdf_outcome = fetch_with_runtime_traced(
+            &pdf_server.url("/doc.pdf"),
+            &capture_cfg,
+            None,
+            true,
+            None,
+            false,
+            false,
+            &mut pdf_chain,
+        )
+        .unwrap();
+        assert_eq!(pdf_chain, ["static"]);
+        assert_eq!(pdf_outcome.strategy_chain, ["static"]);
+
+        // 4. "auto" with screenshot capture failing during probe_pdf records ["static"].
+        let fail_server = Server::new(vec![Reply::text("not found").status(404)]);
+        let mut fail_chain = Vec::new();
+        let fail_err = fetch_with_runtime_traced(
+            &fail_server.url("/gone"),
+            &capture_cfg,
+            None,
+            true,
+            None,
+            false,
+            false,
+            &mut fail_chain,
+        );
+        assert!(fail_err.is_err());
+        assert_eq!(fail_chain, ["static"]);
     }
 }
 

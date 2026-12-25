@@ -3781,6 +3781,7 @@ static void persist_apple_language(const char *locale_tag) {
         NSString *reqId = [args[0] isKindOfClass:[NSString class]] ? args[0] : @"";
         NSArray<NSString *> *domains = @[];
         NSString *openMode = @"in_app";
+        BOOL autoFallback = YES;
         BOOL useEphemeral = NO;
 #ifdef MARKITAI_E2E
         useEphemeral = _cfg.is_e2e;
@@ -3790,6 +3791,8 @@ static void persist_apple_language(const char *locale_tag) {
             if ([d isKindOfClass:[NSArray class]]) domains = (NSArray<NSString *> *)d;
             id m = self.ephemeralPrefs[@"openWebPageMode"];
             if ([m isKindOfClass:[NSString class]]) openMode = (NSString *)m;
+            id af = self.ephemeralPrefs[@"relayAutoFallback"];
+            if ([af isKindOfClass:[NSNumber class]]) autoFallback = [(NSNumber *)af boolValue];
         } else {
             NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
             id d = [ud arrayForKey:@"MarkitaiRelayDomains"];
@@ -3806,12 +3809,16 @@ static void persist_apple_language(const char *locale_tag) {
             if ([m isEqualToString:@"system"] || [m isEqualToString:@"in_app"]) {
                 openMode = m;
             }
+            if ([ud objectForKey:@"MarkitaiRelayAutoFallback"] != nil) {
+                autoFallback = [ud boolForKey:@"MarkitaiRelayAutoFallback"];
+            }
         }
         [self dispatchWebEvent:@"markitai:desktop-prefs-result" payload:@{
             @"requestId": reqId,
             @"ok": @YES,
             @"relayDomains": domains,
             @"openWebPageMode": openMode,
+            @"relayAutoFallback": @(autoFallback),
         }];
     } else if ([method isEqualToString:@"SetDesktopPref"] && args.count >= 2) {
         mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
@@ -3846,6 +3853,13 @@ static void persist_apple_language(const char *locale_tag) {
                 self.ephemeralPrefs[@"openWebPageMode"] = m;
             } else {
                 [[NSUserDefaults standardUserDefaults] setObject:m forKey:@"MarkitaiOpenWebPageMode"];
+            }
+        } else if ([prefKey isEqualToString:@"relayAutoFallback"] && [prefVal isKindOfClass:[NSNumber class]]) {
+            BOOL enabled = [(NSNumber *)prefVal boolValue];
+            if (useEphemeral) {
+                self.ephemeralPrefs[@"relayAutoFallback"] = @(enabled);
+            } else {
+                [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@"MarkitaiRelayAutoFallback"];
             }
         }
     } else if ([method isEqualToString:@"FocusWindow"]) {

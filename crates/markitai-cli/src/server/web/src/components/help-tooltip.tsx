@@ -32,6 +32,7 @@ export function HelpTooltip({
   text,
   items,
   lines,
+  content,
   disabled = false,
   children,
 }: {
@@ -39,6 +40,8 @@ export function HelpTooltip({
   items?: HelpItem[];
   /** Separate sentences shown as a list; `text` then is their plain form for assistive technology. */
   lines?: string[];
+  /** Optional custom declarative content for the visual bubble; `text` remains the accessible description. */
+  content?: ComponentChildren;
   /** A disabled control cannot take focus; the wrapper then takes it instead. */
   disabled?: boolean;
   /** Renders the control, given the id of its description. */
@@ -111,7 +114,9 @@ export function HelpTooltip({
               hideSoon();
             }}
           >
-            {lines?.length ? (
+            {content !== undefined ? (
+              content
+            ) : lines?.length ? (
               <ul class="help-lines">
                 {lines.map((line) => (
                   <li key={line}>{line}</li>
@@ -122,7 +127,7 @@ export function HelpTooltip({
             ) : (
               text
             )}
-            {items?.length ? (
+            {content === undefined && items?.length ? (
               <dl class="help-items">
                 {items.map((item) => (
                   <div key={item.label} class="help-item">

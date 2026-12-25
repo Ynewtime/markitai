@@ -664,6 +664,8 @@ mod tests {
         full.status = "done".into();
         full.models = vec!["m".into()];
         full.source_size = Some(5);
+        full.fetch_strategy = Some("playwright".into());
+        full.fetch_chain = vec!["static".into(), "playwright".into()];
         let priced = full.clone();
         let mut complete = job(vec![priced], Some("history could not be persisted".into()));
         complete

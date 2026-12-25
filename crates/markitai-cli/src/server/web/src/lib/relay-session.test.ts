@@ -8,14 +8,20 @@ import { sortSubmissions, type ConvJob, type Submission } from "./conversions.ts
 import type { SessionItem } from "./session.ts";
 import {
   addRelayDomains,
+  decideSilentCaptureAction,
   extractBaseDomain,
   hostMatchesDomain,
+  loadDesktopPrefs,
   matchesRelayDomain,
   normalizeDomainList,
+  readRelayAutoFallback,
   readRelayDomains,
+  RELAY_AUTO_FALLBACK_KEY,
   RELAY_DOMAINS_KEY,
   removeRelayDomain,
   shouldUseBrowserRetry,
+  silentRelayCapture,
+  writeRelayAutoFallback,
 } from "./relay-session.ts";
 
 test("extractBaseDomain normalizes URLs, leading dots, and common multipart TLDs", () => {
@@ -218,8 +224,10 @@ test("shouldUseBrowserRetry routes site-refusal or known-domain URLs while respe
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/@a/post" }, [], true), true);
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://www.bilibili.com/opus/123" }, ["bilibili.com"], false), true);
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://zh.wikipedia.org/wiki/Test" }, ["bilibili.com"], false), false);
-  // Explicit static strategy, files, local hosts, and redacted URLs stay off the browser fallback path.
+  // Explicit static strategy, files, local hosts, redacted URLs, and disabled auto-fallback stay off the browser path.
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/@a/post", options: { strategy: "static" } }, ["medium.com"], true), false);
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/@a/post" }, ["medium.com"], true, false), false);
+  assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://www.bilibili.com/opus/123" }, ["bilibili.com"], false, false), false);
   assert.equal(shouldUseBrowserRetry({ kind: "file", name: "notes.html" }, ["medium.com"], true), false);
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "http://127.0.0.1:8080/x" }, ["127.0.0.1"], true), false);
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/REDACTED" }, ["medium.com"], true), false);
@@ -253,4 +261,116 @@ test("R13-PSL: multi-tenant hosting suffixes stay strictly isolated across subdo
   assert.equal(hostMatchesDomain("b.github.io", "a.github.io"), false);
   assert.equal(matchesRelayDomain("https://b.github.io/post", ["a.github.io"]), false);
   assert.equal(matchesRelayDomain("https://sub.a.github.io/post", ["a.github.io"]), true);
+});
+
+test("relayAutoFallback defaults to true, persists to localStorage and native bridge, and hydrates via loadDesktopPrefs", async () => {
+  const store = new Map<string, string>();
+  const posted: Array<{ method: string; args: unknown[] }> = [];
+  const listeners = new Map<string, Set<(ev: unknown) => void>>();
+
+  const origStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const origWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+    },
+  });
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { documentElement: { dataset: { shell: "macos", relay: "1" } } },
+  });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      __mwPost: (method: string, args: unknown[]) => {
+        posted.push({ method, args });
+        if (method === "GetDesktopPrefs") {
+          const reqId = args[0];
+          const detail = { requestId: reqId, ok: true, relayDomains: ["medium.com"], openWebPageMode: "system", relayAutoFallback: false };
+          for (const fn of [...(listeners.get("markitai:desktop-prefs-result") ?? [])]) {
+            fn({ detail });
+          }
+        }
+      },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+      setTimeout,
+      clearTimeout,
+    },
+  });
+
+  try {
+    // Default when unset is true
+    assert.equal(readRelayAutoFallback(), true);
+
+    // Turning off writes localStorage and sends SetDesktopPref
+    assert.equal(writeRelayAutoFallback(false), false);
+    assert.equal(store.get(RELAY_AUTO_FALLBACK_KEY), "false");
+    assert.equal(readRelayAutoFallback(), false);
+    assert.deepEqual(posted[0], { method: "SetDesktopPref", args: ["relayAutoFallback", false] });
+
+    // Turning back on restores true
+    assert.equal(writeRelayAutoFallback(true), true);
+    assert.equal(store.get(RELAY_AUTO_FALLBACK_KEY), "true");
+    assert.equal(readRelayAutoFallback(), true);
+    assert.deepEqual(posted[1], { method: "SetDesktopPref", args: ["relayAutoFallback", true] });
+
+    // loadDesktopPrefs hydrates relayAutoFallback from native NSUserDefaults
+    const hydrated = await loadDesktopPrefs();
+    assert.equal(hydrated.ok, true);
+    assert.equal(hydrated.relayAutoFallback, false);
+    assert.equal(hydrated.openWebPageMode, "system");
+    assert.deepEqual(hydrated.relayDomains, ["medium.com"]);
+    assert.equal(store.get(RELAY_AUTO_FALLBACK_KEY), "false");
+
+    // Aborting an in-flight silentRelayCapture cancels the native capture immediately
+    const ac = new AbortController();
+    const pending = silentRelayCapture("https://medium.com/@author/post", ac.signal);
+    const startMsg = posted[posted.length - 1];
+    assert.equal(startMsg?.method, "SilentRelayCapture");
+    const reqId = startMsg?.args[0];
+    ac.abort();
+    const cancelled = await pending;
+    assert.equal(cancelled.ok, false);
+    assert.equal(cancelled.reason, "cancelled");
+    assert.deepEqual(posted[posted.length - 1], { method: "CancelSilentRelayCapture", args: [reqId] });
+  } finally {
+    if (origStorage) Object.defineProperty(globalThis, "localStorage", origStorage);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+    if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
+    else delete (globalThis as { document?: unknown }).document;
+    if (origWin) Object.defineProperty(globalThis, "window", origWin);
+    else delete (globalThis as { window?: unknown }).window;
+  }
+});
+
+test("decideSilentCaptureAction drops late auto-fallback captures if auto-fallback was disabled mid-flight", () => {
+  const htmlRes = { ok: true, url: "https://medium.com/@a/p", title: "Post", html: "<html><body>ok</body></html>" };
+  const verifyRes = { ok: false, url: "https://medium.com/@a/p", reason: "verification_required" };
+
+  // Auto-fallback turned off mid-flight: must drop both HTML retry and verify-pane handoff.
+  assert.equal(decideSilentCaptureAction(htmlRes, { isAuto: true, autoFallbackEnabled: false }), "fallback");
+  assert.equal(decideSilentCaptureAction(verifyRes, { isAuto: true, autoFallbackEnabled: false }), "fallback");
+
+  // Auto-fallback still enabled: proceeds normally.
+  assert.equal(decideSilentCaptureAction(htmlRes, { isAuto: true, autoFallbackEnabled: true }), "retry_html");
+  assert.equal(decideSilentCaptureAction(verifyRes, { isAuto: true, autoFallbackEnabled: true }), "open_verify");
+
+  // Explicit non-auto capture continues regardless of auto-fallback setting.
+  assert.equal(decideSilentCaptureAction(htmlRes, { isAuto: false, autoFallbackEnabled: false }), "retry_html");
+  assert.equal(decideSilentCaptureAction(verifyRes, { isAuto: false, autoFallbackEnabled: false }), "open_verify");
 });

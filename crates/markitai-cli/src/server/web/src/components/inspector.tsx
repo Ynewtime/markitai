@@ -31,9 +31,11 @@ import { cachedExcerpt, loadExcerpt, resultKey, sourceStart } from "../lib/resul
 import { canRetry, isPreviewable, type SessionItem } from "../lib/session.ts";
 import type { MenuDanger } from "./action-menu.tsx";
 import { FileName } from "./file-name.tsx";
+import { HelpTooltip } from "./help-tooltip.tsx";
 import { Duration, type Glyph, glyphOf, StatusGlyph, statusWord, useElapsed } from "./item-bits.tsx";
 import type { IconName } from "./icon-paths.ts";
 import { Icon } from "./icons.tsx";
+import { resolveItemStrategy, strategyTooltipSummary } from "../lib/fetch-strategy.ts";
 import type { DownloadEntry } from "./pick-menu.tsx";
 import { Skeleton } from "./skeleton.tsx";
 
@@ -647,6 +649,13 @@ export function ItemInspector({
     shots > 0 ? t.screenshotsSaved(shots) : null,
   ].filter(Boolean);
   const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
+  const frontmatterStrategy = useMemo(() => {
+    if (item.kind !== "url" || item.status !== "done" || item.fetchStrategy || (item.fetchChain?.length ?? 0) > 0 || !result) return null;
+    const fm = parseFrontMatter(splitFrontmatter(result.markdown).frontmatter);
+    return fm?.fields.find(([key]) => key === "fetch_strategy")?.[1] ?? null;
+  }, [result, item.kind, item.status, item.fetchStrategy, item.fetchChain]);
+  const strategy = useMemo(() => resolveItemStrategy(item, frontmatterStrategy), [item.kind, item.status, item.fetchStrategy, item.fetchChain, frontmatterStrategy]);
+  const strategyTip = useMemo(() => (strategy ? strategyTooltipSummary(t, strategy) : null), [t, strategy]);
   const request = requestOf(ctx, { inputs: [item.name], options: item.options ?? job?.options, settings: item.settings ?? (item.options ? null : job?.settings), url: item.kind === "url", origin: job?.origin ?? "web" });
   const [requestOpen, toggleRequest] = useRequestOpen();
   const statusLabel = itemStatusLabel(t, item, glyph);
@@ -736,6 +745,53 @@ export function ItemInspector({
                 {item.sizeBytes !== null && <span class="fact-dim"> {fmtBytes(item.sizeBytes)}</span>}
               </dd>
             </div>
+            {strategy && strategyTip && (
+              <div class="insp-row">
+                <dt>{t.factStrategy}</dt>
+                <dd class="insp-val-strategy">
+                  <HelpTooltip
+                    text={strategyTip.srText}
+                    content={
+                      <div class="strategy-tip">
+                        <div class="strategy-tip-head">{strategyTip.heading}</div>
+                        <div class="strategy-tip-chain" aria-hidden="true">
+                          {strategy.chain.map((step, index) => {
+                            const isLast = index === strategy.chain.length - 1;
+                            const stepClass = isLast
+                              ? strategy.failed
+                                ? "strategy-tip-step is-failed"
+                                : "strategy-tip-step is-final"
+                              : "strategy-tip-step";
+                            return (
+                              <span key={`${index}-${step}`} class="strategy-tip-entry">
+                                {index > 0 && <span class="strategy-tip-arrow">→</span>}
+                                <code class={stepClass}>{step}</code>
+                              </span>
+                            );
+                          })}
+                        </div>
+                        <p class="strategy-tip-note">{strategyTip.note}</p>
+                      </div>
+                    }
+                  >
+                    {(describedBy) => (
+                      <button
+                        type="button"
+                        class={`insp-strategy-chip${strategy.hadFallback ? " has-fallback" : ""}${strategy.failed ? " is-failed" : ""}`}
+                        aria-describedby={describedBy}
+                      >
+                        <code class="insp-strategy-code">{strategy.finalStrategy}</code>
+                        {strategy.failed && <span class="insp-strategy-tag is-failed">{t.strategyAttemptFailed}</span>}
+                        {strategy.hadFallback && <span class="insp-strategy-meta">{t.strategySteps(strategy.chain.length)}</span>}
+                        <span class="insp-strategy-icon" aria-hidden="true">
+                          <Icon name="Info" size={12} />
+                        </span>
+                      </button>
+                    )}
+                  </HelpTooltip>
+                </dd>
+              </div>
+            )}
             {item.output && (
               <div class="insp-row">
                 <dt>{t.factOutput}</dt>

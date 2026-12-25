@@ -491,7 +491,11 @@ impl Plan {
             decoded.warnings.extend(warnings);
             Ok(decoded)
         })();
-        result.map_err(|error| ConversionFailure { error, usage })
+        result.map_err(|error| ConversionFailure {
+            error,
+            usage,
+            fetch_chain: Vec::new(),
+        })
     }
 
     /// The document's markers under the rules the request was written with.

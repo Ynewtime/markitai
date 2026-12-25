@@ -69,6 +69,8 @@ pub struct ConversionFailure {
     #[source]
     pub error: Error,
     pub usage: ConversionUsage,
+    /// Ordered fetch strategies attempted for a URL before failure; empty for non-URLs.
+    pub fetch_chain: Vec<String>,
 }
 
 impl From<Error> for ConversionFailure {
@@ -76,6 +78,7 @@ impl From<Error> for ConversionFailure {
         Self {
             error,
             usage: ConversionUsage::default(),
+            fetch_chain: Vec::new(),
         }
     }
 }
@@ -461,6 +464,8 @@ pub struct ConversionOutput {
     #[serde(skip)]
     pub(crate) fetch_strategy: Option<String>,
     #[serde(skip)]
+    pub(crate) fetch_chain: Vec<String>,
+    #[serde(skip)]
     pub(crate) no_model_succeeded: bool,
 }
 
@@ -508,5 +513,10 @@ impl ConversionOutput {
                 .get("fetch_strategy")
                 .and_then(Value::as_str)
         })
+    }
+
+    /// Ordered fetch strategies attempted for a URL; empty for non-URLs.
+    pub fn fetch_chain(&self) -> &[String] {
+        &self.fetch_chain
     }
 }

@@ -401,9 +401,10 @@ export function resetConfigPageDefaults(text: string): string | null {
 
 export function hasNonDefaultConfigPageSettings(
   text: string,
-  opts?: { openWebPageMode?: OpenWebPageMode; desktopRelay?: boolean },
+  opts?: { openWebPageMode?: OpenWebPageMode; relayAutoFallback?: boolean; desktopRelay?: boolean },
 ): boolean {
   if (opts?.desktopRelay && opts.openWebPageMode === "system") return true;
+  if (opts?.desktopRelay && opts.relayAutoFallback === false) return true;
   const update = readUpdateCheck(text);
   if (update !== true && update !== "invalid") return true;
   const retention = readRetentionDays(text);
@@ -434,6 +435,8 @@ export function ConfigSettings({
   onRelayDomainsChange,
   openWebPageMode = "in_app",
   onOpenWebPageModeChange,
+  relayAutoFallback = true,
+  onRelayAutoFallbackChange,
   onOpenCookieImport,
   describe,
   onSaved,
@@ -455,6 +458,9 @@ export function ConfigSettings({
   /** Where source links and Compare's "Open the page" open in macOS Desktop. */
   openWebPageMode?: OpenWebPageMode;
   onOpenWebPageModeChange?: (mode: OpenWebPageMode) => void;
+  /** Whether blocked URLs automatically fall back to the desktop built-in browser. */
+  relayAutoFallback?: boolean;
+  onRelayAutoFallbackChange?: (enabled: boolean) => void;
   onOpenCookieImport?: (domain?: string) => void;
   describe: (error: unknown) => { text: string; detail: string };
   onSaved: () => void;
@@ -1042,9 +1048,10 @@ export function ConfigSettings({
       !doc?.read_only &&
       hasNonDefaultConfigPageSettings(changed ? original : text, {
         openWebPageMode,
+        relayAutoFallback,
         desktopRelay,
       }),
-    [doc?.read_only, changed, original, text, openWebPageMode, desktopRelay],
+    [doc?.read_only, changed, original, text, openWebPageMode, relayAutoFallback, desktopRelay],
   );
 
   const handleResetDefaults = async (): Promise<boolean> => {
@@ -1072,6 +1079,9 @@ export function ConfigSettings({
       }
       if (desktopRelay && onOpenWebPageModeChange && openWebPageMode !== "in_app") {
         onOpenWebPageModeChange("in_app");
+      }
+      if (desktopRelay && onRelayAutoFallbackChange && !relayAutoFallback) {
+        onRelayAutoFallbackChange(true);
       }
       if (macAuthAck) {
         setMacAuthAck("");
@@ -1803,6 +1813,33 @@ export function ConfigSettings({
                           aria-checked={openWebPageMode === mode}
                           class={openWebPageMode === mode ? "is-on" : undefined}
                           onClick={() => onOpenWebPageModeChange(mode)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {onRelayAutoFallbackChange && (
+                  <div class="setting">
+                    <div class="setting-copy">
+                      <h3 id="config-relay-autofallback-label">{t.configRelayAutoFallbackTitle}</h3>
+                      <p>{t.configRelayAutoFallbackDesc}</p>
+                    </div>
+                    <div class="choice" role="radiogroup" aria-labelledby="config-relay-autofallback-label">
+                      {(
+                        [
+                          [true, t.configRelayAutoFallbackOn],
+                          [false, t.configRelayAutoFallbackOff],
+                        ] as const
+                      ).map(([enabled, label]) => (
+                        <button
+                          key={String(enabled)}
+                          type="button"
+                          role="radio"
+                          aria-checked={relayAutoFallback === enabled}
+                          class={relayAutoFallback === enabled ? "is-on" : undefined}
+                          onClick={() => relayAutoFallback !== enabled && onRelayAutoFallbackChange(enabled)}
                         >
                           {label}
                         </button>

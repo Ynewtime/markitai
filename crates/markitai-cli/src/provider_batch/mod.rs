@@ -596,6 +596,7 @@ fn collection_failure_records(store: &store::Store, message: &str) -> Vec<RunIte
                 Err(markitai_core::ConversionFailure {
                     error: markitai_core::Error::Conversion(message.into()),
                     usage,
+                    fetch_chain: Vec::new(),
                 })
             };
             let mut item_record = recorded(&task, index, Instant::now(), timestamp(), &result);
@@ -816,6 +817,7 @@ fn collect_ready_inner(
             process.map_err(|(_, message)| markitai_core::ConversionFailure {
                 error: markitai_core::Error::Conversion(message),
                 usage,
+                fetch_chain: Vec::new(),
             })
         };
         if provider_failed && cfg["llm"]["on_failure"] != "fail" {
@@ -874,6 +876,7 @@ fn collect_ready_inner(
             .map_err(|(_, message)| markitai_core::ConversionFailure {
                 error: markitai_core::Error::Conversion(message),
                 usage,
+                fetch_chain: Vec::new(),
             });
         }
         if let Err(error) = &result {

@@ -192,7 +192,15 @@ test("R25: Config reset restores all Config-page fields to defaults while preser
   assert.equal(parsed.custom_key, "keep-me");
   assert.equal(hasNonDefaultConfigPageSettings(reset!), false);
   assert.equal(hasNonDefaultConfigPageSettings(reset!, { desktopRelay: true, openWebPageMode: "system" }), true);
+  assert.equal(hasNonDefaultConfigPageSettings(reset!, { desktopRelay: true, relayAutoFallback: false }), true);
+  assert.equal(hasNonDefaultConfigPageSettings(reset!, { desktopRelay: true, relayAutoFallback: true }), false);
+  assert.equal(hasNonDefaultConfigPageSettings(reset!, { desktopRelay: false, relayAutoFallback: false }), false);
   assert.equal(resetConfigPageDefaults("{invalid json"), null);
+
+  const macApp = read("../../../../../../../desktop/native/macos/mw_macos_app.m");
+  assert.match(macApp, /MarkitaiRelayAutoFallback/);
+  assert.match(macApp, /@"relayAutoFallback": @\(autoFallback\)/);
+  assert.match(macApp, /prefKey isEqualToString:@"relayAutoFallback"/);
 
   assert.equal(RELAY_LIST_COLLAPSE_THRESHOLD, 3);
   const cfgSrc = read("../components/settings-config.tsx");

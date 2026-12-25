@@ -324,4 +324,27 @@ mod tests {
         assert_eq!(served["info"]["version"], markitai_core::VERSION);
         assert_eq!(served["paths"], parsed()["paths"]);
     }
+
+    #[test]
+    fn item_schema_documents_optional_fetch_strategy_and_chain() {
+        let document = parsed();
+        let item = &document["components"]["schemas"]["Item"];
+        let required: BTreeSet<&str> = item["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        let properties = item["properties"].as_object().unwrap();
+        assert!(properties.contains_key("fetch_strategy"));
+        assert!(properties.contains_key("fetch_chain"));
+        assert!(!required.contains("fetch_strategy"));
+        assert!(!required.contains("fetch_chain"));
+        assert_eq!(
+            properties["fetch_strategy"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+        assert_eq!(properties["fetch_chain"]["type"], "array");
+        assert_eq!(properties["fetch_chain"]["items"]["type"], "string");
+    }
 }

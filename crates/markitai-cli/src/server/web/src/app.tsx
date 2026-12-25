@@ -45,7 +45,7 @@ import { hasUnsaved } from "./lib/unsaved.ts";
 import { checkText, checkTitle, notesFor } from "./lib/update.ts";
 import { hasDesktopUpdateBridge, resolveDesktopUpdateEvent, triggerDesktopCheck, triggerDesktopInstall, triggerDesktopRestart } from "./lib/desktop-update.ts";
 import { focusDesktopWindow, isDesktopRelayAvailable, openDesktopRelay, packageCapturedHtml, parseCapturePayload } from "./lib/page-capture.ts";
-import { addRelayDomains, extractBaseDomain, loadDesktopPrefs, readOpenWebPageMode, readRelayDomains, shouldUseBrowserRetry, silentRelayCapture, writeOpenWebPageMode, type OpenWebPageMode } from "./lib/relay-session.ts";
+import { addRelayDomains, decideSilentCaptureAction, extractBaseDomain, loadDesktopPrefs, readOpenWebPageMode, readRelayAutoFallback, readRelayDomains, shouldUseBrowserRetry, silentRelayCapture, writeOpenWebPageMode, writeRelayAutoFallback, type OpenWebPageMode } from "./lib/relay-session.ts";
 import { dispatchSourcePageOpen } from "./lib/source-navigation.ts";
 import {
   classifyInPlaceTerminal,
@@ -480,6 +480,20 @@ export function App() {
     setOpenWebPageMode(mode);
     writeOpenWebPageMode(mode);
   }, []);
+  const [relayAutoFallback, setRelayAutoFallback] = useState<boolean>(readRelayAutoFallback);
+  const relayAutoFallbackRef = useRef(relayAutoFallback);
+  relayAutoFallbackRef.current = relayAutoFallback;
+  const updateRelayAutoFallback = useCallback((enabled: boolean) => {
+    const next = writeRelayAutoFallback(enabled);
+    relayAutoFallbackRef.current = next;
+    setRelayAutoFallback(next);
+    if (!next) {
+      autoFallbackQueue.current = [];
+      autoFallbackAbort.current?.abort();
+      autoFallbackAbort.current = null;
+      dismiss("relay-capture");
+    }
+  }, [dismiss]);
   useEffect(() => {
     if (!isDesktopRelayAvailable()) return;
     let active = true;
@@ -487,11 +501,19 @@ export function App() {
       if (!active || !prefs.ok) return;
       setRelayDomains(prefs.relayDomains);
       setOpenWebPageMode(prefs.openWebPageMode);
+      relayAutoFallbackRef.current = prefs.relayAutoFallback;
+      setRelayAutoFallback(prefs.relayAutoFallback);
+      if (!prefs.relayAutoFallback) {
+        autoFallbackQueue.current = [];
+        autoFallbackAbort.current?.abort();
+        autoFallbackAbort.current = null;
+        dismiss("relay-capture");
+      }
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [dismiss]);
   const [cookieImport, setCookieImport] = useState<{ domain?: string } | null>(null);
   const capsRef = useRef(caps);
   capsRef.current = caps;
@@ -501,7 +523,12 @@ export function App() {
   const seenAutoFallback = useRef<Set<string>>(new Set());
   const autoFallbackInitialized = useRef(false);
   const autoFallbackQueue = useRef<SessionItem[]>([]);
+  const autoFallbackAbort = useRef<AbortController | null>(null);
   const drainingAutoFallback = useRef(false);
+  useEffect(() => () => {
+    autoFallbackAbort.current?.abort();
+    autoFallbackAbort.current = null;
+  }, []);
   const retryWithCapturedHtmlRef = useRef<
     (item: SessionItem, packed: NonNullable<ReturnType<typeof packageCapturedHtml>>, nextOptions?: JobOptions, alreadyAuthorized?: boolean) => Promise<boolean>
   >(async () => false);
@@ -1060,6 +1087,7 @@ export function App() {
       nextOptions: JobOptions,
       { openOnVerify, isAuto, alreadyAuthorized }: { openOnVerify: boolean; isAuto: boolean; alreadyAuthorized?: boolean },
     ): Promise<"captured" | "verify" | "failed" | "fallback"> => {
+      if (isAuto && !relayAutoFallbackRef.current) return "fallback";
       const domain = extractBaseDomain(item.name) ?? item.name;
       const words = dicts[localeRef.current];
       note({
@@ -1069,9 +1097,17 @@ export function App() {
         line: true,
         text: isAuto ? words.relayAutoFallbackToast(domain) : words.relaySessionCapturingToast(domain),
       });
-      const res = await silentRelayCapture(item.name);
-      dismiss("relay-capture");
-      if (res.ok && res.html) {
+      const ac = isAuto ? new AbortController() : null;
+      if (ac) autoFallbackAbort.current = ac;
+      let res;
+      try {
+        res = await silentRelayCapture(item.name, ac?.signal);
+      } finally {
+        if (ac && autoFallbackAbort.current === ac) autoFallbackAbort.current = null;
+        dismiss("relay-capture");
+      }
+      const action = decideSilentCaptureAction(res, { isAuto, autoFallbackEnabled: relayAutoFallbackRef.current });
+      if (action === "retry_html" && res.html) {
         const packed = packageCapturedHtml(res.html, res.url, res.title);
         if (packed) {
           setRelayDomains(addRelayDomains([domain]));
@@ -1079,7 +1115,7 @@ export function App() {
           return accepted ? "captured" : "failed";
         }
       }
-      if (!res.ok && res.reason === "verification_required") {
+      if (action === "open_verify") {
         // Hand off immediately to the visible right-side browser bound to an explicit
         // `operationId` without firing a premature global verification warning toast:
         // the visible pane itself displays either the loaded article or any challenge.
@@ -1100,6 +1136,10 @@ export function App() {
     try {
       let openedVerify = document.documentElement.hasAttribute("data-relay-open");
       while (autoFallbackQueue.current.length > 0) {
+        if (!relayAutoFallbackRef.current) {
+          autoFallbackQueue.current = [];
+          break;
+        }
         const next = autoFallbackQueue.current.shift();
         if (!next) continue;
         const live = conversionsRef.current.items.find((candidate) => candidate.key === next.key);
@@ -1127,6 +1167,15 @@ export function App() {
       }
       return;
     }
+    if (!relayAutoFallback) {
+      autoFallbackQueue.current = [];
+      for (const item of conversions.items) {
+        if (item.status === "error") {
+          seenAutoFallback.current.add(`${item.key}@${item.finishedAt ?? ""}`);
+        }
+      }
+      return;
+    }
     let queued = false;
     for (const item of conversions.items) {
       if (item.status !== "error" || item.skipReason === "user_stopped") continue;
@@ -1136,12 +1185,12 @@ export function App() {
       if (capturedHtmlTriedKeys.current.has(item.key)) continue;
       const siteRefusal = isSiteRefusal({ error: item.error });
       if (!siteRefusal) continue;
-      if (!shouldUseBrowserRetry(item, relayDomainsRef.current, true)) continue;
+      if (!shouldUseBrowserRetry(item, relayDomainsRef.current, true, relayAutoFallbackRef.current)) continue;
       autoFallbackQueue.current.push(item);
       queued = true;
     }
     if (queued) void drainAutoFallback();
-  }, [conversions.loaded, conversions.items, drainAutoFallback]);
+  }, [conversions.loaded, conversions.items, relayAutoFallback, drainAutoFallback]);
 
   const retry = useCallback(
     async (item: SessionItem, override?: JobOptions) => {
@@ -1150,7 +1199,7 @@ export function App() {
       if (
         !override &&
         isDesktopRelayAvailable() &&
-        shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error }))
+        shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error }), relayAutoFallbackRef.current)
       ) {
         const outcome = await captureAndRetryItem(item, next, { openOnVerify: true, isAuto: false });
         if (outcome === "captured" || outcome === "verify" || outcome === "failed") return;
@@ -1248,7 +1297,7 @@ export function App() {
           cloudflare.authorizeBatch,
           (item) =>
             isDesktopRelayAvailable() &&
-            shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error })),
+            shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error }), relayAutoFallbackRef.current),
         );
         if (planned.cancelled) return;
 
@@ -1989,6 +2038,8 @@ export function App() {
               onRelayDomainsChange={setRelayDomains}
               openWebPageMode={openWebPageMode}
               onOpenWebPageModeChange={updateOpenWebPageMode}
+              relayAutoFallback={relayAutoFallback}
+              onRelayAutoFallbackChange={updateRelayAutoFallback}
               onOpenCookieImport={(domain) => setCookieImport({ domain })}
               updateCheck={
                 role !== "admin"

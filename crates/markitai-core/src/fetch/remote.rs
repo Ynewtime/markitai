@@ -400,6 +400,7 @@ pub(crate) fn outcome(document: Document) -> FetchOutcome {
         pdf: None,
         view: None,
         authenticated: false,
+        strategy_chain: Vec::new(),
     }
 }
 

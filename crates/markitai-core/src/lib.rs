@@ -463,6 +463,7 @@ fn convert_scoped(
     capture: Option<&mut page_capture::PageCapture>,
 ) -> DetailedResult<ConversionOutput> {
     let mut scope = None;
+    let mut fetch_chain = Vec::new();
     let result = convert_inner(
         source,
         options,
@@ -470,6 +471,7 @@ fn convert_scoped(
         context,
         publication,
         &mut scope,
+        &mut fetch_chain,
         None,
         capture,
     );
@@ -479,6 +481,7 @@ fn convert_scoped(
             .as_ref()
             .map(llm::DocumentScope::usage)
             .unwrap_or_default(),
+        fetch_chain,
     })
 }
 
@@ -490,6 +493,7 @@ fn convert_inner(
     context: ConvertContext<'_>,
     publication: Option<&dyn output::Publication>,
     document_scope: &mut Option<llm::DocumentScope>,
+    fetch_chain: &mut Vec<String>,
     mut prepared: Option<&mut output::PreparedOutput>,
     capture: Option<&mut page_capture::PageCapture>,
 ) -> Result<ConversionOutput> {
@@ -799,7 +803,7 @@ fn convert_inner(
         vision = images;
         document
     } else if is_url {
-        let fetched = fetch::fetch_with_runtime(
+        let fetched = fetch::fetch_with_runtime_traced(
             source,
             &cfg,
             context.explicit_fetch_strategy,
@@ -807,6 +811,7 @@ fn convert_inner(
             context.browser_runtime,
             context.public_only,
             context.remote_services_refused,
+            fetch_chain,
         )?;
         fetch_cache_hit = fetched.cache_hit;
         original_attachments = fetched.original_attachments;
@@ -1072,6 +1077,9 @@ fn convert_inner(
     let mut result = output::prepare(source, &name, &mut doc, &cfg);
     result.fetch_cache_hit = fetch_cache_hit;
     result.fetch_strategy = fetch_strategy;
+    if is_url {
+        result.fetch_chain = fetch_chain.clone();
+    }
     // `--text-only`: an image's or a PDF's recognised text is all that is
     // written (`output/text_only.rs`), so a PDF's pictures are not analysed.
     let text_only = config::enabled(&cfg, "/output/text_only") && (image_input || pdf_input);
@@ -1711,6 +1719,7 @@ fn json_output_value(result: ConversionOutput) -> DetailedResult<Value> {
             "Conversion completed but its result could not be encoded as JSON; output files already written are retained".into(),
         ),
         usage: result.usage,
+        fetch_chain: result.fetch_chain,
     })
 }
 

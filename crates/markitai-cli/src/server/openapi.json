@@ -1648,7 +1648,9 @@
           "notices": { "type": "array", "items": { "$ref": "#/components/schemas/ItemNotice" }, "description": "v1.26. Each warning's stable code and the subjects it names, in the order of warnings; absent when there are none and from servers before v1.26 (read warnings then)" },
           "models": { "type": "array", "items": { "type": "string" }, "description": "The models whose requests produced the retained result, in name order; absent when none did" },
           "source_size": { "type": ["integer", "null"], "description": "Bytes of the uploaded original; absent for URLs and CLI records" },
-          "page_sources": { "type": "array", "items": { "$ref": "#/components/schemas/PageSource" }, "description": "A PDF's pages, each with where its text came from; empty for other items and for earlier records" }
+          "page_sources": { "type": "array", "items": { "$ref": "#/components/schemas/PageSource" }, "description": "A PDF's pages, each with where its text came from; empty for other items and for earlier records" },
+          "fetch_strategy": { "type": ["string", "null"], "description": "v1.35. Final winning fetch strategy for a URL item (e.g. static, playwright, attach, vxtwitter, defuddle, jina, cloudflare, builtin_browser); absent while queued or running, on failure, for non-URL items, and from older servers or histories" },
+          "fetch_chain": { "type": "array", "items": { "type": "string" }, "description": "v1.35. Ordered list of fetch strategies attempted for a URL item on both success and failure (for example [\"static\", \"playwright\"] or [\"static\", \"playwright\", \"builtin_browser\"]); absent for non-URL items and from older servers or histories" }
         }
       },
       "ItemNotice": {

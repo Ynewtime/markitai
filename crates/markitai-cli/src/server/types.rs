@@ -563,6 +563,22 @@ pub(super) struct Item {
     /// A saved entry of another shape is dropped.
     #[serde(default, deserialize_with = "page_sources")]
     pub page_sources: Vec<markitai_core::PageSource>,
+    /// Final winning fetch strategy for a URL item; absent while queued or
+    /// running, on failure, and for non-URL items.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_strategy"
+    )]
+    pub fetch_strategy: Option<String>,
+    /// Ordered list of fetch strategies attempted for a URL item (both on
+    /// success and failure); absent for non-URL items and older histories.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "strategy_chain"
+    )]
+    pub fetch_chain: Vec<String>,
     /// A URL item's address as submitted, when `name` shows it without the
     /// credentials it carries (userinfo, a secret parameter's value). Held in
     /// memory only: answers, events and the saved history carry `name`.
@@ -578,6 +594,35 @@ fn page_sources<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Vec<markitai_core::PageSource>, D::Error> {
     let value = Value::deserialize(deserializer)?;
     Ok(markitai_core::PageSource::list_from(&value))
+}
+fn valid_strategy_label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64 && !value.chars().any(char::is_control)
+}
+fn opt_strategy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .filter(|s| valid_strategy_label(s))
+        .map(str::to_owned))
+}
+fn strategy_chain<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| valid_strategy_label(s))
+                .take(32)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 fn convert_operation() -> String {
     "convert".into()
@@ -622,6 +667,8 @@ impl Item {
             models: Vec::new(),
             source_size: None,
             page_sources: Vec::new(),
+            fetch_strategy: None,
+            fetch_chain: Vec::new(),
             address: None,
             address_withheld: false,
         }

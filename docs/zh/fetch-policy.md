@@ -43,6 +43,8 @@ flowchart TD
 
 仅限本地的 URL 指私有地址、带凭据，或匹配 `local_only_patterns`、`NO_PROXY` 的 URL（[见下文](#remote-readers-and-local-only-urls)），它也优先于自定义顺序。
 
+每次转换 URL 时，markitai 都会按顺序记录实际尝试过的策略链（`fetch_chain`）以及最终胜出的策略（`fetch_strategy`：`static`、`playwright`、`attach`、`vxtwitter`、`defuddle`、`jina`、`cloudflare`，以及桌面端内置浏览器捕获重试的 `builtin_browser`）。这两项可选字段会写入 `markitai serve` 的 URL 条目与 CLI `--record-history` 历史归档（本地文件省略）；在工作台任务**详情**页中，默认展示最终策略，悬停、聚焦或轻点即可查看完整 `→` 回退链（含失败 URL 的已尝试策略链）。
+
 ### 默认顺序
 
 内置静态抓取器不用浏览器就能读取大多数文章，而且不把 URL 发给任何地方（`static` → 本机浏览器 → 按需开启的 `defuddle` → `jina` → `cloudflare`）：
@@ -158,7 +160,7 @@ markitai config set fetch.remote_consent always   # 1.x 默认就有的远程回
 | `session_ttl_seconds` | `600` | 持久会话保留时长（60–7200） |
 | `attach` | `"off"` | `"off"`、`"fallback"` 或 `"always"`：通过 `DevToolsActivePort`（`chrome://inspect/#remote-debugging`）直连正在运行的本机 Chrome/Edge/Brave/Arc，直接复用已登录会话与已打开标签页（无需导出 Cookie，也不会触发 macOS「App 管理」弹窗；在 macOS `Markitai.app` 中读取浏览器 `DevToolsActivePort` 需授予「完全磁盘访问权限」，版本更新后若系统设置中的开关仍显示开启，需先关闭再重新开启） |
 
-无头浏览器会话在两次运行之间不保留任何状态；相对地，`fetch.playwright.attach` 会复用你正在运行的浏览器配置，macOS 桌面端右侧嵌入式内置浏览器则使用独立持久化的 WebKit 会话（`WKWebsiteDataStore`），支持站点拒绝时自动回退内置浏览器并原地更新失败任务（`captured_html_retry`）、遇验证码时自动滑出右侧窗口完成一次人工验证，以及按「选 Profile → 选站点 → 导入」从本机 Chrome/Chromium 导入 Cookie 并在后续转换同站点网页时自动复用会话。无头浏览器使用的登录 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
+无头浏览器会话在两次运行之间不保留任何状态；相对地，`fetch.playwright.attach` 会复用你正在运行的浏览器配置（记录为 `fetch_strategy: "attach"`），macOS 桌面端右侧嵌入式内置浏览器则使用独立持久化的 WebKit 会话（`WKWebsiteDataStore`），支持站点拒绝时自动回退内置浏览器并原地更新失败任务（`captured_html_retry`，记录为 `fetch_strategy: "builtin_browser"`）、遇验证码时自动滑出右侧窗口完成一次人工验证，以及按「选 Profile → 选站点 → 导入」从本机 Chrome/Chromium 导入 Cookie 并在后续转换同站点网页时自动复用会话。内置浏览器自动回退默认**开启**，可在 macOS 桌面端**系统设置 → 配置 → 网页浏览器 → 内置浏览器自动回退**中关闭（关闭后停止站点拒访时的自动内置浏览器回退与普通单条/批量重试的内置浏览器路由，仅使用服务端策略，仍可随时手动**在内置浏览器提取**；**恢复默认**会重新开启）。无头浏览器使用的登录 cookie 写在 `fetch.playwright.cookies` 里（[配置](./configuration.md#browser-settings)）；网络代理规则见[代理](./configuration.md#proxies)。
 
 ## 静态抓取
 

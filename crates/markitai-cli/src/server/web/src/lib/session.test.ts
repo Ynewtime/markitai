@@ -194,3 +194,51 @@ test("snapshot and SSE item options keep per-item selections but never saved con
   const rows = reconcile([], "job", [payload("one", { options: selected }), payload("two", { options: { ...emptyOptions(), backend: "native" } })], 1000);
   assert.deepEqual(rows.map((item) => item.options?.backend), ["cloudflare", "native"]);
 });
+
+test("fetch_strategy and fetch_chain thread cleanly through seedItem, mergeItem, reconcile, and requeued", () => {
+  const initial = seedItem("job", { itemId: "u1", name: "https://example.com/a", kind: "url", sizeBytes: null });
+  assert.equal(initial.fetchStrategy, null);
+  assert.deepEqual(initial.fetchChain, []);
+
+  const done = mergeItem(
+    initial,
+    payload("u1", {
+      kind: "url",
+      name: "https://example.com/a",
+      fetch_strategy: "playwright",
+      fetch_chain: ["static", "  playwright  ", ""],
+    }),
+    1000,
+  );
+  assert.equal(done.fetchStrategy, "playwright");
+  assert.deepEqual(done.fetchChain, ["static", "playwright"]);
+
+  const failed = mergeItem(
+    initial,
+    payload("u1", {
+      kind: "url",
+      name: "https://example.com/a",
+      status: "error",
+      output: null,
+      error: "HTTP 403",
+      fetch_strategy: null,
+      fetch_chain: ["static", "playwright"],
+    }),
+    1500,
+  );
+  assert.equal(failed.fetchStrategy, null);
+  assert.deepEqual(failed.fetchChain, ["static", "playwright"]);
+
+  const queued = requeued(done, "retry");
+  assert.equal(queued.fetchStrategy, null);
+  assert.deepEqual(queued.fetchChain, []);
+
+  const reconciled = reconcile(
+    [done],
+    "job",
+    [payload("u1", { kind: "url", name: "https://example.com/a", fetch_strategy: "builtin_browser", fetch_chain: ["static", "playwright", "builtin_browser"] })],
+    2000,
+  );
+  assert.equal(reconciled[0]?.fetchStrategy, "builtin_browser");
+  assert.deepEqual(reconciled[0]?.fetchChain, ["static", "playwright", "builtin_browser"]);
+});

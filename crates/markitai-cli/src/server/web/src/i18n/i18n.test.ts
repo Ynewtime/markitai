@@ -606,3 +606,18 @@ test("sidebar Access item uses concise labels while keeping the Access page H1 e
   const shell = read("../components/shell.tsx", new URL(import.meta.url));
   assert.match(shell, /access: t\.navAccess/);
 });
+
+test("conversion strategy and built-in browser auto-fallback copy is localized in en, zh, and ja", () => {
+  assert.equal(en.factStrategy, "Strategy");
+  assert.equal(zh.factStrategy, "转换策略");
+  assert.equal(ja.factStrategy, "変換方式");
+  assert.equal(en.configRelayAutoFallbackTitle, "Built-in browser auto-fallback");
+  assert.equal(zh.configRelayAutoFallbackTitle, "内置浏览器自动回退");
+  assert.equal(ja.configRelayAutoFallbackTitle, "内蔵ブラウザーへの自動フォールバック");
+  for (const dict of [en, zh, ja]) {
+    assert.ok(!/[–—]/.test(dict.strategyChainDirectNote("Static")));
+    assert.ok(!/[–—]/.test(dict.strategyChainFallbackNote("Playwright", 1)));
+    assert.ok(!/[–—]/.test(dict.strategyChainFailedNote(2)));
+    assert.ok(!/[–—]/.test(dict.strategyChainNotRecorded("Static")));
+  }
+});

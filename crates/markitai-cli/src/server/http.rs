@@ -1762,6 +1762,218 @@ mod error_code_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_items_record_fetch_strategy_and_chain_across_convert_and_captured_retries() {
+        use std::io::{Read, Write};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (state, router) = service(temp.path());
+
+        let send_trusted = |method: &str, path: &str, ct: Option<&str>, body: String| {
+            let router = router.clone();
+            let mut req = HttpRequest::builder().method(method).uri(path);
+            if let Some(ct) = ct {
+                req = req.header("content-type", ct);
+            }
+            let mut req = req.body(Body::from(body)).unwrap();
+            req.extensions_mut()
+                .insert(crate::server::security::Trusted(true));
+            async move {
+                let response = router.oneshot(req).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+
+        // 1. Local file item omits both fetch_strategy and fetch_chain.
+        let (status, created_file) = send_trusted(
+            "POST",
+            "/api/jobs",
+            Some("multipart/form-data; boundary=edge"),
+            job_form("notes.txt", r#"{"preset":"minimal"}"#),
+        )
+        .await;
+        assert_eq!(status, 201, "{created_file}");
+        let file_done = settled(&router, created_file["job_id"].as_str().unwrap()).await;
+        assert_eq!(file_done["items"][0]["status"], "done");
+        assert!(file_done["items"][0].get("fetch_strategy").is_none());
+        assert!(file_done["items"][0].get("fetch_chain").is_none());
+
+        // 2. Live 127.0.0.1 HTTP URL succeeds with static strategy and ["static"] chain.
+        let ok_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = ok_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "<!doctype html><html><head><title>Local Article</title></head><body><article><h1>Local Article</h1><p>This article has enough static body text for markitai extraction.</p></article></body></html>";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        let ok_url = format!("http://127.0.0.1:{ok_port}/article");
+        let ok_form = format!(
+            "--edge\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n[\"{ok_url}\"]\r\n--edge\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"minimal\",\"no_cache\":true}}\r\n--edge--\r\n"
+        );
+        let (status, created_ok) = send_trusted(
+            "POST",
+            "/api/jobs",
+            Some("multipart/form-data; boundary=edge"),
+            ok_form,
+        )
+        .await;
+        assert_eq!(status, 201, "{created_ok}");
+        let ok_job = created_ok["job_id"].as_str().unwrap().to_owned();
+        let ok_done = settled(&router, &ok_job).await;
+        ok_server.join().unwrap();
+        assert_eq!(ok_done["items"][0]["status"], "done", "{ok_done}");
+        assert_eq!(ok_done["items"][0]["fetch_strategy"], "static");
+        assert_eq!(ok_done["items"][0]["fetch_chain"], json!(["static"]));
+
+        // Retrying a previously done URL with a failing live retry restores prior strategy+chain.
+        let (retry_fail_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{ok_job}/items/i1/retry"),
+            Some("application/json"),
+            r#"{"operation":"retry","options":{"preset":"minimal","no_cache":true,"strategy":"static"}}"#.into(),
+        )
+        .await;
+        assert_eq!(retry_fail_status, 202);
+        let restored = settled(&router, &ok_job).await;
+        assert_eq!(restored["items"][0]["status"], "done", "{restored}");
+        assert!(restored["items"][0]["rerun_failure"].is_object());
+        assert_eq!(restored["items"][0]["fetch_strategy"], "static");
+        assert_eq!(restored["items"][0]["fetch_chain"], json!(["static"]));
+
+        // 3. Failed URL records fetch_chain without fetch_strategy, then captured_html appends
+        //    "builtin_browser" without duplicating when prior chain already ended with it.
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let dead_url = format!("http://127.0.0.1:{dead_port}/blocked");
+        let dead_form = format!(
+            "--edge\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n[\"{dead_url}\"]\r\n--edge\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"minimal\",\"no_cache\":true}}\r\n--edge--\r\n"
+        );
+        let (status, created_dead) = send_trusted(
+            "POST",
+            "/api/jobs",
+            Some("multipart/form-data; boundary=edge"),
+            dead_form,
+        )
+        .await;
+        assert_eq!(status, 201, "{created_dead}");
+        let dead_job = created_dead["job_id"].as_str().unwrap().to_owned();
+        let failed_snap = settled(&router, &dead_job).await;
+        assert_eq!(failed_snap["items"][0]["status"], "error", "{failed_snap}");
+        assert!(failed_snap["items"][0].get("fetch_strategy").is_none());
+        assert_eq!(failed_snap["items"][0]["fetch_chain"], json!(["static"]));
+
+        // Failed captured_html retry on a failed URL appends "builtin_browser" to failure chain.
+        let (empty_retry_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{dead_job}/items/i1/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": "<html><body></body></html>"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(empty_retry_status, 202);
+        let failed_again = settled(&router, &dead_job).await;
+        assert_eq!(
+            failed_again["items"][0]["status"], "error",
+            "{failed_again}"
+        );
+        assert!(failed_again["items"][0].get("fetch_strategy").is_none());
+        assert_eq!(
+            failed_again["items"][0]["fetch_chain"],
+            json!(["static", "builtin_browser"])
+        );
+
+        // Succeeding captured_html retry after an earlier failed captured_html retry does NOT
+        // double-append "builtin_browser".
+        let good_html = "<!doctype html><html><body><article><h1>Recovered</h1><p>Full article body captured by the built-in browser.</p></article></body></html>";
+        let (ok_retry_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{dead_job}/items/i1/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": good_html
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(ok_retry_status, 202);
+        let recovered = settled(&router, &dead_job).await;
+        assert_eq!(recovered["items"][0]["status"], "done", "{recovered}");
+        assert_eq!(recovered["items"][0]["fetch_strategy"], "builtin_browser");
+        assert_eq!(
+            recovered["items"][0]["fetch_chain"],
+            json!(["static", "builtin_browser"])
+        );
+
+        // Retrying an already-done URL with captured_html starts a fresh ["builtin_browser"] chain.
+        let (fresh_retry_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{dead_job}/items/i1/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": good_html
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(fresh_retry_status, 202);
+        let fresh = settled(&router, &dead_job).await;
+        assert_eq!(fresh["items"][0]["status"], "done", "{fresh}");
+        assert_eq!(fresh["items"][0]["fetch_strategy"], "builtin_browser");
+        assert_eq!(fresh["items"][0]["fetch_chain"], json!(["builtin_browser"]));
+
+        // Simulate a failed URL item with a multi-hop ["static", "playwright"] chain failing over
+        // to captured_html -> ["static", "playwright", "builtin_browser"].
+        {
+            let job = state.jobs.lock().unwrap().get(&dead_job).unwrap().clone();
+            let mut data = job.data.lock().unwrap();
+            data.items[0].status = "error".into();
+            data.items[0].fetch_strategy = None;
+            data.items[0].fetch_chain = vec!["static".into(), "playwright".into()];
+        }
+        let (chain_retry_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{dead_job}/items/i1/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": good_html
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(chain_retry_status, 202);
+        let multi = settled(&router, &dead_job).await;
+        assert_eq!(multi["items"][0]["status"], "done", "{multi}");
+        assert_eq!(multi["items"][0]["fetch_strategy"], "builtin_browser");
+        assert_eq!(
+            multi["items"][0]["fetch_chain"],
+            json!(["static", "playwright", "builtin_browser"])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stopped_and_shutdown_items_are_told_apart_by_code() {
         let temp = tempfile::tempdir().unwrap();
         let (state, router) = service(temp.path());

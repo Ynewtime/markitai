@@ -38,6 +38,9 @@ test("every key markitai writes has a label in each language; other keys stay as
 test("markitai's own values are shown by name, the URL option's names for fetch methods", () => {
   assert.equal(frontValue(zh, "fetch_strategy", "static"), "静态");
   assert.equal(frontValue(zh, "renderer", "playwright"), "Playwright");
+  assert.equal(frontValue(zh, "fetch_strategy", "builtin_browser"), "内置浏览器");
+  assert.equal(frontValue(en, "fetch_strategy", "attach"), "Signed-in local browser");
+  assert.equal(frontValue(ja, "fetch_strategy", "vxtwitter"), "X 公開ミラー");
   assert.equal(frontValue(zh, "content_profile", "social_post"), "社交帖子");
   assert.equal(frontValue(en, "content_profile", "social_post"), "Social post");
   assert.equal(frontValue(ja, "type", "Document"), "ドキュメント");

@@ -535,6 +535,14 @@ async fn convert_one(
                     Err(error) => unwritten = Some(super::documents::unwritten(error)),
                 }
             }
+            let fetch_strategy = (item.kind == "url")
+                .then(|| result.fetch_strategy().map(str::to_owned))
+                .flatten();
+            let fetch_chain = if item.kind == "url" {
+                result.fetch_chain().to_vec()
+            } else {
+                Vec::new()
+            };
             item.status = "done".into();
             item.skipped = result.skip_reason.is_some();
             item.skip_reason = result.skip_reason;
@@ -552,6 +560,8 @@ async fn convert_one(
             warnings.extend(unwritten);
             item.set_warnings(warnings);
             item.page_sources = result.page_sources;
+            item.fetch_strategy = fetch_strategy;
+            item.fetch_chain = fetch_chain;
             item.output = result
                 .llm_output_path
                 .or(result.output_path)
@@ -574,11 +584,23 @@ async fn convert_one(
             item.skipped = true;
             item.skip_reason = Some("image_only".into());
             item.error = Some("skipped (image_only)".into());
+            item.fetch_strategy = None;
+            item.fetch_chain = if item.kind == "url" {
+                failure.fetch_chain
+            } else {
+                Vec::new()
+            };
         }
         Ok(Err(failure)) => {
             item.status = "error".into();
             let message = failure.error.to_string();
             item.error_code = Some(failure.code().into());
+            item.fetch_strategy = None;
+            item.fetch_chain = if item.kind == "url" {
+                failure.fetch_chain
+            } else {
+                Vec::new()
+            };
             item.diagnostics =
                 AttemptDiagnostics::failed(Operation::Convert, message.clone(), failure.usage);
             item.error = Some(message);
@@ -587,6 +609,8 @@ async fn convert_one(
             item.status = "error".into();
             item.error = Some("internal conversion error".into());
             item.error_code = Some("internal_error".into());
+            item.fetch_strategy = None;
+            item.fetch_chain.clear();
         }
     }
     let id = item.item_id.clone();

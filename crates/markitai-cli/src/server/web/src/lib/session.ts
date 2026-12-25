@@ -62,6 +62,10 @@ export interface SessionItem {
   settings?: JobSettings | null;
   /** Models that produced the retained result (newer backends). */
   models: string[];
+  /** Final executed fetch strategy for a URL item (null when queued/running/failed or omitted). */
+  fetchStrategy?: string | null;
+  /** Ordered attempted fetch strategies for a URL item (e.g. ["static", "playwright"]). */
+  fetchChain?: string[];
   /** Upload size: reported by the backend, else known to this tab (files only). */
   sizeBytes: number | null;
   /** When this tab first saw the item running, for the live timer. */
@@ -110,6 +114,8 @@ export function seedItem(jobId: string, seed: Seed): SessionItem {
     warnings: [],
     noticeCodes: [],
     models: [],
+    fetchStrategy: null,
+    fetchChain: [],
     sizeBytes: seed.sizeBytes,
     startedAt: null,
   };
@@ -148,6 +154,10 @@ export function mergeItem(previous: SessionItem, payload: ItemPayload, now: numb
     warnings: payload.warnings ?? [],
     noticeCodes: noticeCodes(payload.notices, payload.warnings ?? []),
     models: Array.isArray(payload.models) ? payload.models.filter((model) => typeof model === "string") : previous.models,
+    fetchStrategy: typeof payload.fetch_strategy === "string" && payload.fetch_strategy.trim() ? payload.fetch_strategy.trim() : null,
+    fetchChain: Array.isArray(payload.fetch_chain)
+      ? payload.fetch_chain.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim())
+      : [],
     sizeBytes: typeof payload.source_size === "number" ? payload.source_size : previous.sizeBytes,
     startedAt,
   };
@@ -178,6 +188,8 @@ export function requeued(item: SessionItem, operation: "retry" | "enhance"): Ses
     warnings: [],
     noticeCodes: [],
     models: [],
+    fetchStrategy: null,
+    fetchChain: [],
     startedAt: null,
   };
 }

@@ -42,6 +42,7 @@ fn stub(markdown: &str) -> FetchOutcome {
         pdf: None,
         view: None,
         authenticated: false,
+        strategy_chain: Vec::new(),
     }
 }
 

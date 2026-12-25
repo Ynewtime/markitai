@@ -2,6 +2,7 @@
 // markitai's own keys and values in the interface's language and leaves out what another
 // row already says; the file itself keeps every key as written.
 import type { Dict } from "../i18n/index.ts";
+import { strategyDisplayName } from "./fetch-strategy.ts";
 import type { FrontMatter } from "./frontmatter.ts";
 
 export type FrontRow =
@@ -59,10 +60,7 @@ function shownFields(fields: [string, string][]): [string, string][] {
 /** markitai's own values by name: the fetch method and renderer as the URL option names them, the
  * other enumerations from the dictionary; anything else as written. */
 export function frontValue(t: Dict, key: string, value: string): string {
-  if (key === "fetch_strategy" || key === "renderer")
-    return (
-      ({ static: t.strategyStatic, playwright: t.strategyPlaywright, defuddle: t.strategyDefuddle, jina: t.strategyJina, cloudflare: t.strategyCloudflare }) as Record<string, string>
-    )[value] ?? value;
+  if (key === "fetch_strategy" || key === "renderer") return strategyDisplayName(t, value);
   if (key === "ocr_path") return ({ vision: "Apple Vision", paddle: "PP-OCR" } as Record<string, string>)[value] ?? t.frontValues(value) ?? value;
   if (["content_profile", "type", "numbers_value_mode", "ocr_used"].includes(key)) return t.frontValues(value) ?? value;
   return value;

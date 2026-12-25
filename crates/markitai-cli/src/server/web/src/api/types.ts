@@ -135,6 +135,10 @@ export interface ItemPayload {
   models?: string[];
   /** Bytes of the uploaded original; null for URLs or when unknown. */
   source_size?: number | null;
+  /** Final executed fetch strategy for a URL item; omitted for non-URLs, failures, or older servers. */
+  fetch_strategy?: string | null;
+  /** Ordered list of attempted fetch strategies for a URL item (present on both success and failure when recorded). */
+  fetch_chain?: string[];
   /** A PDF's pages, each with where its text came from; empty otherwise. Older servers omit it. */
   page_sources?: PageSource[];
 }

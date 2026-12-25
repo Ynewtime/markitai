@@ -12,6 +12,7 @@ import {
   rerunFailureSignature,
   type InPlaceRetryTracker,
 } from "./relay-protocol.ts";
+import { shouldUseBrowserRetry } from "./relay-session.ts";
 import type { RetryBatchEntry } from "./retry-batch.ts";
 import type { SessionItem } from "./session.ts";
 
@@ -186,6 +187,16 @@ test("R07: cancelling mixed retry batch authorization dispatches zero browser ca
   assert.equal(approvedPlan.serverEntries.length, 1);
   assert.equal(approvedPlan.browserEntries[0]?.item.key, itemBrowser.key);
   assert.equal(approvedPlan.serverEntries[0]?.options.remote_processing, "cloudflare");
+
+  // With built-in browser auto-fallback disabled, all retry entries stay on the server retry path.
+  const serverOnlyPlan = await planAuthorizedRetryBatch(
+    batch,
+    async (requests) => requests.map((req) => req.options),
+    (item) => shouldUseBrowserRetry(item, ["medium.com"], true, false),
+  );
+  assert.equal(serverOnlyPlan.cancelled, false);
+  assert.equal(serverOnlyPlan.browserEntries.length, 0);
+  assert.equal(serverOnlyPlan.serverEntries.length, 2);
 });
 
 test("R08 & R09: classifyInPlaceTerminal reports rerun_failure on preserved done items and finishes cleanly after SSE reconnect", () => {

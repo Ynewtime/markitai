@@ -11,6 +11,7 @@ import { isDesktopRelayAvailable, postDesktopMessage, sanitizeCaptureUrl } from 
 
 export const RELAY_DOMAINS_KEY = "markitai.relay.domains";
 export const OPEN_WEB_PAGE_MODE_KEY = "markitai.open_web_page_mode";
+export const RELAY_AUTO_FALLBACK_KEY = "markitai.relay.auto_fallback";
 
 export type OpenWebPageMode = "in_app" | "system";
 
@@ -94,6 +95,19 @@ export interface SilentCaptureResult {
   reason?: string;
 }
 
+/** Decide how to act on a completed silent built-in browser capture.
+ * If automatic fallback was turned off while an auto-triggered capture was in flight,
+ * strictly drop the late result so it neither submits `captured_html` nor opens the verify pane. */
+export function decideSilentCaptureAction(
+  res: SilentCaptureResult,
+  opts: { isAuto: boolean; autoFallbackEnabled: boolean },
+): "retry_html" | "open_verify" | "fallback" {
+  if (opts.isAuto && !opts.autoFallbackEnabled) return "fallback";
+  if (res.ok && res.html) return "retry_html";
+  if (!res.ok && res.reason === "verification_required") return "open_verify";
+  return "fallback";
+}
+
 /** Normalize a hostname or URL to its registrable base domain (mirrors native `mw_cookie_base_domain`). */
 export function extractBaseDomain(hostOrUrl: string): string | null {
   const trimmed = hostOrUrl.trim();
@@ -153,12 +167,15 @@ export function matchesRelayDomain(rawUrl: string, domains: readonly string[]): 
 }
 
 /** Whether a URL conversion item should route through the desktop built-in browser
- * (either because its domain already has a saved session or because direct fetching hit a site refusal). */
+ * (either because its domain already has a saved session or because direct fetching hit a site refusal).
+ * Returns false whenever automatic built-in browser fallback is disabled. */
 export function shouldUseBrowserRetry(
   item: { kind: string; name: string; options?: { strategy?: string | null } | null },
   relayDomains: readonly string[],
   siteRefusal: boolean,
+  autoFallback = true,
 ): boolean {
+  if (!autoFallback) return false;
   if (item.kind !== "url" || !item.name || item.name.includes("REDACTED")) return false;
   if (item.options?.strategy === "static") return false;
   const clean = sanitizeCaptureUrl(item.name);
@@ -236,19 +253,54 @@ export function writeOpenWebPageMode(mode: OpenWebPageMode): OpenWebPageMode {
   return clean;
 }
 
+export function readRelayAutoFallback(): boolean {
+  try {
+    const raw = localStorage.getItem(RELAY_AUTO_FALLBACK_KEY);
+    if (raw === "false" || raw === "0") return false;
+    if (raw === "true" || raw === "1") return true;
+  } catch {
+    /* ignore */
+  }
+  return true;
+}
+
+export function writeRelayAutoFallback(enabled: boolean): boolean {
+  const clean = enabled !== false;
+  try {
+    localStorage.setItem(RELAY_AUTO_FALLBACK_KEY, clean ? "true" : "false");
+  } catch {
+    /* ignore */
+  }
+  if (isDesktopRelayAvailable()) {
+    postDesktopMessage("SetDesktopPref", ["relayAutoFallback", clean]);
+  }
+  return clean;
+}
+
 export interface DesktopPrefsResult {
   ok: boolean;
   relayDomains: string[];
   openWebPageMode: OpenWebPageMode;
+  relayAutoFallback: boolean;
 }
 
 /** Load durable desktop preferences persisted in native NSUserDefaults (survives localhost port changes). */
 export async function loadDesktopPrefs(): Promise<DesktopPrefsResult> {
   if (!isDesktopRelayAvailable()) {
-    return { ok: false, relayDomains: readRelayDomains(), openWebPageMode: readOpenWebPageMode() };
+    return {
+      ok: false,
+      relayDomains: readRelayDomains(),
+      openWebPageMode: readOpenWebPageMode(),
+      relayAutoFallback: readRelayAutoFallback(),
+    };
   }
   const id = nextRequestId("prefs");
-  const raw = await invokeNativeEvent<{ ok?: unknown; relayDomains?: unknown; openWebPageMode?: unknown }>(
+  const raw = await invokeNativeEvent<{
+    ok?: unknown;
+    relayDomains?: unknown;
+    openWebPageMode?: unknown;
+    relayAutoFallback?: unknown;
+  }>(
     "markitai:desktop-prefs-result",
     "GetDesktopPrefs",
     [],
@@ -257,7 +309,12 @@ export async function loadDesktopPrefs(): Promise<DesktopPrefsResult> {
     { ok: false },
   );
   if (raw.ok !== true) {
-    return { ok: false, relayDomains: readRelayDomains(), openWebPageMode: readOpenWebPageMode() };
+    return {
+      ok: false,
+      relayDomains: readRelayDomains(),
+      openWebPageMode: readOpenWebPageMode(),
+      relayAutoFallback: readRelayAutoFallback(),
+    };
   }
   const nativeDomains = Array.isArray(raw.relayDomains)
     ? normalizeDomainList(raw.relayDomains.filter((d): d is string => typeof d === "string"))
@@ -278,7 +335,14 @@ export async function loadDesktopPrefs(): Promise<DesktopPrefsResult> {
   } catch {
     /* ignore */
   }
-  return { ok: true, relayDomains: merged, openWebPageMode: mode };
+  const autoFallback =
+    typeof raw.relayAutoFallback === "boolean" ? raw.relayAutoFallback : readRelayAutoFallback();
+  try {
+    localStorage.setItem(RELAY_AUTO_FALLBACK_KEY, autoFallback ? "true" : "false");
+  } catch {
+    /* ignore */
+  }
+  return { ok: true, relayDomains: merged, openWebPageMode: mode, relayAutoFallback: autoFallback };
 }
 
 export function addRelayDomains(toAdd: readonly string[]): string[] {

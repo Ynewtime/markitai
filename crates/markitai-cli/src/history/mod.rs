@@ -356,6 +356,10 @@ struct Item<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<&'a crate::diagnostics::AttemptDiagnostics>,
     page_sources: &'a [markitai_core::PageSource],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fetch_strategy: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    fetch_chain: &'a [String],
     /// The URL carried credentials, which `name` leaves out: the server
     /// cannot fetch it again from the history.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -447,6 +451,14 @@ impl<'a> Item<'a> {
                 .filter(|warning| seen.insert(*warning))
                 .collect(),
             page_sources: &item.page_sources,
+            fetch_strategy: (item.kind == ItemKind::Url && item.status != ItemStatus::Failed)
+                .then_some(item.fetch_strategy.as_deref())
+                .flatten(),
+            fetch_chain: if item.kind == ItemKind::Url {
+                &item.fetch_chain
+            } else {
+                &[]
+            },
             // A URL item's report key is its address as given (and the
             // output name it asked for, after a space).
             address_withheld: item.kind == ItemKind::Url
@@ -641,6 +653,7 @@ mod tests {
             llm_cache_hit: false,
             fetch_cache_hit: false,
             fetch_strategy: None,
+            fetch_chain: Vec::new(),
             page_sources: Vec::new(),
         }
     }
@@ -1307,5 +1320,52 @@ mod tests {
         .unwrap();
         assert!(entry["pricing"].is_null());
         assert_eq!(entry["models"], json!([]));
+    }
+
+    #[test]
+    fn history_persists_fetch_strategy_and_chain_for_urls_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let out_url = root.join("output/article.md");
+        let out_file = root.join("output/notes.md");
+        put(&out_url, b"# Article\n");
+        put(&out_file, b"# Notes\n");
+
+        let mut url_ok = record(0, "https://example.test/article", Some(out_url));
+        url_ok.kind = ItemKind::Url;
+        url_ok.display = "https://example.test/article".into();
+        url_ok.fetch_strategy = Some("playwright".into());
+        url_ok.fetch_chain = vec!["static".into(), "playwright".into()];
+
+        let mut url_err = record(1, "https://example.test/blocked", None);
+        url_err.kind = ItemKind::Url;
+        url_err.display = "https://example.test/blocked".into();
+        url_err.status = ItemStatus::Failed;
+        url_err.error = Some("HTTP 403".into());
+        url_err.fetch_strategy = None;
+        url_err.fetch_chain = vec!["static".into(), "playwright".into()];
+
+        let mut file_ok = record(2, "notes.txt", Some(out_file));
+        file_ok.fetch_strategy = Some("ignored".into());
+        file_ok.fetch_chain = vec!["ignored".into()];
+
+        let job = plan(root, RunMode::UrlList)
+            .publish(&[url_ok, url_err, file_ok])
+            .unwrap()
+            .unwrap();
+        let meta = metadata(&job);
+
+        assert_eq!(meta["items"][0]["fetch_strategy"], "playwright");
+        assert_eq!(
+            meta["items"][0]["fetch_chain"],
+            json!(["static", "playwright"])
+        );
+        assert!(meta["items"][1].get("fetch_strategy").is_none());
+        assert_eq!(
+            meta["items"][1]["fetch_chain"],
+            json!(["static", "playwright"])
+        );
+        assert!(meta["items"][2].get("fetch_strategy").is_none());
+        assert!(meta["items"][2].get("fetch_chain").is_none());
     }
 }
