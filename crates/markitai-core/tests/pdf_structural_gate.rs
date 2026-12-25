@@ -1120,6 +1120,12 @@ fn pdf_structural_extraction_scales_linearly() {
     assert!(doc_2n.markdown.contains("Section 12 Synthetic Metrics"));
 
     let (_, warm_n_cpu) = extract_pdf_path_with_deadline(&path_n, 1, deadline);
+    // On Windows, `GetThreadTimes` advances in 64 Hz (`15.625 ms`) ticks;
+    // targeting `65 ms` (`> 4` ticks) keeps calibrated `N` batches safely above
+    // both the 16 ms median check and the 20 ms Windows denominator floor.
+    #[cfg(windows)]
+    let target_n = Duration::from_millis(65);
+    #[cfg(not(windows))]
     let target_n = Duration::from_millis(40);
     let iters = if warm_n_cpu >= target_n {
         1

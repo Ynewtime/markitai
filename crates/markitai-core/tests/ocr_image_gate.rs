@@ -19,6 +19,7 @@ use markitai_core::{
 };
 use serde_json::json;
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 fn offline_image_config(dir: &std::path::Path) -> serde_json::Value {
     json!({
@@ -465,7 +466,7 @@ fn gate_decompression_bombs_and_over_64mp_headers_rejected_before_allocation() {
 
     // 3. Extreme single-axis dimensions (`65_536 x 1` boundary, `64_000_000 x 1`
     // valid PNG/BMP, and `100_000 x 100_000` header) must fail cleanly on the
-    // dimension cap in <10 ms.
+    // dimension cap before allocating or decompressing pixel data.
     let png_dim_boundary =
         make_valid_zero_png(65_536, 1, png::ColorType::Grayscale, png::BitDepth::Eight);
     let png_64m_strip = make_valid_zero_png(
@@ -483,18 +484,21 @@ fn gate_decompression_bombs_and_over_64mp_headers_rejected_before_allocation() {
         ("bmp-64m-by-1", bmp_64m_strip.as_slice()),
         ("png-10gp", png_huge.as_slice()),
     ] {
-        let t0 = std::time::Instant::now();
-        let size_err = preview::image_size(bytes)
-            .expect_err(&format!(
-                "{label}: preview::image_size must reject extreme dim"
-            ))
-            .to_string();
-        let decode_err = preview::image_png(bytes, 400)
-            .expect_err(&format!(
-                "{label}: preview::image_png must reject extreme dim"
-            ))
-            .to_string();
-        let elapsed = t0.elapsed();
+        let wall_start = Instant::now();
+        let ((size_err, decode_err), cpu_elapsed) = crate::fixture_io::measure_thread_cpu(|| {
+            let size_err = preview::image_size(bytes)
+                .expect_err(&format!(
+                    "{label}: preview::image_size must reject extreme dim"
+                ))
+                .to_string();
+            let decode_err = preview::image_png(bytes, 400)
+                .expect_err(&format!(
+                    "{label}: preview::image_png must reject extreme dim"
+                ))
+                .to_string();
+            (size_err, decode_err)
+        });
+        let wall_elapsed = wall_start.elapsed();
         assert!(
             size_err.contains("dimension limit") && size_err.contains("65535"),
             "{label}: unexpected image_size error: {size_err}"
@@ -504,8 +508,12 @@ fn gate_decompression_bombs_and_over_64mp_headers_rejected_before_allocation() {
             "{label}: unexpected image_png error: {decode_err}"
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(10),
-            "{label}: rejection took {elapsed:?} (expected <10ms)"
+            cpu_elapsed < Duration::from_millis(250),
+            "{label}: rejection took {cpu_elapsed:?} thread CPU (wall {wall_elapsed:?}, expected <250ms CPU)"
+        );
+        assert!(
+            wall_elapsed < Duration::from_secs(2),
+            "{label}: rejection took {wall_elapsed:?} wall time (cpu {cpu_elapsed:?}, expected <2s)"
         );
     }
 
