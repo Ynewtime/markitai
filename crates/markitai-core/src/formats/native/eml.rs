@@ -649,19 +649,49 @@ fn message_head(
     (markdown, subject)
 }
 
-/// The reference's attachment label: its filename, else `attachment_N`
-/// counted from zero, with controls collapsed.
+/// Strip directory prefixes and path-traversal segments (`../`, `..\`, leading
+/// `/` or `\`, or multi-segment paths) from an attachment display label while
+/// collapsing control characters and whitespace.
+fn sanitize_display_name(raw: &str) -> String {
+    let cleaned = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let has_traversal_or_dir = cleaned.contains('/')
+        || cleaned.starts_with('\\')
+        || cleaned
+            .split(['/', '\\'])
+            .any(|seg| matches!(seg.trim(), ".." | "."))
+        || cleaned
+            .split('\\')
+            .filter(|seg| !seg.trim().is_empty())
+            .count()
+            > 1;
+    if has_traversal_or_dir {
+        cleaned
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty() && !matches!(*seg, "." | ".."))
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// The reference's attachment label: its sanitized leaf filename, else
+/// `attachment_N` counted from zero, with controls and traversal stripped.
 fn attachment_label(part: &MessagePart<'_>, position: usize) -> String {
     let label = part
         .attachment_name()
-        .map(|name| {
-            name.chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .map(sanitize_display_name)
         .filter(|name| !name.is_empty());
     label.unwrap_or_else(|| format!("attachment_{position}"))
 }
@@ -1796,6 +1826,60 @@ mod tests {
         assert!(
             doc.markdown
                 .contains("**Subject:** 【要確認】●普通自転車（ノーパンクタイヤ） 再予約通知 2023/11/29 12:00 - 13:00"),
+            "{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn attachment_display_labels_strip_path_traversal_and_directory_prefixes() {
+        let bytes = message(multipart(
+            "mixed",
+            "outer",
+            &[
+                part("Content-Type: text/plain", b"Body text."),
+                part(
+                    "Content-Type: text/plain\r\nContent-Disposition: attachment; filename=\"../../../etc/shadow-demo.txt\"",
+                    b"safe-1",
+                ),
+                part(
+                    "Content-Type: text/plain\r\nContent-Disposition: attachment; filename=\"..\\\\..\\\\Windows\\\\evil.txt\"",
+                    b"safe-2",
+                ),
+                part(
+                    "Content-Type: text/plain\r\nContent-Disposition: attachment; filename*=utf-8''..%5C..%5CWindows%5Cwin-evil.txt",
+                    b"safe-3",
+                ),
+                part(
+                    "Content-Type: text/plain\r\nContent-Disposition: attachment; filename=\"../../../\"",
+                    b"safe-4",
+                ),
+            ],
+        ));
+        let doc = extract(&bytes).unwrap();
+        assert!(!doc.markdown.contains("../"), "{}", doc.markdown);
+        assert!(!doc.markdown.contains("..\\"), "{}", doc.markdown);
+        assert!(
+            doc.markdown
+                .contains("- [shadow-demo.txt](.markitai/assets/email-1-shadow-demo.txt)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("- [evil.txt](.markitai/assets/email-2-evil.txt)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("- [win-evil.txt](.markitai/assets/email-3-win-evil.txt)"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("- [attachment_3](.markitai/assets/email-4-attachment.bin)"),
             "{}",
             doc.markdown
         );

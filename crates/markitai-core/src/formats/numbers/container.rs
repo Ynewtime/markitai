@@ -38,26 +38,116 @@ pub(super) fn open(bytes: &[u8]) -> Result<(iwork::Document, usize)> {
     }
     let mut zip = crate::opc::Zip::open(bytes, MAX_ENTRIES).map_err(error)?;
     let names = zip.names(MAX_PACKAGE as u64).map_err(error)?;
-    if names.iter().any(|name| name == ".iwpv2") {
+    let outer_entries = names.len();
+    let wrapper = strip_wrapper_prefix(&names).map(str::to_owned);
+    let logical_name = |raw: &str| {
+        wrapper
+            .as_deref()
+            .and_then(|prefix| raw.strip_prefix(prefix))
+            .unwrap_or(raw)
+            .to_owned()
+    };
+    if names.iter().any(|name| logical_name(name) == ".iwpv2") {
         return Err(crate::Error::Unsupported(
             "Encrypted Numbers documents are not supported".into(),
         ));
     }
     let mut entries = Vec::new();
+    let mut seen_names = HashSet::new();
     let mut budget = Budget::default();
-    for name in names.into_iter().filter(|name| !name.ends_with('/')) {
+    for raw_name in names.into_iter().filter(|name| !name.ends_with('/')) {
+        let name = logical_name(&raw_name);
+        if name.is_empty() {
+            continue;
+        }
         let data = zip
-            .read(&name, MAX_PART as u64)
+            .read(&raw_name, MAX_PART as u64)
             .map_err(error)?
             .ok_or_else(|| error("unreadable ZIP entry"))?;
-        let data = checked_entry(&name, data, &mut budget)?;
-        entries.push((name, data));
+        if name == "Index.zip" {
+            unpack_index_zip(
+                &data,
+                outer_entries,
+                &mut seen_names,
+                &mut entries,
+                &mut budget,
+            )?;
+        } else {
+            if !seen_names.insert(name.clone()) {
+                return Err(error("duplicate package entry name"));
+            }
+            let data = checked_entry(&name, data, &mut budget)?;
+            entries.push((name, data));
+        }
     }
     finish(entries, iwork::package::Form::SingleFile, budget)
 }
 
 pub(super) fn open_directory(path: &std::path::Path) -> Result<(iwork::Document, usize)> {
     directory::open(path)
+}
+
+/// Unwrap a single `<bundle>.numbers/` root folder when a macOS `.numbers`
+/// directory package was zipped directly instead of its contents.
+fn strip_wrapper_prefix(names: &[String]) -> Option<&str> {
+    let first = names.first()?;
+    let prefix = first.split('/').next()?;
+    if prefix.is_empty() || !prefix.to_ascii_lowercase().ends_with(".numbers") {
+        return None;
+    }
+    let with_slash = first.get(..prefix.len() + 1)?;
+    if !with_slash.ends_with('/') {
+        return None;
+    }
+    if names.iter().all(|name| {
+        name == with_slash || (name.starts_with(with_slash) && name.len() > with_slash.len())
+    }) {
+        Some(with_slash)
+    } else {
+        None
+    }
+}
+
+/// Unpack a single-level `Index.zip` containing `.iwa` streams under the same
+/// entry-count, decompressed-size, traversal, symlink, and IWA caps as the
+/// outer container. Nested `Index.zip` entries inside `Index.zip` are never
+/// unpacked recursively.
+fn unpack_index_zip(
+    data: &[u8],
+    outer_entries: usize,
+    seen_names: &mut HashSet<String>,
+    entries: &mut Vec<(String, Vec<u8>)>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let remaining_entries = MAX_ENTRIES.saturating_sub(outer_entries);
+    let mut inner = crate::opc::Zip::open(data, remaining_entries).map_err(error)?;
+    let remaining_bytes = MAX_PACKAGE.saturating_sub(budget.retained) as u64;
+    let inner_names = inner.names(remaining_bytes).map_err(error)?;
+    if inner_names
+        .iter()
+        .any(|name| name == ".iwpv2" || name.ends_with("/.iwpv2"))
+    {
+        return Err(crate::Error::Unsupported(
+            "Encrypted Numbers documents are not supported".into(),
+        ));
+    }
+    for inner_name in inner_names.into_iter().filter(|name| !name.ends_with('/')) {
+        let raw = inner
+            .read(&inner_name, MAX_PART as u64)
+            .map_err(error)?
+            .ok_or_else(|| error("unreadable Index.zip entry"))?;
+        let normalized = if inner_name.ends_with(".iwa") && !inner_name.starts_with("Index/") {
+            format!("Index/{inner_name}")
+        } else {
+            inner_name
+        };
+        if !seen_names.insert(normalized.clone()) {
+            return Err(error("duplicate package entry name"));
+        }
+        let checked = checked_entry(&normalized, raw, budget)?;
+        entries.push((normalized, checked));
+    }
+    Ok(())
 }
 
 fn finish(
@@ -68,11 +158,17 @@ fn finish(
     if !entries.iter().any(|(name, _)| name.ends_with(".iwa"))
         && entries
             .iter()
-            .any(|(name, _)| matches!(name.as_str(), "index.xml" | "index.xml.gz" | "Index.zip"))
+            .any(|(name, _)| matches!(name.as_str(), "index.xml" | "index.xml.gz"))
     {
         return Err(crate::Error::Unsupported(
-            "Legacy XML and Index.zip-only Numbers packages are not supported".into(),
+            "Legacy XML Numbers packages are not supported".into(),
         ));
+    }
+    if !entries
+        .iter()
+        .any(|(name, _)| name == "Metadata/Properties.plist")
+    {
+        return Err(error("package is missing Metadata/Properties.plist"));
     }
     if !budget.model_refs.is_subset(&budget.model_ids) {
         return Err(error("table references a missing model"));

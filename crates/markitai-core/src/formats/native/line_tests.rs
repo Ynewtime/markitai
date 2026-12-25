@@ -591,3 +591,120 @@ fn a_link_destination_is_read_whole() {
         "[x](https://example.test/a\\\\_b%20c%28d%29%22e%22)"
     );
 }
+
+#[test]
+fn adjacent_runs_coalesce_shared_outer_emphasis_without_broken_delimiters() {
+    // pandoc_docx_normalize pattern: bold spans plain + code + italic + strike
+    // runs, with an unreferenced Word `_GoBack` bookmark in the middle.
+    let rendered = paragraph(vec![
+        bold("Thes"),
+        styled("e ", |s| {
+            s.bold = true;
+            s.code = true;
+        }),
+        styled("are ", |s| {
+            s.bold = true;
+            s.italic = true;
+        }),
+        Inline::Anchor("_GoBack".into()),
+        styled("different", |s| {
+            s.bold = true;
+            s.italic = true;
+            s.strike = true;
+        }),
+        bold(" fonts."),
+    ]);
+    assert_eq!(rendered, "**Thes`e` *are ~~different~~* fonts.**");
+
+    // Verify CommonMark parses the entire line with zero stray `**` tokens
+    // and reconstructs `"These are different fonts."` intact.
+    let opts = pulldown_cmark::Options::ENABLE_STRIKETHROUGH;
+    let mut plain = String::new();
+    for event in pulldown_cmark::Parser::new_ext(&rendered, opts) {
+        match event {
+            pulldown_cmark::Event::Text(t) | pulldown_cmark::Event::Code(t) => {
+                assert!(!t.contains("**"), "stray bold marker in {t:?}");
+                plain.push_str(&t);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(plain, "These are different fonts.");
+
+    // Other shared-emphasis adjacency shapes.
+    assert_eq!(
+        paragraph(vec![
+            bold("a"),
+            styled("b", |s| {
+                s.bold = true;
+                s.code = true;
+            }),
+        ]),
+        "**a`b`**"
+    );
+    assert_eq!(
+        paragraph(vec![
+            bold("a*b"),
+            styled("c", |s| {
+                s.bold = true;
+                s.code = true;
+            }),
+        ]),
+        r"**a\*b`c`**"
+    );
+    assert_eq!(
+        paragraph(vec![
+            styled("a", |s| s.italic = true),
+            styled("b", |s| {
+                s.italic = true;
+                s.bold = true;
+            }),
+        ]),
+        "*a**b***"
+    );
+    assert_eq!(
+        paragraph(vec![
+            bold("a"),
+            styled("b", |s| {
+                s.bold = true;
+                s.italic = true;
+            }),
+            bold("c"),
+        ]),
+        "**a*b*c**"
+    );
+}
+
+#[test]
+fn table_cells_escape_paired_backticks_symmetrically() {
+    let cell = |value: &str| {
+        table_cell(&renderer("xlsx").inlines_in(&[Inline::plain(value)], Place::Cell))
+    };
+    assert_eq!(
+        cell("<script> & `code` *star*"),
+        r"\<script> & \`code\` \*star\*"
+    );
+    assert_eq!(cell("a ` lone backtick"), "a ` lone backtick");
+    assert_eq!(cell("``a`` and `b"), r"\`\`a\`\` and `b");
+    // In regular prose paragraphs (`Place::Text`), only opening backticks need escapes.
+    assert_eq!(text("Use `x` here"), r"Use \`x` here");
+}
+
+#[test]
+fn push_literal_paragraph_keeps_intraword_underscores_and_escapes_edges() {
+    let literal = |s: &str| {
+        let mut out = String::new();
+        push_literal_paragraph(&mut out, s);
+        out
+    };
+    assert_eq!(literal("Product_0"), "Product_0");
+    assert_eq!(literal("key_id: snake_case_42"), "key_id: snake_case_42");
+    assert_eq!(literal("产品_0"), "产品_0");
+    assert_eq!(literal("_italic_"), r"\_italic\_");
+    assert_eq!(literal("___"), r"\_\_\_");
+    assert_eq!(literal("a__b"), r"a\_\_b");
+    assert_eq!(
+        literal("# heading\nProduct_0 and _emph_"),
+        "\\# heading\nProduct_0 and \\_emph\\_"
+    );
+}

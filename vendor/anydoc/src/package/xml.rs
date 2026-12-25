@@ -129,6 +129,7 @@ pub mod ns {
     pub const X_VML: &str = "urn:schemas-microsoft-com:office:excel";
     pub const WPS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
     pub const WPG: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup";
+    pub const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
     pub const A14: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
 
     pub const M: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";

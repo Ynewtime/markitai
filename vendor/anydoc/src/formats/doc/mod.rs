@@ -18,14 +18,14 @@ mod stsh;
 use crate::error::ConvertError;
 use crate::formats::docx::scripts::Script;
 use crate::model::{
-    Block, Document, ImageSource, Inline, Note, NoteKind, Style, inlines_are_empty,
+    Block, Document, ImageSource, Inline, LinkTarget, Note, NoteKind, Style, inlines_are_empty,
 };
 use crate::package::limits;
 use crate::shared::assets::AssetSink;
 use crate::shared::binary::{get_u16, get_u32, read_ole_stream, utf16le_units};
 use crate::shared::blockstyle::StyledRun;
 use crate::shared::delta::rebase_emphasis;
-use crate::shared::fields::{FieldFrame, form_field_result};
+use crate::shared::fields::{FieldFrame, form_field_result, hyperlink_target};
 use crate::shared::grid::{CellProp, GridRow, build_edge_table};
 use crate::shared::list::MarkerKind;
 use crate::shared::list::{ListEntry, ListKey, continuation_level, flush_list, unmarked_level};
@@ -789,11 +789,20 @@ struct EffectivePap {
 struct DocField {
     frame: FieldFrame,
     objects: Vec<Block>,
+    /// markitai: optional hyperlink target decoded from a `Data`-stream
+    /// `[MS-OSHARED]` Hyperlink Object anchored at a `\u{1}` instruction char.
+    data_link: Option<LinkTarget>,
+    /// markitai: repeated `0x14` separator or field blocked by `PlcfFldMom`
+    /// (`fPrivateResult`, `fZombieEmbed`, malformed PLC); degrades to plain
+    /// result text without synthesizing a link or form control.
+    malformed: bool,
 }
 
 struct ParaBuilder {
     inlines: Vec<Inline>,
     fields: Vec<DocField>,
+    /// markitai: nesting depth past `limits::MAX_XML_DEPTH`, unwound on `\u{15}`.
+    overflow_depth: usize,
     objects: Vec<Block>,
     text: String,
     style: Style,
@@ -806,6 +815,7 @@ impl ParaBuilder {
         ParaBuilder {
             inlines: Vec::new(),
             fields: Vec::new(),
+            overflow_depth: 0,
             objects: Vec::new(),
             text: String::new(),
             style: Style::PLAIN,
@@ -818,6 +828,9 @@ impl ParaBuilder {
             return;
         }
         let text = std::mem::take(&mut self.text);
+        if self.overflow_depth > 0 {
+            return;
+        }
         // markitai: a raised or lowered run in its Unicode forms, as the Word
         // and RTF readers write one (`H₂O`, `10⁻³`), or at the baseline when
         // some character has none; a field's instructions stay as written.
@@ -846,6 +859,9 @@ impl ParaBuilder {
 
     fn push_inline(&mut self, inline: Inline) {
         self.flush_text();
+        if self.overflow_depth > 0 {
+            return;
+        }
         match self.fields.last_mut() {
             Some(f) if !f.frame.in_result => {}
             Some(f) => f.frame.inlines.push(inline),
@@ -855,24 +871,48 @@ impl ParaBuilder {
 
     fn field_begin(&mut self) {
         self.flush_text();
-        self.fields.push(DocField { frame: FieldFrame::default(), objects: Vec::new() });
+        if self.overflow_depth > 0 || self.fields.len() >= limits::MAX_XML_DEPTH {
+            self.overflow_depth += 1;
+            return;
+        }
+        self.fields.push(DocField {
+            frame: FieldFrame::default(),
+            objects: Vec::new(),
+            data_link: None,
+            malformed: false,
+        });
     }
 
-    fn field_separate(&mut self) {
+    fn field_separate(&mut self, exposed: bool) {
         self.flush_text();
+        if self.overflow_depth > 0 {
+            return;
+        }
         if let Some(f) = self.fields.last_mut() {
+            if f.frame.in_result || !exposed {
+                f.malformed = true;
+            }
             f.frame.in_result = true;
         }
     }
 
     fn field_end(&mut self) {
         self.flush_text();
+        if self.overflow_depth > 0 {
+            self.overflow_depth -= 1;
+            return;
+        }
         let Some(frame) = self.fields.pop() else {
             return;
         };
-        for inline in
+        let emitted = if frame.malformed {
+            frame.frame.inlines
+        } else if is_hyperlink_field(&frame.frame.instr) {
+            doc_hyperlink_result(&frame.frame.instr, frame.data_link.as_ref(), frame.frame.inlines)
+        } else {
             form_field_result(&frame.frame.instr, frame.frame.form.as_ref(), frame.frame.inlines)
-        {
+        };
+        for inline in emitted {
             match self.fields.last_mut() {
                 Some(f) if !f.frame.in_result => {}
                 Some(f) => f.frame.inlines.push(inline),
@@ -889,16 +929,226 @@ impl ParaBuilder {
     /// markitai: whether text read now shows (a field's instructions do
     /// not).
     fn shows_text(&self) -> bool {
-        self.fields.last().is_none_or(|field| field.frame.in_result)
+        self.overflow_depth == 0 && self.fields.last().is_none_or(|field| field.frame.in_result)
     }
 
     fn finish(mut self) -> (Vec<Inline>, Vec<Block>) {
         self.flush_text();
-        while !self.fields.is_empty() {
-            self.field_end();
+        // markitai: unclosed fields reaching a paragraph boundary must never
+        // synthesize links or leak raw instruction text; only visible result
+        // content collected after `0x14` survives.
+        while let Some(frame) = self.fields.pop() {
+            if !frame.frame.in_result {
+                continue;
+            }
+            match self.fields.last_mut() {
+                Some(parent) if parent.frame.in_result => {
+                    parent.frame.inlines.extend(frame.frame.inlines);
+                    parent.objects.extend(frame.objects);
+                }
+                Some(_) => {}
+                None => {
+                    self.inlines.extend(frame.frame.inlines);
+                    self.objects.extend(frame.objects);
+                }
+            }
         }
         (self.inlines, self.objects)
     }
+}
+
+/// markitai: true when a Word field instruction's leading keyword is
+/// `HYPERLINK` (case-insensitive).
+fn is_hyperlink_field(instr: &str) -> bool {
+    instr.split_whitespace().next().is_some_and(|kw| kw.eq_ignore_ascii_case("HYPERLINK"))
+}
+
+/// markitai: wrap a legacy `.doc` `HYPERLINK` field result in `Inline::Link`
+/// when its instruction or Data-stream `Hyperlink Object` yields a safe target,
+/// guarding against nested links and unsafe/broken schemes.
+fn doc_hyperlink_result(
+    instr: &str,
+    data_link: Option<&LinkTarget>,
+    content: Vec<Inline>,
+) -> Vec<Inline> {
+    if inlines_are_empty(&content) || contains_link(&content) {
+        return content;
+    }
+    let resolved = match (hyperlink_target(instr), data_link) {
+        (Some(LinkTarget::Anchor(frag)), Some(LinkTarget::External(base))) => {
+            let combined = if base.contains('#') { base.clone() } else { format!("{base}#{frag}") };
+            Some(LinkTarget::External(combined))
+        }
+        (Some(target), _) => Some(target),
+        (None, Some(target)) => Some(target.clone()),
+        (None, None) => None,
+    };
+    match resolved.and_then(sanitize_doc_link_target) {
+        Some(target) => vec![Inline::Link { content, target }],
+        None => content,
+    }
+}
+
+fn contains_link(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|inline| matches!(inline, Inline::Link { .. }))
+}
+
+/// markitai: validate a legacy `.doc` `HYPERLINK` target so broken or unsafe
+/// URI schemes (`javascript:`, `vbscript:`, `data:`, `file:`, Windows drive
+/// paths, UNC paths, parent traversal, control chars) never leak as links.
+fn sanitize_doc_link_target(target: LinkTarget) -> Option<LinkTarget> {
+    let has_ctrl = |s: &str| s.chars().any(char::is_control);
+    match target {
+        LinkTarget::External(url) => {
+            let trimmed = url.trim();
+            if trimmed.is_empty() || has_ctrl(trimmed) {
+                return None;
+            }
+            let (scheme, rest) = trimmed.split_once(':')?;
+            let allowed = scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || scheme.eq_ignore_ascii_case("mailto")
+                || scheme.eq_ignore_ascii_case("tel");
+            if !allowed {
+                return None;
+            }
+            let valid_body =
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                    rest.strip_prefix("//").is_some_and(|after| {
+                        let host = after.split(['/', '?', '#']).next().unwrap_or("");
+                        !host.is_empty() && !host.chars().any(char::is_whitespace)
+                    })
+                } else {
+                    !rest.trim().is_empty()
+                };
+            valid_body.then(|| LinkTarget::External(trimmed.to_string()))
+        }
+        LinkTarget::Relative(path) => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() || has_ctrl(trimmed) {
+                return None;
+            }
+            let b = trimmed.as_bytes();
+            let is_drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            let is_unc = trimmed.starts_with("\\\\") || trimmed.starts_with("//");
+            let has_colon_in_first_seg =
+                trimmed.split('/').next().is_some_and(|seg| seg.contains(':'));
+            let traverses_up = trimmed.split(['/', '\\']).any(|seg| seg == "..");
+            if is_drive
+                || is_unc
+                || trimmed.contains('\\')
+                || has_colon_in_first_seg
+                || traverses_up
+            {
+                return None;
+            }
+            Some(LinkTarget::Relative(trimmed.to_string()))
+        }
+        LinkTarget::Anchor(frag) => {
+            let trimmed = frag.trim();
+            (!trimmed.is_empty() && !has_ctrl(trimmed))
+                .then(|| LinkTarget::Anchor(trimmed.to_string()))
+        }
+    }
+}
+
+/// markitai: decode a `[MS-OSHARED]` §2.3.7.1 `Hyperlink Object` stored in the
+/// Word 97-2003 `Data` stream (`NilPICFAndBinData` + `Hyperlink`), accepting
+/// only `URLMoniker` / `hlstmfMonikerSavedAsStr` URLs and location anchors.
+fn decode_data_hyperlink(record: &[u8]) -> Option<LinkTarget> {
+    const STDLINK_CLSID: [u8; 16] = [
+        0xD0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9,
+        0x0B,
+    ];
+    const URL_MONIKER_CLSID: [u8; 16] = [
+        0xE0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9,
+        0x0B,
+    ];
+    let lcb = get_u32(record, 0)? as usize;
+    let cb_header = get_u16(record, 4)? as usize;
+    if cb_header != 0x44 || lcb < cb_header || lcb > 65_536 {
+        return None;
+    }
+    let mut cur = record.get(cb_header..lcb)?;
+    if let Some(rest) = cur.strip_prefix(&STDLINK_CLSID) {
+        cur = rest;
+    }
+    let version = take_u32(&mut cur)?;
+    if version != 2 {
+        return None;
+    }
+    let flags = take_u32(&mut cur)?;
+    if flags & 0x10 != 0 {
+        let _ = take_hl_string(&mut cur)?;
+    }
+    if flags & 0x80 != 0 {
+        let _ = take_hl_string(&mut cur)?;
+    }
+    let mut url: Option<String> = None;
+    if flags & 0x01 != 0 {
+        if flags & 0x100 != 0 {
+            url = Some(take_hl_string(&mut cur)?);
+        } else {
+            let (clsid, rest) = cur.split_at_checked(16)?;
+            cur = rest;
+            if clsid != URL_MONIKER_CLSID {
+                return None;
+            }
+            let cb_uri = take_u32(&mut cur)? as usize;
+            if cb_uri > 16_384 {
+                return None;
+            }
+            let (uri_bytes, rest) = cur.split_at_checked(cb_uri)?;
+            cur = rest;
+            let units: Vec<u16> = utf16le_units(uri_bytes).take_while(|&u| u != 0).collect();
+            let decoded = char::decode_utf16(units).collect::<Result<String, _>>().ok()?;
+            url = Some(decoded);
+        }
+    }
+    let mut location: Option<String> = None;
+    if flags & 0x08 != 0 {
+        location = Some(take_hl_string(&mut cur)?);
+    }
+    let url = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let location = location.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let target = match (url, location) {
+        (Some(u), Some(frag)) => {
+            let combined = if u.contains('#') { u } else { format!("{u}#{frag}") };
+            classify_doc_link(combined)
+        }
+        (Some(u), None) => classify_doc_link(u),
+        (None, Some(frag)) => LinkTarget::Anchor(frag),
+        (None, None) => return None,
+    };
+    sanitize_doc_link_target(target)
+}
+
+fn classify_doc_link(url: String) -> LinkTarget {
+    if let Some(anchor) = url.strip_prefix('#') {
+        LinkTarget::Anchor(anchor.to_string())
+    } else if crate::shared::uri::is_absolute_uri(&url) {
+        LinkTarget::External(url)
+    } else {
+        LinkTarget::Relative(url)
+    }
+}
+
+fn take_u32(cur: &mut &[u8]) -> Option<u32> {
+    let (bytes, rest) = cur.split_first_chunk::<4>()?;
+    *cur = rest;
+    Some(u32::from_le_bytes(*bytes))
+}
+
+fn take_hl_string(cur: &mut &[u8]) -> Option<String> {
+    let cch = take_u32(cur)? as usize;
+    if cch > 4096 {
+        return None;
+    }
+    let byte_len = cch.checked_mul(2)?;
+    let (bytes, rest) = cur.split_at_checked(byte_len)?;
+    *cur = rest;
+    let decoded = char::decode_utf16(utf16le_units(bytes)).collect::<Result<String, _>>().ok()?;
+    Some(decoded.trim_end_matches('\0').to_string())
 }
 
 impl Assembler<'_> {
@@ -1124,8 +1374,9 @@ impl Assembler<'_> {
                 }
                 '\u{13}' => para.field_begin(),
                 '\u{14}' => {
-                    para.field_separate();
-                    if para.fields.iter().rev().skip(1).all(|field| field.frame.in_result)
+                    para.field_separate(self.fields.exposes(i));
+                    if para.overflow_depth == 0
+                        && para.fields.iter().rev().skip(1).all(|field| field.frame.in_result)
                         && let Some(field) = para.fields.last_mut()
                     {
                         field.objects.extend(self.object_at(fc, i, &field.frame.instr)?);
@@ -1163,8 +1414,13 @@ impl Assembler<'_> {
                 // reads as nothing instead of a visible stray character, and
                 // a file that does hold the data gives the picture.
                 '\u{1}' if !para.shows_text() => {
-                    if let Some(field) = para.fields.last_mut() {
+                    if para.overflow_depth == 0
+                        && let Some(field) = para.fields.last_mut()
+                    {
                         field.frame.form = self.form_at(i);
+                        if field.data_link.is_none() {
+                            field.data_link = self.hyperlink_at(fc, i);
+                        }
                     }
                 }
                 '\u{1}' | '\u{fffc}' => {
@@ -1226,6 +1482,13 @@ impl Assembler<'_> {
             return Ok(Vec::new());
         };
         objects.blocks(id, instruction, *field, self.text.cps[index])
+    }
+
+    /// markitai: decode a `[MS-OSHARED]` `Hyperlink Object` anchored at a
+    /// `\u{1}` field-instruction character pointing into the `Data` stream.
+    fn hyperlink_at(&self, fc: u32, index: usize) -> Option<LinkTarget> {
+        let offset = self.object_props(fc, index).form_offset()?;
+        decode_data_hyperlink(self.data.get(offset..)?)
     }
 
     fn object_props(&self, fc: u32, index: usize) -> sprm::ObjectProps {
@@ -1848,5 +2111,180 @@ mod tests {
         let err = parse(&bytes).unwrap_err();
         assert!(matches!(err, ConvertError::Unsupported(_)), "{err:?}");
         assert!(err.to_string().contains("Word 6.0/95"), "{err}");
+    }
+
+    /// Build a `[MS-DOC]` `NilPICFAndBinData` + `[MS-OSHARED]` `Hyperlink`
+    /// `URLMoniker` record for testing `Data`-stream hyperlink extraction.
+    fn url_moniker_record(url: &str, location: Option<&str>, with_stdlink_clsid: bool) -> Vec<u8> {
+        const STDLINK_CLSID: [u8; 16] = [
+            0xD0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B,
+            0xA9, 0x0B,
+        ];
+        const URL_MONIKER_CLSID: [u8; 16] = [
+            0xE0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B,
+            0xA9, 0x0B,
+        ];
+        let mut payload = Vec::new();
+        if with_stdlink_clsid {
+            payload.extend_from_slice(&STDLINK_CLSID);
+        }
+        payload.extend_from_slice(&2u32.to_le_bytes()); // streamVersion
+        let flags: u32 = 0x03 | if location.is_some() { 0x08 } else { 0 };
+        payload.extend_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&URL_MONIKER_CLSID);
+        let mut uri_bytes: Vec<u8> =
+            url.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
+        // Append the optional 24-byte trailing URLMoniker metadata to verify NUL termination.
+        uri_bytes.extend_from_slice(&[0u8; 24]);
+        payload.extend_from_slice(&(uri_bytes.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&uri_bytes);
+        if let Some(loc) = location {
+            let units: Vec<u16> = loc.encode_utf16().chain(std::iter::once(0)).collect();
+            payload.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            payload.extend(units.into_iter().flat_map(u16::to_le_bytes));
+        }
+        let mut record = vec![0u8; 0x44];
+        let lcb = (0x44 + payload.len()) as u32;
+        record[0..4].copy_from_slice(&lcb.to_le_bytes());
+        record[4..6].copy_from_slice(&0x44u16.to_le_bytes());
+        record.extend_from_slice(&payload);
+        record
+    }
+
+    #[test]
+    fn legacy_doc_hyperlink_fields_parse_safely_with_guards() {
+        // 1. Standard inline HYPERLINK field with switches and nested PAGE result.
+        let blocks = assembled(&[
+            (
+                PapDelta::default(),
+                "See \u{13} HYPERLINK \"https://example.org/legacy-archive\" \\o \"tip\" \u{14}Archive Guide\u{15} now.",
+            ),
+            (
+                PapDelta::default(),
+                "Mail \u{13} HYPERLINK \"mailto:ops@example.org\" \u{14}Ops\u{15} or \u{13} HYPERLINK \\l \"sec2\" \u{14}Section 2\u{15}.",
+            ),
+            // 2. Unsafe and broken schemes degrade to plain display text (no leakage).
+            (
+                PapDelta::default(),
+                "\u{13} HYPERLINK \"javascript:alert(1)\" \u{14}BadJS\u{15} \
+                 \u{13} HYPERLINK \"file:///etc/passwd\" \u{14}BadFile\u{15} \
+                 \u{13} HYPERLINK \"C:\\\\Windows\\\\win.ini\" \u{14}BadDrive\u{15} \
+                 \u{13} HYPERLINK \"https://\" \u{14}BadEmpty\u{15}",
+            ),
+            // 3. Repeated separator (0x14 twice) degrades to plain text.
+            (
+                PapDelta::default(),
+                "\u{13} HYPERLINK \"https://example.org/dup\" \u{14}Dup\u{14}Sep\u{15}",
+            ),
+            // 4. Unclosed field never synthesizes a link or leaks instruction text.
+            (
+                PapDelta::default(),
+                "Before \u{13} HYPERLINK \"https://example.org/unclosed\" \u{14}Unclosed",
+            ),
+            (PapDelta::default(), "Only \u{13} HYPERLINK \"https://example.org/no-sep\""),
+            // 5. Nested HYPERLINK does not produce nested Inline::Link.
+            (
+                PapDelta::default(),
+                "\u{13} HYPERLINK \"https://outer.example\" \u{14}\u{13} HYPERLINK \"https://inner.example\" \u{14}Inner\u{15}\u{15}",
+            ),
+        ]);
+        let doc = Document { blocks, ..Document::default() };
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("[Archive Guide](https://example.org/legacy-archive)"), "{md}");
+        assert!(md.contains("[Ops](mailto:ops@example.org)"), "{md}");
+        assert!(md.contains("BadJS BadFile BadDrive BadEmpty"), "{md}");
+        for forbidden in [
+            "javascript:",
+            "file://",
+            "win.ini",
+            "example.org/dup",
+            "example.org/unclosed",
+            "example.org/no-sep",
+            "outer.example",
+        ] {
+            assert!(!md.contains(forbidden), "leaked {forbidden}: {md}");
+        }
+        assert!(md.contains("DupSep"), "{md}");
+        assert!(md.contains("Before Unclosed"), "{md}");
+        assert!(md.contains("[Inner](https://inner.example)"), "{md}");
+    }
+
+    #[test]
+    fn legacy_doc_hyperlink_decodes_data_stream_url_moniker_and_rejects_unsafe() {
+        // Data-stream Hyperlink Object fills in URL when instruction omits it.
+        let mut data = url_moniker_record("https://example.org/from-data", Some("part1"), true);
+        let unsafe_off = data.len() as u32;
+        data.extend_from_slice(&url_moniker_record("javascript:evil()", None, false));
+
+        let text_str = "Read \u{13} HYPERLINK \u{1}\u{14}Data Link\u{15} and \u{13} HYPERLINK \u{1}\u{14}Unsafe\u{15}.\r";
+        let chars: Vec<char> = text_str.chars().collect();
+        let anchors: Vec<usize> =
+            chars.iter().enumerate().filter_map(|(i, &c)| (c == '\u{1}').then_some(i)).collect();
+        let mk_chpx = |off: u32| {
+            let mut g = vec![0x55, 0x08, 1, 0x06, 0x08, 1, 0x03, 0x6A];
+            g.extend_from_slice(&off.to_le_bytes());
+            g
+        };
+        let chpx = vec![
+            Run {
+                fc_start: anchors[0] as u32,
+                fc_end: anchors[0] as u32 + 1,
+                props: RunProps { chpx: mk_chpx(0), ..RunProps::default() },
+            },
+            Run {
+                fc_start: anchors[1] as u32,
+                fc_end: anchors[1] as u32 + 1,
+                props: RunProps { chpx: mk_chpx(unsafe_off), ..RunProps::default() },
+            },
+        ];
+        let count = chars.len() as u32;
+        let assembler = Assembler {
+            text: TextStream {
+                chars,
+                fcs: (0..count).collect(),
+                cps: (0..count).collect(),
+                piece_of: vec![0; count as usize],
+            },
+            chpx: Runs::new(chpx),
+            papx: Runs::new(vec![Run { fc_start: 0, fc_end: count, props: RunProps::default() }]),
+            stylesheet: Stylesheet::default(),
+            lists: Lists::default(),
+            prcs: Vec::new(),
+            piece_prcs: vec![None],
+            note_refs: HashMap::new(),
+            counters: std::cell::RefCell::new(Counters::default()),
+            data,
+            fields: objects::Fields::default(),
+            textboxes: objects::Textboxes::default(),
+            pictures: pictures::Pictures::default(),
+            objects: std::cell::RefCell::new(None),
+            assets: std::cell::RefCell::new(AssetSink::new()),
+        };
+        let blocks = assembler.build_blocks(0, count as usize, None, None).unwrap();
+        let doc = Document { blocks, ..Document::default() };
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("[Data Link](https://example.org/from-data#part1)"), "{md}");
+        assert!(md.contains("and Unsafe."), "{md}");
+        assert!(!md.contains("javascript:"), "{md}");
+    }
+
+    #[test]
+    fn excessive_field_nesting_is_bounded_without_overflow_or_leak() {
+        let mut s = String::new();
+        for _ in 0..300 {
+            s.push('\u{13}');
+            s.push_str(" HYPERLINK \"https://deep.example\" ");
+        }
+        s.push('\u{14}');
+        s.push_str("Deep");
+        for _ in 0..300 {
+            s.push('\u{15}');
+        }
+        s.push_str("After");
+        let blocks = assembled(&[(PapDelta::default(), &s)]);
+        let doc = Document { blocks, ..Document::default() };
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("After"), "{md}");
+        assert!(!md.contains("deep.example"), "{md}");
     }
 }

@@ -30,6 +30,9 @@ pub struct LevelDef {
     /// the first line's offset from that, in twips.
     pub left: Option<i32>,
     pub first_line: Option<i32>,
+    /// markitai: when a bullet level's `w:lvlText` is a ballot box (`☐`, `☑`,
+    /// `☒`, including legacy Symbol/Wingdings glyphs), its task-list state.
+    pub checkbox: Option<bool>,
 }
 
 impl Default for LevelDef {
@@ -42,6 +45,7 @@ impl Default for LevelDef {
             pattern: NumberPattern::default(),
             left: None,
             first_line: None,
+            checkbox: None,
         }
     }
 }
@@ -239,6 +243,13 @@ fn parse_level(lvl: &Element) -> LevelDef {
         Some(ind) => (super::content::ind_left(ind), super::content::ind_first_line(ind)),
         None => (None, None),
     };
+    let checkbox = if marker == Some(MarkerKind::Bullet) {
+        lvl.find(ns::W, "lvlText")
+            .and_then(|e| e.attr(ns::W, "val"))
+            .and_then(|text| bullet_checkbox(lvl, text))
+    } else {
+        None
+    };
     LevelDef {
         marker,
         numeral,
@@ -247,6 +258,28 @@ fn parse_level(lvl: &Element) -> LevelDef {
         pattern: NumberPattern { text, legal },
         left,
         first_line,
+        checkbox,
+    }
+}
+
+/// markitai: a bullet `lvlText` whose glyph is a ballot box (`☐`, `☑`, `☒`,
+/// including Wingdings/Symbol font glyphs) marks a task-list item.
+fn bullet_checkbox(lvl: &Element, text: &str) -> Option<bool> {
+    let decoded = lvl
+        .find(ns::W, "rPr")
+        .and_then(super::styles::run_font)
+        .filter(|font| super::symbols::is_symbol_font(font))
+        .map(|font| super::symbols::symbol_text(font, text));
+    let shown = decoded.as_deref().unwrap_or(text).trim();
+    let mut chars = shown.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    match ch {
+        '☐' => Some(false),
+        '☑' | '☒' => Some(true),
+        _ => None,
     }
 }
 

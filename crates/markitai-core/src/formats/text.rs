@@ -1731,7 +1731,7 @@ mod tests {
         let md = xml(src).unwrap().markdown;
         assert_eq!(
             md.split_once("\n\n```xml").unwrap().0,
-            "# doc\n\nkey\\_id: é \\*中\\*\n\nflag: 2\n\nA & B\\&copy;\n\n## a\n\n1\\. text\n\n## b\n\nn: 5\n\n2026-01"
+            "# doc\n\nkey_id: é \\*中\\*\n\nflag: 2\n\nA & B\\&copy;\n\n## a\n\n1\\. text\n\n## b\n\nn: 5\n\n2026-01"
         );
     }
 

@@ -148,6 +148,35 @@ fn push_escaped(output: &mut String, text: &str) {
     output.push_str(&text[start..]);
 }
 
+fn is_intraword_underscore(text: &str, at: usize) -> bool {
+    text[..at]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric)
+        && text[at + 1..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric)
+}
+
+fn push_escaped_literal(output: &mut String, text: &str) {
+    // Like `push_escaped`, except intraword underscores (`Product_0`, `key_id`)
+    // stay unescaped because CommonMark never opens or closes emphasis between
+    // alphanumeric characters.
+    let mut start = 0;
+    for (i, c) in text.bytes().enumerate() {
+        if matches!(c, b'\\' | b'*' | b'[' | b']' | b'`')
+            || (c == b'_' && !is_intraword_underscore(text, i))
+            || (matches!(c, b'<' | b'&') && opens_html(char::from(c), &text[i + 1..]))
+        {
+            output.push_str(&text[start..i]);
+            output.push('\\');
+            start = i;
+        }
+    }
+    output.push_str(&text[start..]);
+}
+
 /// Source text in which neither inline nor block Markdown is intended.
 pub(super) fn push_literal_paragraph(out: &mut String, text: &str) {
     // An escaped opening bracket, asterisk or backtick is already safe.
@@ -162,9 +191,11 @@ pub(super) fn push_literal_paragraph(out: &mut String, text: &str) {
         _ => false,
     };
     if block || text.contains('\n') {
-        out.push_str(&literal_heading_marks(&escape(text)));
+        let mut escaped = String::with_capacity(text.len());
+        push_escaped_literal(&mut escaped, text);
+        out.push_str(&literal_heading_marks(&escaped));
     } else {
-        push_escaped(out, text);
+        push_escaped_literal(out, text);
     }
 }
 
@@ -602,6 +633,307 @@ fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WrapKind {
+    Underline,
+    Strike,
+    Italic,
+    Bold,
+}
+
+impl WrapKind {
+    fn has(self, style: anydoc::model::Style, label: bool) -> bool {
+        match self {
+            // A link already shows as underlined; Word's Hyperlink style
+            // would otherwise wrap every link label in tags.
+            Self::Underline => style.underline && !label,
+            Self::Strike => style.strike,
+            Self::Italic => style.italic,
+            Self::Bold => style.bold,
+        }
+    }
+
+    fn clear(self, style: &mut anydoc::model::Style) {
+        match self {
+            Self::Underline => style.underline = false,
+            Self::Strike => style.strike = false,
+            Self::Italic => style.italic = false,
+            Self::Bold => style.bold = false,
+        }
+    }
+
+    fn open(self) -> &'static str {
+        match self {
+            Self::Underline => "<u>",
+            Self::Strike => "~~",
+            Self::Italic => "*",
+            Self::Bold => "**",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Self::Underline => "</u>",
+            Self::Strike => "~~",
+            Self::Italic => "*",
+            Self::Bold => "**",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TextRun<'a> {
+    text: std::borrow::Cow<'a, str>,
+    style: anydoc::model::Style,
+}
+
+fn leading_char_of_run(run: &TextRun<'_>, label: bool) -> Option<char> {
+    let first = run.text.chars().next()?;
+    if first.is_whitespace() {
+        Some(first)
+    } else if run.style.code
+        || run.style.bold
+        || run.style.italic
+        || run.style.strike
+        || (run.style.underline && !label)
+    {
+        Some('*')
+    } else {
+        Some(first)
+    }
+}
+
+fn write_code_run(text: &str, plain: Literal, line: &mut Line) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        line.text(text, plain);
+        return;
+    }
+    let prefix = &text[..text.len() - text.trim_start().len()];
+    let suffix = &text[text.trim_end().len()..];
+    line.text(prefix, plain);
+    let max_ticks = trimmed.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let ticks = "`".repeat(max_ticks + 1);
+    line.markup(&if trimmed.starts_with('`') || trimmed.ends_with('`') {
+        format!("{ticks} {trimmed} {ticks}")
+    } else {
+        format!("{ticks}{trimmed}{ticks}")
+    });
+    line.text(suffix, plain);
+}
+
+fn write_text_runs(
+    runs: &[TextRun<'_>],
+    label: bool,
+    in_emphasis: bool,
+    in_strike: bool,
+    after_all: Option<char>,
+    line: &mut Line,
+) {
+    let plain = Literal {
+        label,
+        emphasis: in_emphasis,
+        strike: in_strike,
+    };
+    let mut i = 0;
+    while i < runs.len() {
+        let style = runs[i].style;
+        let has_wrapper = (style.underline && !label) || style.strike || style.italic || style.bold;
+        if !has_wrapper {
+            if style.code && !runs[i].text.trim().is_empty() {
+                write_code_run(&runs[i].text, plain, line);
+            } else {
+                line.text(&runs[i].text, plain);
+            }
+            i += 1;
+            continue;
+        }
+        // Coalesce adjacent runs sharing an outer wrapper (e.g. bold around
+        // plain + code runs so `**Thes**` + `**`e`**` becomes `**Thes`e`**`
+        // rather than invalid `**Thes****`e`**`). Pick the longest contiguous
+        // shared wrapper, breaking ties in outer-to-inner order.
+        let mut best: Option<(WrapKind, usize)> = None;
+        for kind in [
+            WrapKind::Underline,
+            WrapKind::Strike,
+            WrapKind::Italic,
+            WrapKind::Bold,
+        ] {
+            if !kind.has(style, label) {
+                continue;
+            }
+            let mut end = i + 1;
+            while end < runs.len() && kind.has(runs[end].style, label) {
+                end += 1;
+            }
+            let span = end - i;
+            if best.is_none_or(|(_, best_span)| span > best_span) {
+                best = Some((kind, span));
+            }
+        }
+        let (kind, span) = best.unwrap();
+        let end = i + span;
+        if runs[i..end].iter().all(|r| r.text.trim().is_empty()) {
+            for r in &runs[i..end] {
+                line.text(&r.text, plain);
+            }
+            i = end;
+            continue;
+        }
+        let after_span = runs[end..]
+            .iter()
+            .find_map(|r| leading_char_of_run(r, label))
+            .or(after_all);
+        write_wrapped_span(
+            &runs[i..end],
+            kind,
+            label,
+            in_emphasis,
+            in_strike,
+            after_span,
+            line,
+        );
+        i = end;
+    }
+}
+
+fn write_wrapped_span(
+    slice: &[TextRun<'_>],
+    kind: WrapKind,
+    label: bool,
+    in_emphasis: bool,
+    in_strike: bool,
+    after_span: Option<char>,
+    line: &mut Line,
+) {
+    let plain = Literal {
+        label,
+        emphasis: in_emphasis,
+        strike: in_strike,
+    };
+    let mut inner: Vec<TextRun<'_>> = slice
+        .iter()
+        .map(|run| {
+            let mut style = run.style;
+            kind.clear(&mut style);
+            TextRun {
+                text: run.text.clone(),
+                style,
+            }
+        })
+        .collect();
+
+    // Move leading whitespace outside the opening delimiter.
+    let mut first_idx = 0;
+    while first_idx < inner.len() && inner[first_idx].text.trim().is_empty() {
+        line.text(&inner[first_idx].text, plain);
+        first_idx += 1;
+    }
+    inner.drain(..first_idx);
+    if inner.is_empty() {
+        return;
+    }
+    let lead_ws_len = inner[0].text.len() - inner[0].text.trim_start().len();
+    if lead_ws_len > 0 {
+        line.text(&inner[0].text[..lead_ws_len], plain);
+        inner[0].text = inner[0].text[lead_ws_len..].to_owned().into();
+    }
+
+    // Move trailing whitespace outside the closing delimiter.
+    let mut trailing_ws = String::new();
+    while inner.last().is_some_and(|r| r.text.trim().is_empty()) {
+        let removed = inner.pop().unwrap();
+        trailing_ws.insert_str(0, &removed.text);
+    }
+    if inner.is_empty() {
+        line.text(&trailing_ws, plain);
+        return;
+    }
+    if let Some(last) = inner.last_mut() {
+        let trimmed_len = last.text.trim_end().len();
+        if trimmed_len < last.text.len() {
+            trailing_ws.insert_str(0, &last.text[trimmed_len..]);
+            last.text = last.text[..trimmed_len].to_owned().into();
+        }
+    }
+
+    let mut lead_punct = String::new();
+    let mut trail_punct = String::new();
+    if kind != WrapKind::Underline {
+        let before = line.last_char();
+        let after = trailing_ws.chars().next().or(after_span);
+        if inner.len() == 1 && !inner[0].style.code {
+            let (lead, core, trail) = emphasis_edges(&inner[0].text, before, after);
+            if core.is_empty() {
+                line.text(&inner[0].text, plain);
+                line.text(&trailing_ws, plain);
+                return;
+            }
+            if !lead.is_empty() || !trail.is_empty() {
+                lead_punct.push_str(lead);
+                trail_punct.push_str(trail);
+                inner[0].text = core.to_owned().into();
+            }
+        } else {
+            let word =
+                |c: Option<char>| c.is_some_and(|c| !c.is_whitespace() && !is_punctuation(c));
+            if word(before) && !inner[0].style.code {
+                let text = inner[0].text.as_ref();
+                let after_punct = text.len() - text.trim_start_matches(is_punctuation).len();
+                if after_punct > 0 {
+                    let after_ws = after_punct
+                        + (text[after_punct..].len() - text[after_punct..].trim_start().len());
+                    lead_punct.push_str(&text[..after_ws]);
+                    if after_ws == text.len() {
+                        inner.remove(0);
+                    } else {
+                        inner[0].text = text[after_ws..].to_owned().into();
+                    }
+                }
+            }
+            if word(after)
+                && let Some(last) = inner.last_mut()
+                && !last.style.code
+            {
+                let text = last.text.as_ref();
+                let before_punct = text.trim_end_matches(is_punctuation).len();
+                if before_punct < text.len() {
+                    let before_ws = text[..before_punct].trim_end().len();
+                    trail_punct.push_str(&text[before_ws..]);
+                    if before_ws == 0 {
+                        inner.pop();
+                    } else {
+                        last.text = text[..before_ws].to_owned().into();
+                    }
+                }
+            }
+            if inner.is_empty() || inner.iter().all(|r| r.text.trim().is_empty()) {
+                line.text(&lead_punct, plain);
+                for r in &inner {
+                    line.text(&r.text, plain);
+                }
+                line.text(&trail_punct, plain);
+                line.text(&trailing_ws, plain);
+                return;
+            }
+        }
+    }
+
+    line.text(&lead_punct, plain);
+    line.markup(kind.open());
+    let next_emphasis = in_emphasis || matches!(kind, WrapKind::Bold | WrapKind::Italic);
+    let next_strike = in_strike || matches!(kind, WrapKind::Strike);
+    let next_after = match kind {
+        WrapKind::Underline => Some('<'),
+        WrapKind::Strike => Some('~'),
+        WrapKind::Italic | WrapKind::Bold => Some('*'),
+    };
+    write_text_runs(&inner, label, next_emphasis, next_strike, next_after, line);
+    line.markup(kind.close());
+    line.text(&trail_punct, plain);
+    line.text(&trailing_ws, plain);
+}
+
 impl Renderer<'_> {
     /// Inline content as Markdown where it stands: a paragraph's lines, or a
     /// table cell's in a cell.
@@ -665,98 +997,57 @@ impl Renderer<'_> {
     /// Writes `values` into `line`; `label` when they are a link's text.
     fn write_inlines(&self, values: &[Inline], place: Place, label: bool, line: &mut Line) {
         let edged = link_edges(values);
-        let values = merged_runs(&edged);
+        // Drop unreferenced anchors (e.g. Word's `_GoBack` bookmark) before
+        // merging/coalescing runs so they never split styled text spans.
+        let filtered: std::borrow::Cow<'_, [Inline]> = if edged
+            .iter()
+            .any(|v| matches!(v, Inline::Anchor(a) if !self.anchors.contains(a)))
+        {
+            std::borrow::Cow::Owned(
+                edged
+                    .iter()
+                    .filter(|v| !matches!(v, Inline::Anchor(a) if !self.anchors.contains(a)))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            edged
+        };
+        let values = merged_runs(&filtered);
         let breaks = break_plan(&values, place, |value| self.shows(value));
         let plain = Literal {
             label,
             ..Literal::default()
         };
-        for (index, value) in values.iter().enumerate() {
-            match value {
-                Inline::Text { text, style } => {
-                    let text = if place == Place::OneLine {
-                        one_line(text)
-                    } else {
-                        text.as_str().into()
-                    };
-                    if *style == anydoc::model::Style::PLAIN || text.trim().is_empty() {
-                        line.text(&text, plain);
-                        continue;
+        let mut index = 0;
+        while index < values.len() {
+            match &values[index] {
+                Inline::Text { .. } => {
+                    let mut end = index;
+                    while end < values.len() && matches!(values[end], Inline::Text { .. }) {
+                        end += 1;
                     }
-                    let trimmed = text.trim();
-                    let prefix = &text[..text.len() - text.trim_start().len()];
-                    let suffix = &text[text.trim_end().len()..];
-                    let emphasised = !style.code && (style.bold || style.italic || style.strike);
-                    // A link already shows as underlined; Word's Hyperlink style
-                    // would otherwise wrap every link label in tags.
-                    let underline = style.underline && !label;
-                    let (lead, core, trail) = if emphasised {
-                        let before = prefix.chars().next_back().or_else(|| line.last_char());
-                        let after = suffix.chars().next().or_else(|| {
-                            values[index + 1..]
-                                .iter()
-                                .find(|next| !matches!(next, Inline::Anchor(_)))
-                                .and_then(leading_char)
-                        });
-                        // The generated underline tags already separate
-                        // emphasis from neighbouring prose. Preserve the
-                        // source's emphasis on punctuation inside those tags.
-                        if underline {
-                            emphasis_edges(trimmed, Some('>'), Some('<'))
-                        } else {
-                            emphasis_edges(trimmed, before, after)
-                        }
-                    } else {
-                        ("", trimmed, "")
-                    };
-                    // Nothing but punctuation left to emphasise: it stays plain.
-                    let marked = !core.is_empty();
-                    let markers = [
-                        (style.strike, "~~"),
-                        (style.italic, "*"),
-                        (style.bold, "**"),
-                    ];
-                    line.text(prefix, plain);
-                    // Underline has no Markdown delimiter. Its HTML wrapper
-                    // includes punctuation moved outside emphasis markers.
-                    if underline {
-                        line.markup("<u>");
-                    }
-                    line.text(lead, plain);
-                    for (on, marker) in markers {
-                        if on && marked {
-                            line.markup(marker);
-                        }
-                    }
-                    if style.code {
-                        let max_ticks =
-                            trimmed.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-                        let ticks = "`".repeat(max_ticks + 1);
-                        line.markup(&if trimmed.starts_with('`') || trimmed.ends_with('`') {
-                            format!("{ticks} {trimmed} {ticks}")
-                        } else {
-                            format!("{ticks}{trimmed}{ticks}")
-                        });
-                    } else {
-                        line.text(
-                            core,
-                            Literal {
-                                label,
-                                emphasis: marked && (style.bold || style.italic),
-                                strike: marked && style.strike,
+                    let runs: Vec<TextRun<'_>> = values[index..end]
+                        .iter()
+                        .map(|inline| match inline {
+                            Inline::Text { text, style } => TextRun {
+                                text: if place == Place::OneLine {
+                                    one_line(text)
+                                } else {
+                                    text.as_str().into()
+                                },
+                                style: *style,
                             },
-                        );
-                    }
-                    for (on, marker) in markers.into_iter().rev() {
-                        if on && marked {
-                            line.markup(marker);
-                        }
-                    }
-                    line.text(trail, plain);
-                    if underline {
-                        line.markup("</u>");
-                    }
-                    line.text(suffix, plain);
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let after_all = values[end..]
+                        .iter()
+                        .find(|next| !matches!(next, Inline::Anchor(_)))
+                        .and_then(leading_char);
+                    write_text_runs(&runs, label, false, false, after_all, line);
+                    index = end;
+                    continue;
                 }
                 Inline::Link { content, target } => match link_destination(target) {
                     // A link's text is one line: split over lines, normal
@@ -787,6 +1078,7 @@ impl Renderer<'_> {
                 }
                 Inline::Anchor(anchor) => {
                     if !self.anchors.contains(anchor) {
+                        index += 1;
                         continue;
                     }
                     let anchor = anchor
@@ -804,6 +1096,7 @@ impl Renderer<'_> {
                 Inline::Math(text) => line.markup(&format!("${text}$")),
                 Inline::Checkbox(checked) => line.markup(if *checked { "[x] " } else { "[ ] " }),
             }
+            index += 1;
         }
     }
 
@@ -1449,6 +1742,19 @@ fn object_markdown(blocks: &[Block]) -> String {
         extension: "pptx",
     }
     .blocks(blocks)
+}
+
+/// Inline Markdown rendered through the document renderer's context-aware
+/// escaper (`line.rs`), shared with the native PPTX reader (`office.rs`).
+fn render_presentation_inlines(values: &[Inline], place: Place) -> String {
+    Renderer {
+        asset_names: &[],
+        merged_cells: false,
+        in_cell: place == Place::Cell,
+        anchors: BTreeSet::new(),
+        extension: "pptx",
+    }
+    .inlines_in(values, place)
 }
 
 pub(super) fn extract(bytes: &[u8], extension: &str) -> Result<Document> {

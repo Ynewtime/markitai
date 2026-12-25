@@ -32,6 +32,11 @@ Each change is marked `markitai` in a comment.
   header, and protobuf field lengths that cannot fit a platform index are
   rejected before allocation.
 
+- `src/table.rs` decodes two-corner `CELL_REFERENCE_NODE` (36) merge ASTs in
+  `merges_from_owner` into their full `rows`/`columns` span instead of stopping
+  after the first corner, and refuses negative zigzag coordinates or malformed
+  multi-corner merge formulas.
+
 ## Its own workspace
 
 `Cargo.toml` ends with an empty `[workspace]` table, marked `markitai`, so this

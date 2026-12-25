@@ -10,6 +10,7 @@ use crate::package::xml::Element;
 use crate::package::{Package, path};
 use crate::shared::assets::{AssetSink, media_type_for};
 use crate::shared::html::{HtmlCtx, Stylesheet};
+use crate::shared::text::{clean_text, collapse_ws};
 use crate::shared::uri::is_absolute_uri;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -18,10 +19,7 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let pkg = RefCell::new(Package::open(bytes)?);
 
     let container = pkg.borrow_mut().required_xml_part("META-INF/container.xml")?;
-    let opf_path = container
-        .descendants_any("rootfile")
-        .next()
-        .and_then(|r| r.attr_any("full-path"))
+    let opf_path = select_opf_rootfile(&container)
         .ok_or_else(|| ConvertError::malformed_part("META-INF/container.xml", "no rootfile entry"))?
         .to_string();
 
@@ -81,15 +79,6 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
             log::warn!("skipping unusable chapter {chapter_path}");
             continue;
         };
-        let Some(body) = tree
-            .child_elems()
-            .find(|e| e.local == "html")
-            .and_then(|h| h.child_elems().find(|e| e.local == "body"))
-        else {
-            log::warn!("skipping chapter {chapter_path}: no body element");
-            continue;
-        };
-        let css = chapter_stylesheet(&tree, chapter_path, &pkg, &mut css_cache)?;
         let ctx = ChapterCtx {
             pkg: &pkg,
             assets: &assets,
@@ -97,10 +86,43 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
             spine_parts: &spine_parts,
             notes: &notes,
         };
-        // Chapter-start anchor: renders only when a link targets this chapter.
-        doc.blocks.push(Block::Paragraph(vec![Inline::Anchor(chapter_path.clone())]));
-        doc.blocks.extend(crate::shared::html::to_blocks(body, &css, &ctx)?);
-        converted += 1;
+        if let Some(body) = tree
+            .child_elems()
+            .find(|e| e.local == "html")
+            .and_then(|h| h.child_elems().find(|e| e.local == "body"))
+        {
+            let css = chapter_stylesheet(&tree, chapter_path, &pkg, &mut css_cache)?;
+            // Chapter-start anchor: renders only when a link targets this chapter.
+            doc.blocks.push(Block::Paragraph(vec![Inline::Anchor(chapter_path.clone())]));
+            doc.blocks.extend(crate::shared::html::to_blocks(body, &css, &ctx)?);
+            converted += 1;
+            continue;
+        }
+        if let Some(svg) = tree.child_elems().find(|e| e.local == "svg") {
+            let css = chapter_stylesheet(&tree, chapter_path, &pkg, &mut css_cache)?;
+            let svg_blocks = svg_chapter_blocks(svg, &css, &ctx)?;
+            doc.blocks.push(Block::Paragraph(vec![Inline::Anchor(chapter_path.clone())]));
+            if svg_blocks.is_empty() {
+                // Pure vector SVG spine item with no extractable text or embedded
+                // image: retain the SVG document itself as an image asset.
+                if let Some(bytes) = pkg.borrow_mut().optional_part(chapter_path)? {
+                    let id = assets.borrow_mut().add(
+                        "image/svg+xml".into(),
+                        chapter_path.clone(),
+                        &bytes,
+                    )?;
+                    doc.blocks.push(Block::Paragraph(vec![Inline::Image {
+                        alt: String::new(),
+                        source: ImageSource::Asset(id),
+                    }]));
+                }
+            } else {
+                doc.blocks.extend(svg_blocks);
+            }
+            converted += 1;
+            continue;
+        }
+        log::warn!("skipping chapter {chapter_path}: no body or svg element");
     }
     if spine_entries > 0 && converted == 0 {
         return Err(ConvertError::malformed("no chapter in the book could be read"));
@@ -146,6 +168,175 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         }
     }
     Ok(doc)
+}
+
+/// markitai: pick the OPF package `<rootfile>` from `META-INF/container.xml`:
+/// prefer the first entry carrying `media-type="application/oebps-package+xml"`,
+/// falling back to the first `<rootfile>` with a non-empty `full-path` only
+/// when none specifies that media type.
+fn select_opf_rootfile(container: &Element) -> Option<&str> {
+    let mut fallback: Option<&str> = None;
+    for rootfile in container.descendants_any("rootfile") {
+        let Some(full_path) =
+            rootfile.attr_any("full-path").map(str::trim).filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        if rootfile
+            .attr_any("media-type")
+            .is_some_and(|mt| mt.trim().eq_ignore_ascii_case("application/oebps-package+xml"))
+        {
+            return Some(full_path);
+        }
+        if fallback.is_none() {
+            fallback = Some(full_path);
+        }
+    }
+    fallback
+}
+
+/// markitai: extract readable blocks from an EPUB 3 SVG spine content document
+/// (`image/svg+xml`): `<title>`, `<desc>`, `<text>` (with `<tspan>` / `<a>`),
+/// embedded `<image>` elements, and `<foreignObject>` XHTML, skipping
+/// `<defs>`/`<style>`/`<script>`/`<metadata>` subtrees.
+fn svg_chapter_blocks(
+    svg: &Element,
+    css: &Stylesheet,
+    ctx: &ChapterCtx<'_, '_>,
+) -> Result<Vec<Block>, ConvertError> {
+    let mut blocks = Vec::new();
+    collect_svg_blocks(svg, css, ctx, None, &mut blocks)?;
+    Ok(blocks)
+}
+
+fn collect_svg_blocks(
+    elem: &Element,
+    css: &Stylesheet,
+    ctx: &ChapterCtx<'_, '_>,
+    link: Option<&LinkTarget>,
+    blocks: &mut Vec<Block>,
+) -> Result<(), ConvertError> {
+    for child in elem.child_elems() {
+        match child.local.as_str() {
+            "defs" | "style" | "script" | "metadata" | "symbol" | "clipPath" | "mask"
+            | "pattern" | "marker" | "filter" | "linearGradient" | "radialGradient" => {}
+            "title" | "desc" => {
+                let text = collapse_ws(&clean_text(&child.text())).trim().to_string();
+                if !text.is_empty() {
+                    blocks.push(Block::Paragraph(vec![Inline::plain(text)]));
+                }
+            }
+            "text" => {
+                let mut inlines = Vec::new();
+                collect_svg_text_inlines(child, ctx, link, &mut inlines);
+                if !crate::model::inlines_are_empty(&inlines) {
+                    blocks.push(Block::Paragraph(inlines));
+                }
+            }
+            "image" => {
+                let alt = svg_accessible_label(child);
+                let src = child.attr_any("href").or_else(|| child.attr_any("src")).unwrap_or("");
+                let source = ctx.image_source(src)?;
+                if source.is_some() || !alt.is_empty() {
+                    let image =
+                        Inline::Image { alt, source: source.unwrap_or(ImageSource::Unavailable) };
+                    let inline = match link {
+                        Some(target) => {
+                            Inline::Link { content: vec![image], target: target.clone() }
+                        }
+                        None => image,
+                    };
+                    blocks.push(Block::Paragraph(vec![inline]));
+                }
+            }
+            "foreignObject" => {
+                blocks.extend(crate::shared::html::to_blocks(child, css, ctx)?);
+            }
+            "a" => {
+                let target = child.attr_any("href").and_then(|href| ctx.link_target(href));
+                collect_svg_blocks(child, css, ctx, target.as_ref().or(link), blocks)?;
+            }
+            _ => collect_svg_blocks(child, css, ctx, link, blocks)?,
+        }
+    }
+    Ok(())
+}
+
+fn svg_accessible_label(elem: &Element) -> String {
+    let mut parts = Vec::new();
+    for child in elem.child_elems() {
+        if matches!(child.local.as_str(), "title" | "desc") {
+            let text = collapse_ws(&clean_text(&child.text())).trim().to_string();
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn collect_svg_text_inlines(
+    elem: &Element,
+    ctx: &ChapterCtx<'_, '_>,
+    inherited_link: Option<&LinkTarget>,
+    out: &mut Vec<Inline>,
+) {
+    use crate::package::xml::Node;
+    let mut buf = String::new();
+    let flush_buf = |buf: &mut String, out: &mut Vec<Inline>, link: Option<&LinkTarget>| {
+        let text = collapse_ws(&clean_text(buf));
+        let text = if out.is_empty() { text.trim_start() } else { text.as_str() };
+        if !text.is_empty() {
+            let inline = Inline::plain(text.to_string());
+            match link {
+                Some(target) => {
+                    out.push(Inline::Link { content: vec![inline], target: target.clone() })
+                }
+                None => out.push(inline),
+            }
+        }
+        buf.clear();
+    };
+    for node in &elem.children {
+        match node {
+            Node::Text(t) => buf.push_str(t),
+            Node::Elem(child) => match child.local.as_str() {
+                "title" | "desc" | "defs" | "style" | "script" | "metadata" => {}
+                "a" => {
+                    flush_buf(&mut buf, out, inherited_link);
+                    let target = child.attr_any("href").and_then(|href| ctx.link_target(href));
+                    let mut inner = Vec::new();
+                    collect_svg_text_inlines(child, ctx, None, &mut inner);
+                    if !crate::model::inlines_are_empty(&inner) {
+                        match target.or_else(|| inherited_link.cloned()) {
+                            Some(target) => out.push(Inline::Link { content: inner, target }),
+                            None => out.extend(inner),
+                        }
+                    }
+                }
+                _ => {
+                    // `<tspan>` / `<textPath>`: preserve text inline.
+                    let nested = child.text();
+                    if !nested.is_empty() {
+                        if !buf.is_empty()
+                            && !buf.ends_with(char::is_whitespace)
+                            && !nested.starts_with(char::is_whitespace)
+                        {
+                            buf.push(' ');
+                        }
+                        buf.push_str(&nested);
+                    }
+                }
+            },
+        }
+    }
+    flush_buf(&mut buf, out, inherited_link);
+    if let Some(Inline::Text { text, .. }) = out.last_mut() {
+        let trimmed = text.trim_end();
+        if trimmed.len() != text.len() {
+            *text = trimmed.to_string();
+        }
+    }
 }
 
 /// markitai: the href of the picture the package names as the book's cover:
@@ -485,12 +676,8 @@ mod tests {
         assert_eq!(doc.assets.len(), 1);
         assert_eq!(pictures(&doc), ["Front"]);
         // A `cover` meta naming no image item names no cover.
-        let doc = parse(&covered_book(
-            r#"<meta name="cover" content="c0"/>"#,
-            "",
-            "<p>Text.</p>",
-        ))
-        .unwrap();
+        let doc = parse(&covered_book(r#"<meta name="cover" content="c0"/>"#, "", "<p>Text.</p>"))
+            .unwrap();
         assert!(doc.assets.is_empty());
     }
 
@@ -542,5 +729,144 @@ mod tests {
             })
             .collect::<String>();
         assert_eq!(text, "chapter text", "sixty-four itemrefs naming one part");
+    }
+
+    #[test]
+    fn rootfile_prefers_oebps_package_over_alternate_pdf_rendition() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        let parts: &[(&str, &[u8])] = &[
+            (
+                "META-INF/container.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles>
+                    <rootfile full-path="PDF/book.pdf" media-type="application/pdf"/>
+                    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+                  </rootfiles>
+                </container>"#,
+            ),
+            ("PDF/book.pdf", b"%PDF-1.4\n\xff\xfe\xfd binary pdf bytes"),
+            (
+                "OEBPS/content.opf",
+                br#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Book</dc:title></metadata>
+                  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+                  <spine><itemref idref="c1"/></spine>
+                </package>"#,
+            ),
+            (
+                "OEBPS/ch1.xhtml",
+                br#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hello from OPF.</p></body></html>"#,
+            ),
+        ];
+        for (name, body) in parts {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(body).unwrap();
+        }
+        let doc = parse(&w.finish().unwrap().into_inner()).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("Hello from OPF."), "{md}");
+    }
+
+    #[test]
+    fn rootfile_falls_back_to_first_entry_when_media_type_is_absent() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        let parts: &[(&str, &[u8])] = &[
+            (
+                "META-INF/container.xml",
+                br#"<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="content.opf"/></rootfiles>
+                </container>"#,
+            ),
+            (
+                "content.opf",
+                br#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata/>
+                  <manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>
+                  <spine><itemref idref="c1"/></spine>
+                </package>"#,
+            ),
+            (
+                "ch1.xhtml",
+                br#"<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Fallback OK.</p></body></html>"#,
+            ),
+        ];
+        for (name, body) in parts {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(body).unwrap();
+        }
+        let doc = parse(&w.finish().unwrap().into_inner()).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("Fallback OK."), "{md}");
+    }
+
+    #[test]
+    fn svg_spine_chapters_extract_text_metadata_images_and_vector_fallback() {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        let parts: &[(&str, &[u8])] = &[
+            (
+                "META-INF/container.xml",
+                br#"<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>"#,
+            ),
+            (
+                "EPUB/package.opf",
+                br#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG Book</dc:title></metadata>
+                  <manifest>
+                    <item id="s1" href="page1.svg" media-type="image/svg+xml"/>
+                    <item id="s2" href="page2.svg" media-type="image/svg+xml"/>
+                    <item id="img" href="fig.png" media-type="image/png"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="s1"/>
+                    <itemref idref="s2"/>
+                  </spine>
+                </package>"#,
+            ),
+            (
+                "EPUB/page1.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 100 100">
+                  <defs><style>.fil0 { fill: red; }</style></defs>
+                  <title>Diagram Title</title>
+                  <desc>Diagram description</desc>
+                  <g>
+                    <metadata>ignored metadata</metadata>
+                    <path d="M0 0 L10 10"/>
+                    <text x="0" y="10">Test passes <tspan>with tspan</tspan></text>
+                    <image xlink:href="fig.png"><title>Figure A</title></image>
+                  </g>
+                </svg>"#,
+            ),
+            (
+                "EPUB/page2.svg",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M0 0 L10 10"/></svg>"#,
+            ),
+            ("EPUB/fig.png", b"png-bytes"),
+        ];
+        for (name, body) in parts {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(body).unwrap();
+        }
+        let doc = parse(&w.finish().unwrap().into_inner()).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("Diagram Title"), "{md}");
+        assert!(md.contains("Diagram description"), "{md}");
+        assert!(md.contains("Test passes with tspan"), "{md}");
+        assert!(!md.contains(".fil0"), "CSS inside defs must be skipped: {md}");
+        assert!(!md.contains("ignored metadata"), "{md}");
+        // Both fig.png (from page1) and pure-vector page2.svg are retained as assets.
+        let origins: Vec<&str> = doc.assets.iter().map(|a| a.origin_part.as_str()).collect();
+        assert_eq!(origins, ["EPUB/fig.png", "EPUB/page2.svg"]);
+        assert_eq!(pictures(&doc), ["Figure A", ""]);
     }
 }

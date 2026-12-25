@@ -334,7 +334,7 @@ fn escapes(chars: &[char], kinds: &[Option<Literal>], place: Place) -> Vec<Escap
             }
         }
     }
-    backticks(chars, kinds, &mut escape);
+    backticks(chars, kinds, place, &mut escape);
     let last_close = chars.iter().rposition(|&c| c == '>');
     let first_open = chars.iter().position(|&c| c == '[');
     for (at, &c) in chars.iter().enumerate() {
@@ -384,8 +384,10 @@ fn escapes(chars: &[char], kinds: &[Option<Literal>], place: Place) -> Vec<Escap
 /// renderer's code span is written as references, and another run is
 /// escaped when a later run of the same length (text or markup, escaped or
 /// not: a code span's end ignores backslashes) could close a code span it
-/// opens.
-fn backticks(chars: &[char], kinds: &[Option<Literal>], escape: &mut [Escape]) {
+/// opens. In table cells (`Place::Cell`), every run of a repeated length is
+/// escaped symmetrically (`\`code\``) so downstream renderers never see an
+/// unmatched closing backtick.
+fn backticks(chars: &[char], kinds: &[Option<Literal>], place: Place, escape: &mut [Escape]) {
     // Runs of one kind (text or markup), and whether a text run touches
     // markup backticks.
     let mut runs: Vec<(usize, usize, bool, bool)> = Vec::new();
@@ -410,6 +412,22 @@ fn backticks(chars: &[char], kinds: &[Option<Literal>], escape: &mut [Escape]) {
             at = end;
         }
         start = whole;
+    }
+    if place == Place::Cell {
+        let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for &(start, end, _, touching) in &runs {
+            if !touching {
+                *counts.entry(end - start).or_default() += 1;
+            }
+        }
+        for &(start, end, text, touching) in &runs {
+            if touching {
+                escape[start..end].fill(Escape::Reference);
+            } else if text && counts.get(&(end - start)).copied().unwrap_or(0) >= 2 {
+                escape[start..end].fill(Escape::Backslash);
+            }
+        }
+        return;
     }
     let mut later = std::collections::HashSet::new();
     for &(start, end, text, touching) in runs.iter().rev() {

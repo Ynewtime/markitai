@@ -319,8 +319,10 @@ impl Notebook {
     }
 
     /// A result or a display: Markdown when it has some, else its image,
-    /// else its plain text (a figure's `<Figure size ...>` is only the
-    /// object's name, so it gives way to the figure).
+    /// else converted HTML (when it yields meaningful Markdown, falling back
+    /// when empty/script-only/style-only), else LaTeX math, else plain text
+    /// (a figure's `<Figure size ...>` is only the object's name, so it gives
+    /// way to the figure).
     fn rich(&mut self, data: &Value, blocks: &mut Vec<String>) {
         let Some(data) = data.as_object() else {
             return;
@@ -347,6 +349,28 @@ impl Notebook {
             }
         }
         if shown {
+            return;
+        }
+        if let Some(html) = data.get("text/html").and_then(lenient_text)
+            && !html.trim().is_empty()
+            && html.len() <= TEXT_BUDGET
+            && let Ok(rendered) = crate::formats::html::fragment(&html)
+        {
+            let cleaned = terminal_text(&rendered);
+            let cleaned = cleaned.trim_matches('\n');
+            if !cleaned.trim().is_empty() {
+                if self.spend_text(cleaned.len()) {
+                    blocks.push(cleaned.to_owned());
+                }
+                return;
+            }
+        }
+        if let Some(latex) = data.get("text/latex").and_then(lenient_text)
+            && let Some(rendered) = latex_output(&latex)
+        {
+            if self.spend_text(rendered.len()) {
+                blocks.push(rendered);
+            }
             return;
         }
         match data.get("text/plain").and_then(lenient_text) {
@@ -467,6 +491,35 @@ impl Notebook {
         }
         text
     }
+}
+
+/// Normalize a `text/latex` cell output into Markdown math syntax.
+fn latex_output(raw: &str) -> Option<String> {
+    let text = terminal_text(raw);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (trimmed.len() >= 4 && trimmed.starts_with("$$") && trimmed.ends_with("$$"))
+        || (trimmed.len() >= 2 && trimmed.starts_with('$') && trimmed.ends_with('$'))
+    {
+        return Some(trimmed.to_owned());
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("\\[")
+        .and_then(|rest| rest.strip_suffix("\\]"))
+    {
+        let inner = inner.trim();
+        return (!inner.is_empty()).then(|| format!("$$\n{inner}\n$$"));
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("\\(")
+        .and_then(|rest| rest.strip_suffix("\\)"))
+    {
+        let inner = inner.trim();
+        return (!inner.is_empty()).then(|| format!("${inner}$"));
+    }
+    Some(format!("$$\n{trimmed}\n$$"))
 }
 
 pub(super) fn read(source: &str) -> Result<Document> {
@@ -617,7 +670,7 @@ mod tests {
                 {"output_type": "stream", "name": "stdout", "text": ["again\n"]},
                 {"output_type": "execute_result", "execution_count": 1,
                  "data": {"text/plain": ["   a  b\n", "0  1  2"],
-                          "text/html": "<table><tr><td>1</td></tr></table>"}},
+                          "text/html": "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"}},
                 {"output_type": "error", "ename": "ValueError", "evalue": "bad",
                  "traceback": ["\u{1b}[0;31m---------------\u{1b}[0m", "\u{1b}[0;31mValueError\u{1b}[0m: bad"]}
             ])),
@@ -627,10 +680,68 @@ mod tests {
         assert_eq!(
             doc.markdown,
             "# Title\n\n```python\nprint('hi')\ndf\n```\n\n```text\nhi\nagain\n```\n\n\
-             ```text\n   a  b\n0  1  2\n```\n\n```text\n---------------\nValueError: bad\n```\n\n\
+             | a | b |\n| --- | --- |\n| 1 | 2 |\n\n```text\n---------------\nValueError: bad\n```\n\n\
              ```\nraw text\n```"
         );
         assert!(doc.assets.is_empty());
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+    }
+
+    #[test]
+    fn html_output_strips_scripts_and_styles_and_falls_back_to_plain_when_empty() {
+        let doc = read(&notebook(json!([code(
+            "df",
+            json!([
+                {"output_type": "execute_result", "execution_count": 1, "data": {
+                    "text/plain": "fallback plain",
+                    "text/html": [
+                        "<div><style scoped>.dataframe { color: red; }</style>",
+                        "<script>alert('xss')</script>",
+                        "<table border=\"1\" class=\"dataframe\">",
+                        "<thead><tr><th></th><th>Metric</th><th>Score</th></tr></thead>",
+                        "<tbody><tr><th>0</th><td>F1</td><td>0.985</td></tr></tbody>",
+                        "</table></div>"
+                    ]
+                }},
+                {"output_type": "display_data", "data": {
+                    "text/plain": "kept plain fallback",
+                    "text/html": "<script>console.log('only script')</script><style>.x{}</style><div id=\"empty\"></div>"
+                }},
+                {"output_type": "display_data", "data": {
+                    "text/html": "<script>evil()</script><a href=\"javascript:alert(1)\">safe</a> <b>bold</b>"
+                }},
+                {"output_type": "execute_result", "execution_count": 2, "data": {
+                    "text/latex": "\\[E = mc^2\\]",
+                    "text/plain": "E = mc^2"
+                }}
+            ])
+        )])))
+        .unwrap();
+        assert!(
+            doc.markdown.contains("| Metric | Score |"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("| 0 | F1 | 0.985 |"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("```text\nkept plain fallback\n```"),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("safe **bold**"), "{}", doc.markdown);
+        assert!(
+            doc.markdown.contains("$$\nE = mc^2\n$$"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("<script"));
+        assert!(!doc.markdown.contains("alert("));
+        assert!(!doc.markdown.contains("javascript:"));
+        assert!(!doc.markdown.contains(".dataframe"));
         assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
     }
 
@@ -828,7 +939,7 @@ mod tests {
                 {"output_type": "stream", "text": 5},
                 {"output_type": "execute_result", "data": "text"},
                 {"output_type": "display_data", "data": {"image/png": "***not base64***"}},
-                {"output_type": "display_data", "data": {"text/html": "<b>x</b>", "application/json": {}}},
+                {"output_type": "display_data", "data": {"application/vnd.widget+json": {}, "application/json": {}}},
                 {"output_type": "error"},
                 {"output_type": "future"}
             ]))
@@ -843,7 +954,7 @@ mod tests {
         assert!(
             doc.warnings
                 .iter()
-                .any(|w| w.contains("application/json, text/html")),
+                .any(|w| w.contains("application/json, application/vnd.widget+json")),
             "{:?}",
             doc.warnings
         );

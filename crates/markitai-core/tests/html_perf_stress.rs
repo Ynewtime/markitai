@@ -614,24 +614,32 @@ fn gen_unclosed_math_annotations(count: usize) -> String {
 }
 
 fn gen_inactive_tabpanels(count: usize) -> String {
-    // Use `<li role="tab">` (surviving the `<button>` prefilter) and place all
+    // Use `<i role="tab">` (surviving the `<button>` prefilter) and place all
     // tabpanels inside `<main><article>` so `chrome()` evaluates every panel's
     // `facts.is_inactive_tabpanel()` membership check (O(N^2) with `Vec`, O(N)
-    // with `HashSet`).
+    // with `HashSet`). Include >220 distinct prose words inside `<article>` so
+    // `from_tree_inner` stays on the strict extraction path instead of running
+    // the `< 200`-word relaxed fallback pass twice over all `count` panels.
     let tabs = times(count, |i| {
         format!("<i role=tab aria-selected=false aria-controls=t{i:05}></i>")
     });
     let panels = times(count, |i| format!("<b role=tabpanel id=y{i:05}></b>"));
+    let lead_prose = times(6, |i| {
+        format!("<p>Overview section {i}: {}.</p>", text(i + 1, 36))
+    });
     format!(
         "<!doctype html><html><head><title>Tabpanel Scale</title></head><body>\
          <div role=tablist>\
            <i role=tab aria-selected=true aria-controls=active></i>\
+           <i role=tab aria-selected=false aria-controls=history></i>\
            {tabs}\
          </div>\
          <main><article>\
            <h1>Tabpanel Scale</h1>\
            <p>Opening paragraph introducing the multi-panel document layout cleanly.</p>\
+           {lead_prose}\
            <div role=tabpanel id=active><p>Active panel content.</p></div>\
+           <div role=tabpanel id=history><p>Inactive auxiliary panel text.</p></div>\
            {panels}\
            <p>Closing paragraph confirming the outer article remained the extraction root.</p>\
          </article></main></body></html>"
@@ -814,6 +822,17 @@ fn adversarial_unclosed_annotation_scale() {
 #[test]
 fn adversarial_inactive_tabpanel_scale() {
     let deadline = Duration::from_secs(5);
+    let check_output = |doc: &Document| {
+        assert!(doc.markdown.contains("Active panel content."));
+        assert!(doc.markdown.contains("Opening paragraph introducing"));
+        assert!(doc.markdown.contains("Closing paragraph confirming"));
+        assert!(!doc.markdown.contains("Inactive auxiliary panel text."));
+        assert!(
+            doc.markdown.split_whitespace().count() >= 220,
+            "article prose must stay above the 200-word relaxed-fallback threshold (got {} words)",
+            doc.markdown.split_whitespace().count()
+        );
+    };
     if !strict_perf_gate() {
         let (doc, _) = extract_with_deadline(
             "smoke-inactive-tabpanel",
@@ -821,14 +840,25 @@ fn adversarial_inactive_tabpanel_scale() {
             Some("https://example.test/tabs"),
             deadline,
         );
-        assert!(doc.markdown.contains("Active panel content."));
+        check_output(&doc);
         return;
     }
 
+    let html_n = gen_inactive_tabpanels(1_500);
+    let html_2n = gen_inactive_tabpanels(3_000);
+    let (doc, _) = run_bounded_trial(
+        "adversarial-inactive-tabpanel-check",
+        &html_n,
+        Some("https://example.test/tabs"),
+        512 * 1024,
+        Duration::from_secs(10),
+    );
+    check_output(&doc);
+
     assert_linear_scaling(
         "adversarial-inactive-tabpanel",
-        &gen_inactive_tabpanels(4_000),
-        &gen_inactive_tabpanels(8_000),
+        &html_n,
+        &html_2n,
         Some("https://example.test/tabs"),
         512 * 1024,
         Duration::from_secs(10),

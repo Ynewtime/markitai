@@ -146,7 +146,7 @@ fn declared_file_and_aggregate_limits_reject_before_large_reads() {
 
 #[test]
 fn unsupported_containers_are_explicit_and_broken_iwa_is_not_empty_success() {
-    for marker in ["index.xml", "index.xml.gz", "Index.zip", ".iwpv2"] {
+    for marker in ["index.xml", "index.xml.gz", ".iwpv2"] {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join(marker), b"unsupported container").unwrap();
         assert!(matches!(
@@ -154,6 +154,14 @@ fn unsupported_containers_are_explicit_and_broken_iwa_is_not_empty_success() {
             Err(crate::Error::Unsupported(_))
         ));
     }
+    let bad_index_zip = tempfile::tempdir().unwrap();
+    fs::write(bad_index_zip.path().join("Index.zip"), b"not a zip").unwrap();
+    assert!(
+        extract_directory(bad_index_zip.path())
+            .unwrap_err()
+            .to_string()
+            .contains("invalid ZIP")
+    );
     let (_temp, root) = fixture();
     let name = inventory(&root)
         .unwrap()
@@ -171,6 +179,125 @@ fn unsupported_containers_are_explicit_and_broken_iwa_is_not_empty_success() {
     );
     let temp = tempfile::tempdir().unwrap();
     assert!(extract_directory(temp.path()).is_err());
+}
+
+#[test]
+fn index_zip_directory_and_single_file_packages_decode_and_enforce_caps() {
+    use std::io::Write;
+    let mut doc = iwork::Document::new_spreadsheet("SheetA", "TableA", 2, 2).unwrap();
+    doc.set_cell("TableA", 0, 0, iwork::table::CellValue::Text("Key".into()))
+        .unwrap();
+    doc.set_cell("TableA", 1, 0, iwork::table::CellValue::Text("Val".into()))
+        .unwrap();
+    let saved_dir = tempfile::tempdir().unwrap();
+    let saved_path = saved_dir.path().join("base.numbers");
+    doc.save(&saved_path).unwrap();
+    let raw_zip = fs::read(&saved_path).unwrap();
+
+    // Repack Index/*.iwa into Index.zip while keeping Metadata/* outside.
+    let mut outer_archive = zip::ZipArchive::new(Cursor::new(&raw_zip)).unwrap();
+    let mut index_zip_buf = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut metadata_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..outer_archive.len() {
+        let mut entry = outer_archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        if entry.is_dir() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name.starts_with("Index/") {
+            index_zip_buf
+                .start_file(&name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            index_zip_buf.write_all(&bytes).unwrap();
+        } else {
+            metadata_entries.push((name, bytes));
+        }
+    }
+    let index_zip_bytes = index_zip_buf.finish().unwrap().into_inner();
+
+    // 1. Directory package with Index.zip + Metadata/Properties.plist succeeds.
+    let dir_pkg = tempfile::tempdir().unwrap();
+    let pkg_root = dir_pkg.path().join("packed.numbers");
+    fs::create_dir_all(&pkg_root).unwrap();
+    fs::write(pkg_root.join("Index.zip"), &index_zip_bytes).unwrap();
+    for (name, bytes) in &metadata_entries {
+        let dst = pkg_root.join(name);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(dst, bytes).unwrap();
+    }
+    let extracted_dir = extract_directory(&pkg_root).unwrap();
+    assert!(extracted_dir.markdown.contains("Key"));
+    assert!(extracted_dir.markdown.contains("Val"));
+
+    // 2. Directory package with Index.zip ONLY (missing Metadata/Properties.plist) fails.
+    let missing_props = tempfile::tempdir().unwrap();
+    fs::write(missing_props.path().join("Index.zip"), &index_zip_bytes).unwrap();
+    assert!(
+        extract_directory(missing_props.path())
+            .unwrap_err()
+            .to_string()
+            .contains("Metadata/Properties.plist")
+    );
+
+    // 3. Single-file ZIP with nested Index.zip succeeds and matches directory output.
+    let mut single_zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    single_zip
+        .start_file("Index.zip", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    single_zip.write_all(&index_zip_bytes).unwrap();
+    for (name, bytes) in &metadata_entries {
+        single_zip
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        single_zip.write_all(bytes).unwrap();
+    }
+    let single_bytes = single_zip.finish().unwrap().into_inner();
+    let extracted_zip = extract(&single_bytes).unwrap();
+    assert_eq!(extracted_zip.markdown, extracted_dir.markdown);
+
+    // 4. Path traversal inside Index.zip is rejected.
+    let mut bad_inner = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    bad_inner
+        .start_file(
+            "../Index/Document.iwa",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+    bad_inner.write_all(b"evil").unwrap();
+    let bad_inner_bytes = bad_inner.finish().unwrap().into_inner();
+    let traversal_dir = tempfile::tempdir().unwrap();
+    fs::write(traversal_dir.path().join("Index.zip"), &bad_inner_bytes).unwrap();
+    assert!(
+        extract_directory(traversal_dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("unsafe ZIP entry name")
+    );
+
+    // 5. Zip bomb inside Index.zip is rejected before decompression.
+    let mut bomb_inner = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    bomb_inner
+        .start_file(
+            "Index/bomb.bin",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated),
+        )
+        .unwrap();
+    let zeros = [0u8; 65536];
+    for _ in 0..=MAX_PART / zeros.len() {
+        bomb_inner.write_all(&zeros).unwrap();
+    }
+    let bomb_bytes = bomb_inner.finish().unwrap().into_inner();
+    let bomb_dir = tempfile::tempdir().unwrap();
+    fs::write(bomb_dir.path().join("Index.zip"), &bomb_bytes).unwrap();
+    assert!(
+        extract_directory(bomb_dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds its size limit")
+    );
 }
 
 #[test]

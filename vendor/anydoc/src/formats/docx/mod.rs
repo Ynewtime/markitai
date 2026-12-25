@@ -1341,4 +1341,76 @@ mod tests {
         assert_eq!(doc.blocks.len(), 1);
         assert!(total >= alone + inner.len() as u64, "{total} < {alone} + {}", inner.len());
     }
+
+    #[test]
+    fn low_byte_and_pua_w_sym_codes_map_identically_for_legacy_symbol_fonts() {
+        let doc = body_doc(
+            r#"<w:p><w:r><w:t>Ops: </w:t><w:sym w:font="Symbol" w:char="00DA"/>
+            <w:sym w:font="Symbol" w:char="F0DA"/>
+            <w:t> </w:t><w:sym w:font="Wingdings" w:char="00FC"/>
+            <w:sym w:font="Wingdings" w:char="F0FC"/></w:r></w:p>"#,
+        );
+        assert_eq!(plain_paragraphs(&doc), ["Ops: ∨∨ ✓✓"]);
+    }
+
+    #[test]
+    fn checkbox_numbering_and_w14_sdt_task_lists_preserve_checked_state() {
+        // Pandoc-style numbering task list (`☐` / `☒` bullet lvlText + blank
+        // bullet continuation + nested task & ordered sublists).
+        let numbering = format!(
+            r#"<w:numbering {W}>
+            <w:abstractNum w:abstractNumId="990">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val=" "/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>
+            </w:abstractNum>
+            <w:abstractNum w:abstractNumId="992">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="☐"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>
+                <w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/><w:lvlText w:val="☐"/><w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr></w:lvl>
+            </w:abstractNum>
+            <w:abstractNum w:abstractNumId="993">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="☒"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>
+                <w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/><w:lvlText w:val="☑"/><w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr></w:lvl>
+            </w:abstractNum>
+            <w:abstractNum w:abstractNumId="994">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl>
+            </w:abstractNum>
+            <w:num w:numId="1000"><w:abstractNumId w:val="990"/></w:num>
+            <w:num w:numId="1001"><w:abstractNumId w:val="992"/></w:num>
+            <w:num w:numId="1002"><w:abstractNumId w:val="993"/></w:num>
+            <w:num w:numId="1003"><w:abstractNumId w:val="994"/></w:num>
+            </w:numbering>"#
+        );
+        let document = format!(
+            r#"<w:document {W} xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1001"/></w:numPr></w:pPr><w:r><w:t>Unchecked</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1002"/></w:numPr></w:pPr><w:r><w:t>Checked</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1000"/></w:numPr></w:pPr><w:r><w:t>with continuation</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1002"/></w:numPr></w:pPr><w:r><w:t>Checked sublist</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1003"/></w:numPr></w:pPr>
+                <w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="1"/></w14:checkbox></w:sdtPr>
+                <w:sdtContent><w:r><w:t>☒</w:t></w:r></w:sdtContent></w:sdt>
+                <w:r><w:t xml:space="preserve"> SDT done</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1003"/></w:numPr></w:pPr>
+                <w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr>
+                <w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt>
+                <w:r><w:t xml:space="preserve"> SDT todo</w:t></w:r></w:p>
+            <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1003"/></w:numPr></w:pPr>
+                <w:r><w:t>☐ Literal box bullet</w:t></w:r></w:p>
+            <w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="1"/></w14:checkbox></w:sdtPr>
+                <w:sdtContent><w:p><w:r><w:t>☒ Block SDT item</w:t></w:r></w:p></w:sdtContent></w:sdt>
+            </w:body></w:document>"#
+        );
+        let bytes =
+            docx_parts(&[("word/document.xml", &document), ("word/numbering.xml", &numbering)]);
+        let doc = parse(&bytes).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("- [ ] Unchecked"), "{md}");
+        assert!(md.contains("- [x] Checked"), "{md}");
+        assert!(md.contains("with continuation"), "{md}");
+        assert!(md.contains("- [x] Checked sublist"), "{md}");
+        assert!(md.contains("- [x] SDT done"), "{md}");
+        assert!(md.contains("- [ ] SDT todo"), "{md}");
+        assert!(md.contains("- [ ] Literal box bullet"), "{md}");
+        assert!(md.contains("[x] Block SDT item"), "{md}");
+        assert!(!md.contains('☐') && !md.contains('☒') && !md.contains('☑'), "{md}");
+    }
 }

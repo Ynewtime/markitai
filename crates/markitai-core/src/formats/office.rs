@@ -499,8 +499,77 @@ fn run_link<'a>(run: &Node, rels: &'a BTreeMap<String, Relationship>) -> Option<
     safe_link(&relationship.target)
 }
 
-/// A paragraph's text: runs, with a break as a newline, and runs of one
-/// hyperlink as one `[text](url)`.
+/// Monospaced font families commonly used for inline code in slides.
+const MONOSPACE_FAMILIES: &[&str] = &[
+    "courier",
+    "courier new",
+    "consolas",
+    "menlo",
+    "monaco",
+    "lucida console",
+    "lucida sans typewriter",
+    "inconsolata",
+    "source code pro",
+    "fira code",
+    "cascadia code",
+    "hack",
+    "anonymous pro",
+    "fixedsys",
+    "terminal",
+];
+
+fn is_monospace_font(font: &str) -> bool {
+    let name = font
+        .trim()
+        .trim_matches(['\'', '"'])
+        .trim()
+        .to_ascii_lowercase();
+    if MONOSPACE_FAMILIES.contains(&name.as_str())
+        || name
+            .split([' ', '-', '_'])
+            .any(|word| matches!(word, "mono" | "monospace" | "monospaced"))
+    {
+        return true;
+    }
+    let family = name.split('-').next().unwrap_or_default();
+    let family = ["psmt", "ps", "mt"]
+        .iter()
+        .find_map(|suffix| family.strip_suffix(suffix))
+        .unwrap_or(family);
+    MONOSPACE_FAMILIES.iter().any(|known| {
+        known.as_bytes().first() == family.as_bytes().first()
+            && known.bytes().filter(|&b| b != b' ').eq(family.bytes())
+    }) || (family.len() > 4 && family.ends_with("mono"))
+}
+
+fn apply_rpr_style(rpr: &Node, style: &mut anydoc::model::Style) {
+    let on_off = |name: &str| {
+        rpr.attr(name).and_then(|v| match v {
+            "1" | "true" | "on" => Some(true),
+            "0" | "false" | "off" => Some(false),
+            _ => None,
+        })
+    };
+    if let Some(bold) = on_off("b") {
+        style.bold = bold;
+    }
+    if let Some(italic) = on_off("i") {
+        style.italic = italic;
+    }
+    if let Some(strike) = rpr.attr("strike") {
+        style.strike = matches!(strike, "sngStrike" | "dblStrike");
+    }
+    if let Some(face) = rpr
+        .child(Ns::Drawing, "latin")
+        .and_then(|latin| latin.attr("typeface"))
+    {
+        style.code = is_monospace_font(face);
+    }
+}
+
+/// A paragraph's text: runs with `<a:rPr>` styles and context-aware Markdown
+/// escaping, breaks as newlines, and adjacent runs of one hyperlink as one
+/// `[text](url)`.
 #[cfg(test)]
 fn paragraph_text(paragraph: &Node, rels: &BTreeMap<String, Relationship>) -> String {
     let budget = std::cell::Cell::new(MAX_TOTAL_HYPERLINK_BYTES);
@@ -512,78 +581,176 @@ fn paragraph_text_budgeted(
     rels: &BTreeMap<String, Relationship>,
     link_budget: &std::cell::Cell<usize>,
 ) -> String {
+    paragraph_text_in(paragraph, rels, link_budget, super::Place::Text, true)
+}
+
+fn paragraph_text_in(
+    paragraph: &Node,
+    rels: &BTreeMap<String, Relationship>,
+    link_budget: &std::cell::Cell<usize>,
+    place: super::Place,
+    escape_blocks: bool,
+) -> String {
+    use anydoc::model::{Inline, LinkTarget, Style};
+
     enum Piece<'a> {
-        Text(String, Option<&'a str>),
+        Run {
+            text: String,
+            style: Style,
+            link: Option<&'a str>,
+        },
         Break,
     }
+
     fn collect<'a>(
         node: &Node,
+        base_style: Style,
         rels: &'a BTreeMap<String, Relationship>,
         pieces: &mut Vec<Piece<'a>>,
     ) {
         if node.is(Ns::Drawing, "r") || node.is(Ns::Drawing, "fld") {
             let mut text = String::new();
             append_run(node, &mut text);
-            pieces.push(Piece::Text(text, run_link(node, rels)));
+            let mut style = base_style;
+            if let Some(rpr) = node.child(Ns::Drawing, "rPr") {
+                apply_rpr_style(rpr, &mut style);
+            }
+            pieces.push(Piece::Run {
+                text,
+                style,
+                link: run_link(node, rels),
+            });
         } else if node.is(Ns::Drawing, "t") {
-            pieces.push(Piece::Text(node.text.clone(), None));
+            pieces.push(Piece::Run {
+                text: node.text.clone(),
+                style: base_style,
+                link: None,
+            });
         } else if node.is(Ns::Drawing, "br") {
             pieces.push(Piece::Break);
         } else {
             for child in &node.children {
-                collect(child, rels, pieces);
+                collect(child, base_style, rels, pieces);
             }
         }
     }
+
+    let mut base_style = Style::PLAIN;
+    if let Some(def_rpr) = paragraph
+        .child(Ns::Drawing, "pPr")
+        .and_then(|ppr| ppr.child(Ns::Drawing, "defRPr"))
+    {
+        apply_rpr_style(def_rpr, &mut base_style);
+    }
+
     let mut pieces = Vec::new();
-    collect(paragraph, rels, &mut pieces);
-    let mut output = String::new();
+    collect(paragraph, base_style, rels, &mut pieces);
+
+    let mut inlines: Vec<Inline> = Vec::with_capacity(pieces.len());
     let mut at = 0;
     while at < pieces.len() {
         match &pieces[at] {
             Piece::Break => {
-                output.push('\n');
+                inlines.push(Inline::LineBreak);
                 at += 1;
             }
-            Piece::Text(text, None) => {
-                output.push_str(text);
+            Piece::Run {
+                text,
+                style,
+                link: None,
+            } => {
+                inlines.push(Inline::Text {
+                    text: text.clone(),
+                    style: *style,
+                });
                 at += 1;
             }
-            Piece::Text(_, Some(target)) => {
-                let mut label = String::new();
-                while let Some(Piece::Text(text, Some(next))) = pieces.get(at)
-                    && next == target
+            Piece::Run {
+                link: Some(target), ..
+            } => {
+                let target = *target;
+                let mut group: Vec<(String, Style)> = Vec::new();
+                while let Some(Piece::Run {
+                    text,
+                    style,
+                    link: Some(next),
+                }) = pieces.get(at)
+                    && *next == target
                 {
-                    label.push_str(text);
+                    group.push((text.clone(), *style));
                     at += 1;
                 }
-                let words = label.trim();
-                if words.is_empty() {
-                    output.push_str(&label);
+                if group.iter().all(|(t, _)| t.trim().is_empty()) {
+                    for (text, style) in group {
+                        inlines.push(Inline::Text { text, style });
+                    }
                     continue;
                 }
                 let dest = super::destination(target);
                 let remaining = link_budget.get();
                 if dest.len() > remaining {
                     link_budget.set(0);
-                    output.push_str(&label);
+                    for (text, style) in group {
+                        inlines.push(Inline::Text { text, style });
+                    }
                     continue;
                 }
                 link_budget.set(remaining - dest.len());
-                let start = label.len() - label.trim_start().len();
-                output.push_str(&label[..start]);
-                output.push_str(&format!(
-                    "[{}]({dest})",
-                    words.replace('[', "\\[").replace(']', "\\]"),
-                ));
-                output.push_str(&label[start + words.len()..]);
+
+                // Move leading/trailing whitespace outside the `[label](url)` brackets.
+                let mut leading_ws = String::new();
+                let mut first = 0;
+                while first < group.len() && group[first].0.trim().is_empty() {
+                    leading_ws.push_str(&group[first].0);
+                    first += 1;
+                }
+                group.drain(..first);
+                if let Some((text, _)) = group.first_mut() {
+                    let lead = text.len() - text.trim_start().len();
+                    if lead > 0 {
+                        leading_ws.push_str(&text[..lead]);
+                        *text = text[lead..].to_owned();
+                    }
+                }
+                let mut trailing_ws = String::new();
+                while group.last().is_some_and(|(t, _)| t.trim().is_empty()) {
+                    let (removed, _) = group.pop().unwrap();
+                    trailing_ws.insert_str(0, &removed);
+                }
+                if let Some((text, _)) = group.last_mut() {
+                    let trimmed = text.trim_end().len();
+                    if trimmed < text.len() {
+                        trailing_ws.insert_str(0, &text[trimmed..]);
+                        text.truncate(trimmed);
+                    }
+                }
+                if !leading_ws.is_empty() {
+                    inlines.push(Inline::plain(leading_ws));
+                }
+                let content = group
+                    .into_iter()
+                    .map(|(text, style)| Inline::Text { text, style })
+                    .collect();
+                inlines.push(Inline::Link {
+                    content,
+                    target: LinkTarget::External(target.to_owned()),
+                });
+                if !trailing_ws.is_empty() {
+                    inlines.push(Inline::plain(trailing_ws));
+                }
             }
         }
     }
-    output
+
+    let rendered = super::render_presentation_inlines(&inlines, place);
+    if escape_blocks {
+        super::literal_heading_marks(&rendered)
+    } else {
+        rendered
+    }
 }
 
-/// A text body's paragraphs, one to a line, with hyperlinks.
+/// A text body's paragraphs, one to a line, with styles, escaping and hyperlinks.
 fn linked_text_body(
     node: &Node,
     rels: &BTreeMap<String, Relationship>,
@@ -593,6 +760,52 @@ fn linked_text_body(
         .iter()
         .filter(|node| node.is(Ns::Drawing, "p"))
         .map(|node| paragraph_text_budgeted(node, rels, link_budget))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A slide title shape's paragraphs: the first non-empty paragraph becomes the
+/// `# Heading` line (one-line, closing `#` escaped) and any trailing paragraphs
+/// stay ordinary escaped body lines.
+fn title_text_body(
+    node: &Node,
+    rels: &BTreeMap<String, Relationship>,
+    link_budget: &std::cell::Cell<usize>,
+) -> String {
+    let mut lines = Vec::new();
+    let mut headed = false;
+    for p in node
+        .children
+        .iter()
+        .filter(|node| node.is(Ns::Drawing, "p"))
+    {
+        if !headed {
+            let text = paragraph_text_in(p, rels, link_budget, super::Place::OneLine, false);
+            if !text.trim().is_empty() {
+                lines.push(format!(
+                    "# {}",
+                    super::literal_closing_hashes(text.trim_start())
+                ));
+                headed = true;
+            }
+        } else {
+            lines.push(paragraph_text_budgeted(p, rels, link_budget));
+        }
+    }
+    lines.join("\n")
+}
+
+/// A table cell's paragraphs, inline-escaped for `Place::Cell` without block
+/// escaping (since cells hold inline content only).
+fn cell_text_body(
+    node: &Node,
+    rels: &BTreeMap<String, Relationship>,
+    link_budget: &std::cell::Cell<usize>,
+) -> String {
+    node.children
+        .iter()
+        .filter(|node| node.is(Ns::Drawing, "p"))
+        .map(|node| paragraph_text_in(node, rels, link_budget, super::Place::Cell, false))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1059,7 +1272,7 @@ impl Reader<'_> {
                 if cell.attr("gridSpan").is_some_and(|v| v != "1") || cell.attr("rowSpan").is_some_and(|v| v != "1") {
                     self.warn(slide, "merged table cells retain their origin text and covered cells; Markdown has no merged-cell geometry");
                 }
-                super::super::text::cell(&cell.child(Ns::Drawing, "txBody").map(|body| linked_text_body(body, rels, &self.link_budget)).unwrap_or_default())
+                super::table_cell(&cell.child(Ns::Drawing, "txBody").map(|body| cell_text_body(body, rels, &self.link_budget)).unwrap_or_default())
             }).collect::<Vec<_>>()
         }).collect::<Vec<_>>();
         // A blank line on either side: a line after a table row is one more row.
@@ -1274,7 +1487,7 @@ impl Reader<'_> {
                     if let Some(body) = shape.child(Ns::Presentation, "txBody") {
                         let is_title = title.is_some_and(|title| std::ptr::eq(title, shape));
                         let (text, listed) = if is_title {
-                            (linked_text_body(body, rels, link_budget), false)
+                            (title_text_body(body, rels, link_budget), false)
                         } else {
                             listed_text_body(body, shape, context)
                         };
@@ -1283,12 +1496,7 @@ impl Reader<'_> {
                         if listed && !output.is_empty() && !output.ends_with("\n\n") {
                             output.push('\n');
                         }
-                        if is_title && !text.trim().is_empty() {
-                            output.push_str("# ");
-                            output.push_str(text.trim_start());
-                        } else {
-                            output.push_str(&text);
-                        }
+                        output.push_str(&text);
                         output.push_str(if listed { "\n\n" } else { "\n" });
                     }
                 }
@@ -1699,6 +1907,20 @@ pub(super) fn extract_presentation(bytes: &[u8]) -> Result<Document> {
         .document
         .metadata
         .insert("converter".into(), "native-presentation".into());
+    let metadata = super::office_meta::read(bytes, "pptx");
+    if let Some(title) = metadata.title() {
+        reader
+            .document
+            .metadata
+            .insert("title".into(), title.into());
+    }
+    let facts = metadata.document_meta();
+    if !facts.is_empty() {
+        reader
+            .document
+            .metadata
+            .insert("document_meta".into(), facts.into());
+    }
     Ok(reader.document)
 }
 
@@ -2765,5 +2987,120 @@ mod tests {
              ### Comments:\n* Ann: Is \\*this\\* final?\n* Bo: Yes."
         );
         assert!(document.warnings.is_empty(), "{:?}", document.warnings);
+    }
+
+    #[test]
+    fn pptx_preserves_inline_rpr_styles_and_escapes_markdown_and_generics() {
+        let styled_body = paragraphs(
+            "",
+            "",
+            &[
+                (
+                    0,
+                    "",
+                    concat!(
+                        r#"<a:r><a:rPr b="1"/><a:t>Important: </a:t></a:r>"#,
+                        r#"<a:r><a:rPr i="1"/><a:t>highlighted metric</a:t></a:r>"#,
+                        r#"<a:r><a:t> uses Option&lt;Vec&lt;String&gt;&gt; with *wildcards*, </a:t></a:r>"#,
+                        r#"<a:r><a:rPr strike="sngStrike"/><a:t>old</a:t></a:r>"#,
+                        r#"<a:r><a:t> and </a:t></a:r>"#,
+                        r#"<a:r><a:rPr><a:latin typeface="Consolas"/></a:rPr><a:t>run_cmd()</a:t></a:r>"#,
+                        r#"<a:r><a:t> plus |pipes|.</a:t></a:r>"#,
+                    ),
+                ),
+                (0, "", &run("# Hash prefix line and 1. literal numbering.")),
+                (
+                    0,
+                    r#"<a:defRPr b="1"/>"#,
+                    concat!(
+                        r#"<a:r><a:t>Default bold </a:t></a:r>"#,
+                        r#"<a:r><a:rPr b="0"/><a:t>plain override</a:t></a:r>"#,
+                    ),
+                ),
+            ],
+            20,
+        );
+        let styled_table = concat!(
+            r#"<p:graphicFrame><p:xfrm><a:off x="1" y="40"/></p:xfrm><a:graphic><a:graphicData><a:tbl>"#,
+            r#"<a:tr><a:tc><a:txBody><a:p><a:r><a:rPr b="1"/><a:t>Col</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"#,
+            r#"<a:tr><a:tc><a:txBody><a:p><a:r><a:t>&lt;script&gt; &amp; `code` *star* | pipe</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"#,
+            r#"</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
+        );
+        let bytes = package(
+            &[("rS", "slides/one.xml")],
+            vec![(
+                "ppt/slides/one.xml",
+                slide(&format!(
+                    "{}{styled_body}{styled_table}",
+                    shape("Vec&lt;T&gt; Issue #", "title", 10)
+                ))
+                .into_bytes(),
+            )],
+        );
+        let doc = extract_presentation(&bytes).unwrap();
+        assert_eq!(
+            doc.markdown,
+            "<!-- Slide number: 1 -->\n\
+             # Vec\\<T> Issue \\#\n\
+             **Important:** *highlighted metric* uses Option\\<Vec\\<String>> with \\*wildcards\\*, ~~old~~ and `run_cmd()` plus |pipes|.\n\
+             \\# Hash prefix line and 1. literal numbering.\n\
+             **Default bold** plain override\n\n\
+             | **Col** |\n\
+             | --- |\n\
+             | \\<script> & \\`code\\` \\*star\\* \\| pipe |"
+        );
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+    }
+
+    #[test]
+    fn pptx_extracts_core_properties_metadata_and_rejects_doctype() {
+        let core = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" "#,
+            r#"xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/">"#,
+            r#"<dc:title>Q2 Architecture Review</dc:title>"#,
+            r#"<dc:creator>Nadia Patel</dc:creator>"#,
+            r#"<dc:description>Quarterly deck</dc:description>"#,
+            r#"<dcterms:created>2026-01-15T00:00:00Z</dcterms:created>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let bytes = package(
+            &[("rS", "slides/one.xml")],
+            vec![
+                (
+                    "ppt/slides/one.xml",
+                    slide(&shape("Slide One", "title", 10)).into_bytes(),
+                ),
+                ("docProps/core.xml", core.as_bytes().to_vec()),
+            ],
+        );
+        let doc = extract_presentation(&bytes).unwrap();
+        assert_eq!(doc.metadata["title"], "Q2 Architecture Review");
+        assert_eq!(
+            doc.metadata["document_meta"],
+            serde_json::json!({
+                "authors": ["Nadia Patel"],
+                "date": "2026-01-15",
+                "description": "Quarterly deck",
+            })
+        );
+
+        let bomb = package(
+            &[("rS", "slides/one.xml")],
+            vec![
+                (
+                    "ppt/slides/one.xml",
+                    slide(&shape("Safe Slide", "title", 10)).into_bytes(),
+                ),
+                (
+                    "docProps/core.xml",
+                    b"<!DOCTYPE x [<!ENTITY a 'secret'>]><cp:coreProperties><dc:title>&a;</dc:title></cp:coreProperties>".to_vec(),
+                ),
+            ],
+        );
+        let doc = extract_presentation(&bomb).unwrap();
+        assert!(!doc.metadata.contains_key("title"));
+        assert!(!doc.metadata.contains_key("document_meta"));
+        assert!(doc.markdown.contains("# Safe Slide"));
     }
 }

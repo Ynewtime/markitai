@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// from its first attempt. Lock waits have the store's own busy timeout inside
 /// each attempt, so an attempt that waited that long is not repeated.
 pub(crate) const RETRY_WINDOW: Duration = if cfg!(test) {
-    Duration::from_millis(500)
+    Duration::from_millis(1_500)
 } else {
     Duration::from_secs(5)
 };
@@ -146,20 +146,22 @@ pub(crate) fn retrying<T>(
     loop {
         match attempt() {
             Ok(value) => return Ok(value),
-            Err(fault) if fault.transient && Instant::now() + wait < deadline => {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(LONGEST_RETRY_WAIT);
-            }
-            Err(_fault) => {
+            Err(fault) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if fault.transient && !remaining.is_zero() {
+                    std::thread::sleep(wait.min(remaining));
+                    wait = (wait * 2).min(LONGEST_RETRY_WAIT);
+                    continue;
+                }
                 #[cfg(test)]
                 eprintln!(
                     "{_store} unavailable ({}): {}",
-                    if _fault.transient {
+                    if fault.transient {
                         "transient, retries spent"
                     } else {
                         "permanent"
                     },
-                    _fault.detail
+                    fault.detail
                 );
                 return Err(unavailable());
             }
@@ -205,7 +207,12 @@ mod tests {
             .is_err()
         );
         assert!(calls > 3, "{calls}");
-        assert!(started.elapsed() < RETRY_WINDOW + Duration::from_secs(1));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= RETRY_WINDOW, "{elapsed:?} < {RETRY_WINDOW:?}");
+        assert!(
+            elapsed < RETRY_WINDOW + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
     }
 
     #[test]

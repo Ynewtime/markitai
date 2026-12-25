@@ -290,7 +290,23 @@ fn collect_blocks(
                 blocks.extend(parse_table(child, ctx)?);
             }
             "sdt" => {
-                if let Some(content) = child.find(ns::W, "sdtContent") {
+                if let Some(checked) = sdt_checkbox(child) {
+                    if let Some(content) = child.find(ns::W, "sdtContent") {
+                        let list_before = runs.list.len();
+                        let blocks_before = blocks.len();
+                        collect_blocks(content, ctx, blocks, runs)?;
+                        attach_block_checkbox(
+                            checked,
+                            &mut runs.list,
+                            list_before,
+                            blocks,
+                            blocks_before,
+                        );
+                    } else {
+                        runs.flush(blocks);
+                        blocks.push(Block::Paragraph(vec![Inline::Checkbox(checked)]));
+                    }
+                } else if let Some(content) = child.find(ns::W, "sdtContent") {
                     collect_blocks(content, ctx, blocks, runs)?;
                 }
             }
@@ -428,7 +444,7 @@ fn parse_paragraph(
 
     // Numbering resolves independently of heading semantics: a numbered
     // heading advances its sequence and keeps its number visible.
-    let Numbered { item: numbering, level } = resolve_numbering(ppr, pstyle_id, ctx)?;
+    let Numbered { item: numbering, level, checkbox } = resolve_numbering(ppr, pstyle_id, ctx)?;
     // markitai: where its lines start, and whether it is numbered at a level
     // that shows no marker, for the list before it.
     let place = Place {
@@ -499,6 +515,15 @@ fn parse_paragraph(
     });
     let size = walker.para_size;
     let mut pieces = walker.finish();
+    // markitai: preserve Word checkbox task list items (`☐`/`☑`/`☒` bullet
+    // numbering levels, or a literal leading ballot box inside a bullet item).
+    if let ParaKind::ListItem { key, .. } = &kind {
+        if let Some(checked) = checkbox {
+            prepend_checkbox(&mut pieces, checked);
+        } else if key.marker == crate::model::MarkerKind::Bullet {
+            promote_leading_checkbox(&mut pieces);
+        }
+    }
     // markitai: in the body, a monospaced paragraph opening with a bullet is
     // an item of a list typed by hand, not a line of code.
     let bullet = ctx.lists.is_some()
@@ -717,14 +742,18 @@ fn resolve_numbering(
     });
     // A numFmt of "none" is explicitly suppressed numbering.
     let Some(marker) = def.marker else {
-        return Ok(Numbered { item: None, level });
+        return Ok(Numbered { item: None, level, checkbox: None });
     };
     let (number, label) = if marker.ordered() {
         ctx.counters.borrow_mut().next(num_id, ilvl, instance)
     } else {
         (0, None)
     };
-    Ok(Numbered { item: Some((ilvl, ListKey { instance: num_id, marker }, number, label)), level })
+    Ok(Numbered {
+        item: Some((ilvl, ListKey { instance: num_id, marker }, number, label)),
+        level,
+        checkbox: def.checkbox,
+    })
 }
 
 /// A paragraph's numbering (see [`resolve_numbering`]).
@@ -735,6 +764,8 @@ struct Numbered {
     item: Option<(usize, ListKey, u64, Option<String>)>,
     /// markitai: the level it is numbered at, marker or not.
     level: Option<NumLevel>,
+    /// markitai: task-list checkbox state from a ballot-box bullet level.
+    checkbox: Option<bool>,
 }
 
 /// markitai: a numbering level a paragraph is set at.
@@ -764,6 +795,9 @@ struct InlineWalker<'a, 'b, 'e> {
     pieces: Vec<Piece>,
     current: Vec<Inline>,
     fields: Vec<FieldFrame>,
+    /// markitai: trim leading spaces on the text run right after a checkbox
+    /// so both renderers emit a single space between `[x]`/`[ ]` and text.
+    after_checkbox: bool,
 }
 
 impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
@@ -779,6 +813,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
             pieces: Vec::new(),
             current: Vec::new(),
             fields: Vec::new(),
+            after_checkbox: false,
         }
     }
 
@@ -793,6 +828,25 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
     }
 
     fn push(&mut self, inline: Inline) {
+        let inline = match inline {
+            Inline::Checkbox(checked) => {
+                self.after_checkbox = true;
+                Inline::Checkbox(checked)
+            }
+            Inline::Text { text, style } if self.after_checkbox => {
+                let trimmed = text.trim_start_matches([' ', '\t', '\u{a0}']);
+                if trimmed.is_empty() {
+                    return;
+                }
+                self.after_checkbox = false;
+                Inline::Text { text: trimmed.to_string(), style }
+            }
+            Inline::Anchor(id) => Inline::Anchor(id),
+            other => {
+                self.after_checkbox = false;
+                other
+            }
+        };
         match self.fields.last_mut() {
             Some(f) if f.in_result => f.inlines.push(inline),
             Some(_) => {}
@@ -873,7 +927,9 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                     }
                 }
                 "sdt" => {
-                    if let Some(content) = child.find(ns::W, "sdtContent") {
+                    if let Some(checked) = sdt_checkbox(child) {
+                        self.walk_checkbox_sdt(child, checked)?;
+                    } else if let Some(content) = child.find(ns::W, "sdtContent") {
                         self.walk(content)?;
                     }
                 }
@@ -882,6 +938,23 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                 "smartTag" | "ins" | "bdo" | "dir" | "moveTo" | "customXml" => self.walk(child)?,
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn walk_checkbox_sdt(&mut self, sdt: &Element, checked: bool) -> Result<(), ConvertError> {
+        self.push(Inline::Checkbox(checked));
+        if let Some(content) = sdt.find(ns::W, "sdtContent") {
+            let mut inner = self.nested();
+            inner.walk(content)?;
+            self.fonts.add(inner.fonts);
+            self.para_size.merge(inner.para_size);
+            let (mut inlines, attachments) = split_pieces(inner.finish());
+            strip_leading_checkbox_glyph(&mut inlines);
+            for inline in inlines {
+                self.push(inline);
+            }
+            self.push_blocks(attachments);
         }
         Ok(())
     }
@@ -1296,6 +1369,166 @@ fn form_field(ff_data: &Element) -> FormField {
         };
     }
     FormField { kind: Some(FormKind::Text), ..FormField::default() }
+}
+
+/// markitai: a Word 2010+ checkbox content control (`w:sdtPr/w14:checkbox`).
+fn sdt_checkbox(sdt: &Element) -> Option<bool> {
+    let cb = sdt.find(ns::W, "sdtPr")?.find(ns::W14, "checkbox")?;
+    let checked = cb
+        .find(ns::W14, "checked")
+        .and_then(|e| e.attr(ns::W14, "val").or_else(|| e.attr_any("val")))
+        .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+    Some(checked)
+}
+
+fn is_checkbox_placeholder(c: char) -> bool {
+    matches!(c, '☐' | '☑' | '☒' | '□' | '■')
+}
+
+/// markitai: strip a single leading visual checkbox glyph (and following
+/// spaces) from an SDT's `sdtContent` runs so the placeholder glyph is not
+/// duplicated after `Inline::Checkbox`.
+fn strip_leading_checkbox_glyph(inlines: &mut Vec<Inline>) {
+    let mut i = 0;
+    while i < inlines.len() {
+        match &mut inlines[i] {
+            Inline::Anchor(_) => {
+                i += 1;
+            }
+            Inline::Text { text, .. } => {
+                let trimmed = text.trim_start_matches([' ', '\t', '\u{a0}']);
+                if trimmed.is_empty() {
+                    inlines.remove(i);
+                    continue;
+                }
+                let mut chars = trimmed.chars();
+                if chars.next().is_some_and(is_checkbox_placeholder) {
+                    let rest = chars.as_str().trim_start_matches([' ', '\t', '\u{a0}']);
+                    if rest.is_empty() {
+                        inlines.remove(i);
+                    } else {
+                        *text = rest.to_string();
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
+/// markitai: trim leading spaces on the first visible text inline after an
+/// inserted `Inline::Checkbox`, skipping zero-width anchors.
+fn trim_leading_space_after_checkbox(inlines: &mut Vec<Inline>, start: usize) {
+    let mut i = start;
+    while i < inlines.len() {
+        match &mut inlines[i] {
+            Inline::Anchor(_) => i += 1,
+            Inline::Text { text, .. } => {
+                let trimmed = text.trim_start_matches([' ', '\t', '\u{a0}']);
+                if trimmed.is_empty() {
+                    inlines.remove(i);
+                    continue;
+                }
+                if trimmed.len() != text.len() {
+                    *text = trimmed.to_string();
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
+fn insert_checkbox_into_inlines(inlines: &mut Vec<Inline>, checked: bool) {
+    let first_non_anchor =
+        inlines.iter().position(|i| !matches!(i, Inline::Anchor(_))).unwrap_or(inlines.len());
+    if matches!(inlines.get(first_non_anchor), Some(Inline::Checkbox(_))) {
+        return;
+    }
+    inlines.insert(first_non_anchor, Inline::Checkbox(checked));
+    trim_leading_space_after_checkbox(inlines, first_non_anchor + 1);
+}
+
+fn prepend_checkbox(pieces: &mut Vec<Piece>, checked: bool) {
+    if let Some(Piece::Inlines(inlines)) = pieces.first_mut() {
+        insert_checkbox_into_inlines(inlines, checked);
+    } else {
+        pieces.insert(0, Piece::Inlines(vec![Inline::Checkbox(checked)]));
+    }
+}
+
+/// markitai: promote a bullet list item whose text opens with a ballot box
+/// (`☐` / `☑` / `☒`) followed by whitespace into an `Inline::Checkbox` item.
+fn promote_leading_checkbox(pieces: &mut [Piece]) {
+    let Some(Piece::Inlines(inlines)) = pieces.first_mut() else {
+        return;
+    };
+    let mut i = 0;
+    let len = inlines.len();
+    while i < len {
+        match &mut inlines[i] {
+            Inline::Anchor(_) => i += 1,
+            Inline::Text { text, .. } => {
+                let trimmed = text.trim_start_matches([' ', '\t', '\u{a0}']);
+                if trimmed.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let mut chars = trimmed.chars();
+                let checked = match chars.next() {
+                    Some('☐') => false,
+                    Some('☑' | '☒') => true,
+                    _ => return,
+                };
+                let after = chars.as_str();
+                // Require whitespace after the box (or the box filling this run
+                // with more inlines following), so inline prose symbols aren't
+                // misread.
+                let separated =
+                    after.starts_with([' ', '\t', '\u{a0}']) || (after.is_empty() && i + 1 < len);
+                if !separated {
+                    return;
+                }
+                let rest = after.trim_start_matches([' ', '\t', '\u{a0}']);
+                if rest.is_empty() {
+                    inlines[i] = Inline::Checkbox(checked);
+                    trim_leading_space_after_checkbox(inlines, i + 1);
+                } else {
+                    *text = rest.to_string();
+                    inlines.insert(i, Inline::Checkbox(checked));
+                }
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+fn attach_block_checkbox(
+    checked: bool,
+    list: &mut [ListEntry],
+    list_before: usize,
+    blocks: &mut Vec<Block>,
+    blocks_before: usize,
+) {
+    if list.len() > list_before
+        && let Some(Block::Paragraph(inlines)) = list[list_before].blocks.first_mut()
+    {
+        strip_leading_checkbox_glyph(inlines);
+        insert_checkbox_into_inlines(inlines, checked);
+        return;
+    }
+    if let Some(Block::Paragraph(inlines)) =
+        blocks[blocks_before..].iter_mut().find(|b| matches!(b, Block::Paragraph(_)))
+    {
+        strip_leading_checkbox_glyph(inlines);
+        insert_checkbox_into_inlines(inlines, checked);
+        return;
+    }
+    if list.len() == list_before && blocks.len() == blocks_before {
+        blocks.push(Block::Paragraph(vec![Inline::Checkbox(checked)]));
+    }
 }
 
 fn split_pieces(pieces: Vec<Piece>) -> (Vec<Inline>, Vec<Block>) {

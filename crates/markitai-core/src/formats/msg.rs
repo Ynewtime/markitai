@@ -14,6 +14,9 @@ const MAX_TEXT: u64 = 16 * 1024 * 1024;
 const MAX_ATTACHMENT: u64 = 64 * 1024 * 1024;
 const MAX_PROPERTIES: u64 = 1024 * 1024;
 const MAX_SUBOBJECTS: usize = 1024;
+const MAX_EMBEDDED_DEPTH: usize = 4;
+const MAX_EMBEDDED_MESSAGES: usize = 64;
+const MAX_MARKDOWN: usize = 32 * 1024 * 1024;
 const RECIPIENT: &str = "__recip_version1.0_#";
 const DISPLAY: [(u16, u32, &str); 3] = [(0x0e04, 1, "to"), (0x0e03, 2, "cc"), (0x0e02, 3, "bcc")];
 
@@ -389,10 +392,10 @@ impl<'a> Reader<'a> {
         decode_ansi(&bytes, codepage, warnings)
     }
 
-    fn objects(&self, prefix: &str) -> Result<Vec<PathBuf>> {
+    fn objects_in(&self, parent: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
         let mut objects = self
             .compound
-            .read_storage("/")
+            .read_storage(parent)
             .map_err(error)?
             .filter(|entry| entry.is_storage() && entry.name().starts_with(prefix))
             .map(|entry| entry.path().to_owned())
@@ -658,11 +661,12 @@ fn complete_distribution_list(
 
 fn recipient_headers(
     reader: &mut Reader<'_>,
+    root: &Path,
     codepage: Option<u32>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<u32, Vec<String>>> {
     let mut groups = BTreeMap::<u32, Vec<String>>::new();
-    for path in reader.objects(RECIPIENT)? {
+    for path in reader.objects_in(root, RECIPIENT)? {
         let recipient = (|| {
             let properties = reader.properties(&path, 8)?;
             let kind = properties.integer(0x0c15).unwrap_or(1);
@@ -704,73 +708,200 @@ struct Attachment {
     inline_candidate: bool,
 }
 
+struct EmbeddedMessage {
+    label: String,
+    markdown: String,
+}
+
+struct MessageAttachments {
+    files: Vec<Attachment>,
+    embedded: Vec<EmbeddedMessage>,
+}
+
+#[derive(Default)]
+struct ExtractState {
+    next_asset_index: usize,
+    embedded_count: usize,
+    assets: Vec<Asset>,
+    originals: HashSet<String>,
+    warnings: Vec<String>,
+}
+
 fn safe_name(name: &str, index: usize) -> String {
     format!("msg-{}-{}", index + 1, crate::output_name::attachment(name))
 }
 
-fn attachments(
+/// Strip directory prefixes and path-traversal segments (`../`, `..\`, leading
+/// `/` or `\`, or multi-segment paths) from an attachment display label while
+/// preserving single-component filenames (including a trailing `\` for
+/// Markdown bracket escaping).
+fn sanitize_display_name(raw: &str) -> String {
+    let cleaned = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let has_traversal_or_dir = cleaned.contains('/')
+        || cleaned.starts_with('\\')
+        || cleaned
+            .split(['/', '\\'])
+            .any(|seg| matches!(seg.trim(), ".." | "."))
+        || cleaned
+            .split('\\')
+            .filter(|seg| !seg.trim().is_empty())
+            .count()
+            > 1;
+    if has_traversal_or_dir {
+        cleaned
+            .rsplit(['/', '\\'])
+            .next()
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty() && !matches!(*seg, "." | ".."))
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn read_attachments(
     reader: &mut Reader<'_>,
+    root: &Path,
     codepage: Option<u32>,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<Attachment>> {
-    let mut attachments = Vec::new();
+    depth: usize,
+    state: &mut ExtractState,
+) -> Result<MessageAttachments> {
+    let mut files = Vec::new();
+    let mut embedded = Vec::new();
     for (index, path) in reader
-        .objects("__attach_version1.0_#")?
+        .objects_in(root, "__attach_version1.0_#")?
         .into_iter()
         .enumerate()
     {
+        enum Extracted {
+            File(Attachment),
+            Embedded(EmbeddedMessage),
+        }
         let result = (|| {
             let properties = reader.attachment_properties(&path)?;
             let method = properties.integer(0x3705).unwrap_or(1);
-            if method != 1 {
-                return Err(error(format!(
-                    "attachment method {method} is not supported (only by-value binary attachments are extracted)"
-                )));
+            match method {
+                1 => {
+                    let mut raw_label =
+                        reader.string(&path, 0x3707, codepage, &mut state.warnings)?;
+                    if raw_label.is_empty() {
+                        raw_label = reader.string(&path, 0x3704, codepage, &mut state.warnings)?;
+                    }
+                    let sanitized = sanitize_display_name(&raw_label);
+                    let label = if sanitized.is_empty() {
+                        format!("Attachment {}", index + 1)
+                    } else {
+                        sanitized
+                    };
+                    let cid = reader.string(&path, 0x3712, codepage, &mut state.warnings)?;
+                    let bytes = reader
+                        .binary(&path, 0x3701, MAX_ATTACHMENT)?
+                        .ok_or_else(|| error("attachment has no by-value data stream"))?;
+                    let asset_index = state.next_asset_index;
+                    state.next_asset_index += 1;
+                    let asset_source = if raw_label.is_empty() {
+                        label.as_str()
+                    } else {
+                        raw_label.as_str()
+                    };
+                    let name = safe_name(asset_source, asset_index);
+                    let (inline_candidate, invalid) = properties.inline_candidate();
+                    if invalid {
+                        state.warnings.push(format!(
+                            "MSG attachment {} has invalid or conflicting inline classification; its original data was retained as a download.",
+                            index + 1
+                        ));
+                    }
+                    Ok::<_, Error>(Extracted::File(Attachment {
+                        asset: Asset { name, bytes },
+                        label,
+                        cid,
+                        inline_candidate,
+                    }))
+                }
+                5 => {
+                    if depth >= MAX_EMBEDDED_DEPTH {
+                        return Err(error(format!(
+                            "embedded message nesting exceeds maximum depth ({MAX_EMBEDDED_DEPTH})"
+                        )));
+                    }
+                    if state.embedded_count >= MAX_EMBEDDED_MESSAGES {
+                        return Err(error(format!(
+                            "more than {MAX_EMBEDDED_MESSAGES} embedded messages"
+                        )));
+                    }
+                    let embedded_root = path.join("__substg1.0_3701000D");
+                    if !reader.compound.is_storage(&embedded_root) {
+                        return Err(error(
+                            "embedded message attachment has no PidTagAttachDataObject storage",
+                        ));
+                    }
+                    state.embedded_count += 1;
+                    let mut raw_label =
+                        reader.string(&path, 0x3707, codepage, &mut state.warnings)?;
+                    if raw_label.is_empty() {
+                        raw_label = reader.string(&path, 0x3704, codepage, &mut state.warnings)?;
+                    }
+                    if raw_label.is_empty() {
+                        raw_label = reader.string(&path, 0x3001, codepage, &mut state.warnings)?;
+                    }
+                    let (markdown, embedded_subject) =
+                        render_message(reader, &embedded_root, codepage, depth + 1, None, state)?;
+                    let mut label = sanitize_display_name(&raw_label);
+                    if label.is_empty() {
+                        label = sanitize_display_name(&embedded_subject);
+                    }
+                    Ok::<_, Error>(Extracted::Embedded(EmbeddedMessage { label, markdown }))
+                }
+                _ => Err(error(format!(
+                    "attachment method {method} is not supported (only by-value binary and embedded message attachments are extracted)"
+                ))),
             }
-            let mut label = reader.string(&path, 0x3707, codepage, warnings)?;
-            if label.is_empty() {
-                label = reader.string(&path, 0x3704, codepage, warnings)?;
-            }
-            if label.is_empty() {
-                label = format!("Attachment {}", index + 1);
-            }
-            let cid = reader.string(&path, 0x3712, codepage, warnings)?;
-            let bytes = reader
-                .binary(&path, 0x3701, MAX_ATTACHMENT)?
-                .ok_or_else(|| error("attachment has no by-value data stream"))?;
-            let name = safe_name(&label, index);
-            let (inline_candidate, invalid) = properties.inline_candidate();
-            if invalid {
-                warnings.push(format!(
-                    "MSG attachment {} has invalid or conflicting inline classification; its original data was retained as a download.",
-                    index + 1
-                ));
-            }
-            Ok::<_, Error>(Attachment {
-                asset: Asset { name, bytes },
-                label,
-                cid,
-                inline_candidate,
-            })
         })();
         match result {
-            Ok(attachment) => attachments.push(attachment),
-            Err(e) => warnings.push(format!(
+            Ok(Extracted::File(attachment)) => files.push(attachment),
+            Ok(Extracted::Embedded(msg)) => embedded.push(msg),
+            Err(e) => state.warnings.push(format!(
                 "MSG attachment {} was not extracted: {e}",
                 index + 1
             )),
         }
     }
-    Ok(attachments)
+    Ok(MessageAttachments { files, embedded })
 }
 
-/// An attachment name as a link label. Unlike EML, which follows the
-/// reference's `_` replacement, nothing is lost: brackets are escaped, and
-/// controls and angle brackets are handled as in a header.
+/// An attachment name as a link label. Path traversal and directory prefixes
+/// are stripped, controls and angle brackets are handled as in a header, and
+/// brackets and backslashes are escaped so the Markdown link cannot break.
 fn attachment_label(value: &str) -> String {
-    mail::safe_header(&value.replace('\\', "\\\\"))
+    let clean = sanitize_display_name(value);
+    mail::safe_header(&clean.replace('\\', "\\\\"))
         .replace('[', "\\[")
         .replace(']', "\\]")
+}
+
+fn quote(markdown: &str) -> String {
+    markdown
+        .lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                ">".to_owned()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn filetime(value: u64) -> Option<String> {
@@ -792,24 +923,60 @@ pub(super) fn extract(bytes: &[u8]) -> Result<Document> {
 
 pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSet<String>)> {
     let mut reader = Reader::new(bytes)?;
-    let root = Path::new("/");
-    let properties = reader.properties(root, 32)?;
+    let mut metadata = serde_json::Map::new();
+    let mut state = ExtractState::default();
+    let (markdown, _) = render_message(
+        &mut reader,
+        Path::new("/"),
+        None,
+        0,
+        Some(&mut metadata),
+        &mut state,
+    )?;
+    metadata.insert("converter".into(), "native-msg".into());
+    let document = Document {
+        markdown,
+        metadata,
+        assets: state.assets,
+        warnings: state.warnings,
+    };
+    Ok((document, state.originals))
+}
+
+fn render_message(
+    reader: &mut Reader<'_>,
+    root: &Path,
+    parent_codepage: Option<u32>,
+    depth: usize,
+    mut metadata: Option<&mut serde_json::Map<String, serde_json::Value>>,
+    state: &mut ExtractState,
+) -> Result<(String, String)> {
+    // MS-OXMSG §2.4.1: top-level message properties have a 32-byte header;
+    // embedded message objects inside PidTagAttachDataObject have a 24-byte header.
+    let header_len = if depth == 0 { 32 } else { 24 };
+    let properties = reader.properties(root, header_len)?;
     let codepage = properties
         .integer(0x3ffd)
-        .or_else(|| properties.integer(0x3fde));
-    let mut document = Document::default();
-    let subject = reader.string(root, 0x0037, codepage, &mut document.warnings)?;
-    let from = sender_header(&mut reader, root, codepage, &mut document.warnings)?;
+        .or_else(|| properties.integer(0x3fde))
+        .or(parent_codepage);
+    let html_codepage = properties.integer(0x3fde).or(codepage);
+
+    let subject = reader.string(root, 0x0037, codepage, &mut state.warnings)?;
+    let from = sender_header(reader, root, codepage, &mut state.warnings)?;
     let mut display = DISPLAY
         .into_iter()
-        .map(|(id, _, _)| reader.string(root, id, codepage, &mut document.warnings))
+        .map(|(id, _, _)| reader.string(root, id, codepage, &mut state.warnings))
         .collect::<Result<Vec<_>>>()?;
-    let recipients = if complete_distribution_list(&reader, &properties, &display)? {
-        document.warnings.push("MSG used the complete To/Cc/Bcc display fields without opening more than 1024 individual recipient objects.".into());
+    let recipients = if depth == 0 && complete_distribution_list(reader, &properties, &display)? {
+        state.warnings.push("MSG used the complete To/Cc/Bcc display fields without opening more than 1024 individual recipient objects.".into());
         BTreeMap::new()
     } else {
-        recipient_headers(&mut reader, codepage, &mut document.warnings)?
+        recipient_headers(reader, root, codepage, &mut state.warnings)?
     };
+    let date = properties
+        .time(0x0039)
+        .or_else(|| properties.time(0x0e06))
+        .and_then(filetime);
     for ((_, kind, key), value) in DISPLAY.into_iter().zip(&mut display) {
         if value.is_empty() {
             *value = recipients
@@ -817,150 +984,227 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
                 .map(|items| items.join("; "))
                 .unwrap_or_default();
         }
-        if !value.is_empty() {
-            document.metadata.insert(key.into(), value.clone().into());
+        if !value.is_empty()
+            && let Some(meta) = metadata.as_deref_mut()
+        {
+            meta.insert(key.into(), value.clone().into());
         }
     }
-    if !subject.is_empty() {
-        document
-            .metadata
-            .insert("title".into(), subject.clone().into());
-    }
-    if !from.is_empty() {
-        document.metadata.insert("from".into(), from.clone().into());
-    }
-    if let Some(date) = properties
-        .time(0x0039)
-        .or_else(|| properties.time(0x0e06))
-        .and_then(filetime)
-    {
-        document.metadata.insert("date".into(), date.into());
+    if let Some(meta) = metadata {
+        if !subject.is_empty() {
+            meta.insert("title".into(), subject.clone().into());
+        }
+        if !from.is_empty() {
+            meta.insert("from".into(), from.clone().into());
+        }
+        if let Some(date) = &date {
+            meta.insert("date".into(), date.clone().into());
+        }
     }
 
-    let plain = reader.string(root, 0x1000, codepage, &mut document.warnings)?;
-    let html = if plain.is_empty() {
-        reader
-            .binary(root, 0x1013, MAX_TEXT)?
-            .map(|bytes| decode_ansi(&bytes, properties.integer(0x3fde), &mut document.warnings))
-            .transpose()?
-            .unwrap_or_default()
+    let plain = reader.string(root, 0x1000, codepage, &mut state.warnings)?;
+    let html_raw = if let Some(bytes) = reader.binary(root, 0x1013, MAX_TEXT)? {
+        decode_ansi(&bytes, html_codepage, &mut state.warnings)?
     } else {
-        String::new()
+        reader.string(root, 0x1013, html_codepage, &mut state.warnings)?
     };
-    let compressed_rtf = if plain.is_empty() && html.is_empty() {
-        reader.binary(root, 0x1009, MAX_TEXT)?
-    } else {
-        None
-    };
-    let attachments = attachments(&mut reader, codepage, &mut document.warnings)?;
-    let mut shown = HashSet::new();
-    let render_html = |html_source: &str,
-                       shown: &mut HashSet<String>,
-                       warnings: &mut Vec<String>|
-     -> Result<String> {
+    let html = html_raw.trim_start_matches('\u{feff}');
+
+    let msg_attachments = read_attachments(reader, root, codepage, depth, state)?;
+    let render_html = |html_source: &str| -> Result<(String, HashSet<String>, Vec<String>)> {
         let mut ids = mail::ContentIds::default();
-        for (index, attachment) in attachments.iter().enumerate() {
+        for (index, attachment) in msg_attachments.files.iter().enumerate() {
             ids.insert(&attachment.cid, index);
         }
         let mut bound = HashSet::new();
+        let mut candidate_warnings = Vec::new();
         let body = mail::html_with_content_ids(
             html_source,
             |target| {
                 let index = ids.lookup(target)?;
                 bound.insert(index);
-                Some(attachments[index].asset.name.clone())
+                Some(msg_attachments.files[index].asset.name.clone())
             },
             |target| {
                 format!(
                     "MSG HTML image reference {target:?} has no unambiguous attachment Content-ID; the reference was retained."
                 )
             },
-            warnings,
+            &mut candidate_warnings,
         )?;
+        let mut candidate_shown = HashSet::new();
         let images: HashSet<_> = crate::output_profiles::image_references(&body)
             .iter()
             .filter_map(|target| crate::image_enrichment::asset_name(target))
             .collect();
         for index in bound {
-            let name = &attachments[index].asset.name;
+            let name = &msg_attachments.files[index].asset.name;
             if images.contains(name) {
-                shown.insert(name.clone());
+                candidate_shown.insert(name.clone());
             }
         }
-        Ok(body)
+        Ok((body, candidate_shown, candidate_warnings))
     };
-    let body = if !plain.is_empty() {
-        plain
-    } else if !html.is_empty() {
-        render_html(&html, &mut shown, &mut document.warnings)?
-    } else if let Some(rtf_compressed) = compressed_rtf {
+
+    let mut shown = HashSet::new();
+    let mut body = String::new();
+    // Prefer rich PidTagHtml (0x1013) over plain PidTagBody (0x1000) when HTML
+    // converts to non-empty Markdown, preserving CID image binding.
+    if !html.is_empty()
+        && let Ok((rendered, candidate_shown, candidate_warnings)) = render_html(html)
+        && !rendered.trim().is_empty()
+    {
+        shown = candidate_shown;
+        state.warnings.extend(candidate_warnings);
+        body = rendered;
+    }
+
+    // If 0x1013 is absent or produced empty output, check compressed RTF (0x1009):
+    // encapsulated HTML (\fromhtml1) also takes precedence over plain stub text.
+    let mut native_rtf_bytes: Option<Vec<u8>> = None;
+    let mut rtf_decode_failed = false;
+    if body.is_empty()
+        && let Some(rtf_compressed) = reader.binary(root, 0x1009, MAX_TEXT)?
+    {
         match decompress_rtf(&rtf_compressed) {
             Some(rtf_bytes) => {
                 if let Some(encapsulated_html) =
-                    extract_encapsulated_html(&rtf_bytes, properties.integer(0x3fde).or(codepage))
+                    extract_encapsulated_html(&rtf_bytes, html_codepage)
                 {
-                    render_html(&encapsulated_html, &mut shown, &mut document.warnings)?
-                } else {
-                    match super::native::extract(&rtf_bytes, "rtf") {
-                        Ok(rtf_doc) => {
-                            document.warnings.extend(rtf_doc.warnings);
-                            document.assets.extend(rtf_doc.assets);
-                            rtf_doc.markdown
-                        }
-                        Err(err) => {
-                            document.warnings.push(format!(
-                                "MSG has no readable body: its RTF body could not be converted ({err}); only headers and supported attachments were converted."
-                            ));
-                            String::new()
-                        }
+                    if let Ok((rendered, candidate_shown, candidate_warnings)) =
+                        render_html(&encapsulated_html)
+                        && !rendered.trim().is_empty()
+                    {
+                        shown = candidate_shown;
+                        state.warnings.extend(candidate_warnings);
+                        body = rendered;
                     }
+                } else {
+                    native_rtf_bytes = Some(rtf_bytes);
                 }
             }
             None => {
-                document.warnings.push(
-                    "MSG has no readable body: its compressed RTF body could not be decoded; only headers and supported attachments were converted."
-                        .into(),
-                );
-                String::new()
+                rtf_decode_failed = true;
             }
         }
-    } else {
-        document.warnings.push(
-            "MSG has no readable body: it has no plain-text, HTML, or RTF body; only headers and supported attachments were converted."
-                .into(),
-        );
-        String::new()
-    };
-    let headers = [("From", &from), ("To", &display[0]), ("Subject", &subject)]
+    }
+
+    // Fall back to plain PidTagBody (0x1000) when rich HTML is absent or empty.
+    if body.is_empty() && !plain.is_empty() {
+        body = plain;
+    }
+
+    // Finally fall back to native (non-\fromhtml1) RTF when neither HTML nor plain exists.
+    if body.is_empty() {
+        if let Some(rtf_bytes) = native_rtf_bytes {
+            match super::native::extract(&rtf_bytes, "rtf") {
+                Ok(rtf_doc) => {
+                    state.warnings.extend(rtf_doc.warnings);
+                    state.assets.extend(rtf_doc.assets);
+                    body = rtf_doc.markdown;
+                }
+                Err(err) => {
+                    state.warnings.push(format!(
+                        "MSG has no readable body: its RTF body could not be converted ({err}); only headers and supported attachments were converted."
+                    ));
+                }
+            }
+        } else if rtf_decode_failed {
+            state.warnings.push(
+                "MSG has no readable body: its compressed RTF body could not be decoded; only headers and supported attachments were converted."
+                    .into(),
+            );
+        } else if html.is_empty() && msg_attachments.embedded.is_empty() {
+            state.warnings.push(
+                "MSG has no readable body: it has no plain-text, HTML, or RTF body; only headers and supported attachments were converted."
+                    .into(),
+            );
+        }
+    }
+
+    let mut markdown = if depth == 0 {
+        let headers = [
+            ("From", &from),
+            ("To", &display[0]),
+            ("Cc", &display[1]),
+            ("Subject", &subject),
+        ]
         .into_iter()
         .filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| format!("**{name}:** {}", mail::safe_header(value)))
         .collect::<Vec<_>>();
-    document.markdown = "# Email Message".into();
-    if !headers.is_empty() {
-        document
-            .markdown
-            .push_str(&format!("\n\n{}", headers.join("\n")));
-    }
-    document
-        .markdown
-        .push_str(&format!("\n\n## Content\n\n{}", body.trim()));
-    let mut originals = HashSet::new();
-    for attachment in attachments {
+        let mut md = String::from("# Email Message");
+        if !headers.is_empty() {
+            md.push_str(&format!("\n\n{}", headers.join("\n")));
+        }
+        md.push_str(&format!("\n\n## Content\n\n{}", body.trim()));
+        md
+    } else {
+        let date_str = date.unwrap_or_default();
+        let headers = [
+            ("From", &from),
+            ("To", &display[0]),
+            ("Cc", &display[1]),
+            ("Date", &date_str),
+            ("Subject", &subject),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| format!("**{name}:** {}", mail::safe_header(value)))
+        .collect::<Vec<_>>();
+        let mut md = String::new();
+        if !headers.is_empty() {
+            md.push_str(&headers.join("\n"));
+        }
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            if !md.is_empty() {
+                md.push_str("\n\n");
+            }
+            md.push_str(trimmed);
+        }
+        md
+    };
+
+    for attachment in msg_attachments.files {
         let destination = format!(".markitai/assets/{}", attachment.asset.name);
         if !attachment.inline_candidate || !shown.contains(&attachment.asset.name) {
-            originals.insert(attachment.asset.name.clone());
-            document.markdown.push_str(&format!(
-                "\n\n[{}]({destination})",
+            state.originals.insert(attachment.asset.name.clone());
+            if !markdown.is_empty() {
+                markdown.push_str("\n\n");
+            }
+            markdown.push_str(&format!(
+                "[{}]({destination})",
                 attachment_label(&attachment.label)
             ));
         }
-        document.assets.push(attachment.asset);
+        state.assets.push(attachment.asset);
     }
-    document
-        .metadata
-        .insert("converter".into(), "native-msg".into());
-    Ok((document, originals))
+
+    for embedded in msg_attachments.embedded {
+        let heading = if embedded.label.is_empty() {
+            "### Forwarded Message".to_owned()
+        } else {
+            format!(
+                "### Forwarded Message: {}",
+                mail::safe_header(&embedded.label)
+            )
+        };
+        if !markdown.is_empty() {
+            markdown.push_str("\n\n");
+        }
+        markdown.push_str(&heading);
+        if !embedded.markdown.trim().is_empty() {
+            markdown.push_str("\n\n");
+            markdown.push_str(&quote(&embedded.markdown));
+        }
+    }
+
+    if markdown.len() > MAX_MARKDOWN {
+        return Err(error("rendered message exceeds the 32 MiB limit"));
+    }
+
+    Ok((markdown, subject))
 }
 
 /// Decompress an MS-OXRTFCP `PidTagRtfCompressed` (`0x10090102`) payload.
@@ -1900,5 +2144,146 @@ mod tests {
         let mut truncated = pack_lzfu_literals(encap_rtf);
         truncated.truncate(truncated.len() - 10);
         assert!(decompress_rtf(&truncated).is_none());
+    }
+
+    #[test]
+    fn rich_html_and_fromhtml1_outrank_plain_stub_and_render_cc_header() {
+        let html_wins = message(vec![
+            (
+                "/__properties_version1.0",
+                property_stream(32, &[(0x3fde0003, 65001)]),
+            ),
+            ("/__substg1.0_0037001F", utf16("Quarterly Plan")),
+            ("/__substg1.0_0C1F001F", utf16("alice@example.test")),
+            ("/__substg1.0_0E04001F", utf16("bob@example.test")),
+            ("/__substg1.0_0E03001F", utf16("carol@example.test")),
+            ("/__substg1.0_1000001F", utf16("Plain stub only.")),
+            (
+                "/__substg1.0_10130102",
+                b"<h2>Agenda</h2><p>Review <strong>latency</strong>.</p>".to_vec(),
+            ),
+        ]);
+        let doc = extract(&html_wins).unwrap();
+        assert!(
+            doc.markdown.contains("**Cc:** carol@example.test"),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("## Agenda"), "{}", doc.markdown);
+        assert!(doc.markdown.contains("**latency**"), "{}", doc.markdown);
+        assert!(
+            !doc.markdown.contains("Plain stub only."),
+            "{}",
+            doc.markdown
+        );
+
+        // Empty / script-only HTML falls back cleanly to plain PidTagBody.
+        let fallback = message(vec![
+            (
+                "/__properties_version1.0",
+                property_stream(32, &[(0x3fde0003, 65001)]),
+            ),
+            ("/__substg1.0_1000001F", utf16("Readable plain body.")),
+            (
+                "/__substg1.0_10130102",
+                b"<script>alert(1)</script><style>p{}</style>".to_vec(),
+            ),
+        ]);
+        let doc = extract(&fallback).unwrap();
+        assert!(
+            doc.markdown.contains("Readable plain body."),
+            "{}",
+            doc.markdown
+        );
+    }
+
+    #[test]
+    fn embedded_forwarded_msg_recurses_within_depth_cap_and_sanitizes_traversal_labels() {
+        let mut streams: Vec<(String, Vec<u8>)> = vec![
+            (
+                "/__properties_version1.0".into(),
+                property_stream(32, &[(0x3fde0003, 65001)]),
+            ),
+            ("/__substg1.0_0037001F".into(), utf16("Fwd: Alert")),
+            ("/__substg1.0_0C1F001F".into(), utf16("oncall@example.test")),
+            ("/__substg1.0_1000001F".into(), utf16("Outer summary.")),
+            // Attachment 0: path-traversal filename
+            (
+                "/__attach_version1.0_#00000000/__properties_version1.0".into(),
+                property_stream(8, &[(0x37050003, 1)]),
+            ),
+            (
+                "/__attach_version1.0_#00000000/__substg1.0_3707001F".into(),
+                utf16("../../etc/passwd-report.txt"),
+            ),
+            (
+                "/__attach_version1.0_#00000000/__substg1.0_37010102".into(),
+                b"safe data".to_vec(),
+            ),
+        ];
+
+        // Chain MAX_EMBEDDED_DEPTH + 1 nested method-5 messages to test both
+        // clean recursion up to MAX_EMBEDDED_DEPTH and graceful cap refusal beyond it.
+        let mut prefix = String::new();
+        for level in 1..=(MAX_EMBEDDED_DEPTH + 1) {
+            let attach_idx = if level == 1 { 1 } else { 0 };
+            let attach_dir = format!("{prefix}/__attach_version1.0_#{attach_idx:08X}");
+            let emb_dir = format!("{attach_dir}/__substg1.0_3701000D");
+            streams.push((
+                format!("{attach_dir}/__properties_version1.0"),
+                property_stream(8, &[(0x37050003, 5)]),
+            ));
+            streams.push((
+                format!("{attach_dir}/__substg1.0_3001001F"),
+                utf16(&format!("Forwarded Level {level}")),
+            ));
+            streams.push((
+                format!("{emb_dir}/__properties_version1.0"),
+                property_stream(24, &[]),
+            ));
+            streams.push((
+                format!("{emb_dir}/__substg1.0_0037001F"),
+                utf16(&format!("Nested Subject {level}")),
+            ));
+            streams.push((
+                format!("{emb_dir}/__substg1.0_1000001F"),
+                utf16(&format!("Nested Body {level}")),
+            ));
+            prefix = emb_dir;
+        }
+
+        let doc = extract(&owned_message(streams)).unwrap();
+        assert!(!doc.markdown.contains("../../etc"), "{}", doc.markdown);
+        assert!(
+            doc.markdown
+                .contains("[passwd-report.txt](.markitai/assets/msg-1-passwd-report.txt)"),
+            "{}",
+            doc.markdown
+        );
+        for level in 1..=MAX_EMBEDDED_DEPTH {
+            assert!(
+                doc.markdown.contains(&format!("Nested Subject {level}")),
+                "missing depth {level}: {}",
+                doc.markdown
+            );
+            assert!(
+                doc.markdown.contains(&format!("Nested Body {level}")),
+                "missing depth {level}: {}",
+                doc.markdown
+            );
+        }
+        assert!(
+            !doc.markdown
+                .contains(&format!("Nested Body {}", MAX_EMBEDDED_DEPTH + 1)),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.warnings
+                .iter()
+                .any(|w| w.contains("exceeds maximum depth")),
+            "{:?}",
+            doc.warnings
+        );
     }
 }

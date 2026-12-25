@@ -3467,12 +3467,13 @@ fn merges(document: &crate::Document, model: &Message, store: &Message) -> Vec<M
 
 /// The merge owner's formula store: one formula per merged range.
 ///
-/// Two node shapes appear. A `COLON_TRACT_NODE` (67) carries the rectangle in
+/// Three node shapes appear. A `COLON_TRACT_NODE` (67) carries the rectangle in
 /// `AST_colon_tract`'s absolute column and row ranges, where an absent
-/// `range_end` means "the same as `range_begin`". A `CELL_REFERENCE_NODE` (36)
-/// carries a single cell in `AST_column`/`AST_row`, **zigzag-encoded** — a
-/// merge one cell wide and one cell tall, which Numbers really does write when
-/// a merge is whittled down to nothing.
+/// `range_end` means "the same as `range_begin`". Older Numbers documents write
+/// two `CELL_REFERENCE_NODE` (36) corners joined by a `COLON_NODE` (29), each
+/// with **zigzag-encoded** `AST_column`/`AST_row`. A single `CELL_REFERENCE_NODE`
+/// (36) names a merge one cell wide and one cell tall, which Numbers really does
+/// write when a merge is whittled down to nothing.
 fn merges_from_owner(model: &Message) -> Vec<Merge> {
     let Some(store) = model
         .bytes(47)
@@ -3490,6 +3491,12 @@ fn merges_from_owner(model: &Message) -> Vec<Merge> {
         else {
             continue;
         };
+        // markitai: collect two-corner `CELL_REFERENCE_NODE` (36) ranges instead
+        // of breaking after the first corner and collapsing every span to 1x1.
+        let mut corners = [(0usize, 0usize); 2];
+        let mut corner_count = 0usize;
+        let mut malformed_corner = false;
+        let mut pushed_tract = false;
         for value in nodes.all(1) {
             let Value::Bytes(raw) = value else { continue };
             let Some(node) = decode_nested(raw) else {
@@ -3512,29 +3519,55 @@ fn merges_from_owner(model: &Message) -> Vec<Merge> {
                         rows: (rows.1 - rows.0).saturating_add(1),
                         columns: (columns.1 - columns.0).saturating_add(1),
                     });
+                    pushed_tract = true;
+                    break;
                 }
                 Some(36) => {
                     let column = node
                         .bytes(26)
                         .and_then(decode_nested)
-                        .and_then(|c| c.varint(1));
+                        .and_then(|c| c.varint(1))
+                        .and_then(unzigzag);
                     let row = node
                         .bytes(27)
                         .and_then(decode_nested)
-                        .and_then(|r| r.varint(1));
+                        .and_then(|r| r.varint(1))
+                        .and_then(unzigzag);
                     let (Some(column), Some(row)) = (column, row) else {
+                        malformed_corner = true;
                         continue;
                     };
+                    if corner_count < 2 {
+                        corners[corner_count] = (row, column);
+                    }
+                    corner_count = corner_count.saturating_add(1);
+                }
+                _ => continue,
+            }
+        }
+        if !pushed_tract && !malformed_corner {
+            match corner_count {
+                1 => {
+                    let (row, column) = corners[0];
                     out.push(Merge {
-                        row: unzigzag(row),
-                        column: unzigzag(column),
+                        row,
+                        column,
                         rows: 1,
                         columns: 1,
                     });
                 }
-                _ => continue,
+                2 => {
+                    let (r0, c0) = corners[0];
+                    let (r1, c1) = corners[1];
+                    out.push(Merge {
+                        row: r0.min(r1),
+                        column: c0.min(c1),
+                        rows: r0.abs_diff(r1).saturating_add(1),
+                        columns: c0.abs_diff(c1).saturating_add(1),
+                    });
+                }
+                _ => {}
             }
-            break;
         }
     }
     out
@@ -3552,15 +3585,21 @@ fn span(tract: &Message, number: u32) -> Option<(usize, usize)> {
         return None;
     };
     let range = decode_nested(raw)?;
-    let begin = range.varint(1)? as usize;
-    let end = range.varint(2).map(|e| e as usize).unwrap_or(begin);
+    let begin = usize::try_from(range.varint(1)?).ok()?;
+    let end = match range.varint(2) {
+        Some(e) => usize::try_from(e).ok()?,
+        None => begin,
+    };
     (end >= begin).then_some((begin, end))
 }
 
 /// Protobuf zigzag decoding, which `AST_column` and `AST_row` use and the
-/// colon tract's absolute ranges do not.
-fn unzigzag(value: u64) -> usize {
-    ((value >> 1) ^ (0u64.wrapping_sub(value & 1))) as i64 as usize
+/// colon tract's absolute ranges do not. Negative coordinates are refused so
+/// hostile wire values cannot wrap into `usize::MAX`.
+fn unzigzag(value: u64) -> Option<usize> {
+    // markitai: reject negative signed indices instead of wrapping to usize::MAX.
+    let signed = ((value >> 1) ^ (0u64.wrapping_sub(value & 1))) as i64;
+    usize::try_from(signed).ok()
 }
 
 /// Merge ranges from `DataStore.merge_region_map`, the documented form.
@@ -4181,6 +4220,141 @@ mod tests {
         // 2024-02-29T12:34:56Z, a leap day, counted from the Apple epoch.
         let seconds = 730_000_000.0 + 39_296.0;
         assert_eq!(&format_date(seconds)[..4], "2024");
+    }
+
+    // markitai: unit tests for two-corner CELL_REFERENCE (36) merge ASTs.
+    fn zigzag_encode(value: i64) -> u64 {
+        ((value << 1) ^ (value >> 63)) as u64
+    }
+
+    fn cell_ref_node(row: i64, column: i64) -> Message {
+        let mut col_msg = Message::default();
+        col_msg.set_in_order(1, Value::Varint(zigzag_encode(column)));
+        col_msg.set_in_order(2, Value::Varint(1));
+        let mut row_msg = Message::default();
+        row_msg.set_in_order(1, Value::Varint(zigzag_encode(row)));
+        row_msg.set_in_order(2, Value::Varint(1));
+        let mut node = Message::default();
+        node.set_in_order(1, Value::Varint(36));
+        node.set_in_order(26, Value::Bytes(col_msg.encode()));
+        node.set_in_order(27, Value::Bytes(row_msg.encode()));
+        node
+    }
+
+    fn merge_model_with_formulas(formulas: &[Vec<Message>]) -> Message {
+        let mut store = Message::default();
+        for nodes in formulas {
+            let mut node_array = Message::default();
+            for node in nodes {
+                node_array.fields.push(crate::pb::Field {
+                    number: 1,
+                    value: Value::Bytes(node.encode()),
+                });
+            }
+            let mut formula = Message::default();
+            formula.set_in_order(1, Value::Bytes(node_array.encode()));
+            let mut pair = Message::default();
+            pair.set_in_order(2, Value::Bytes(formula.encode()));
+            store.fields.push(crate::pb::Field {
+                number: 3,
+                value: Value::Bytes(pair.encode()),
+            });
+        }
+        let mut owner = Message::default();
+        owner.set_in_order(2, Value::Bytes(store.encode()));
+        let mut model = Message::default();
+        model.set_in_order(47, Value::Bytes(owner.encode()));
+        model
+    }
+
+    #[test]
+    fn two_corner_cell_reference_merges_decode_full_spans_safely() {
+        let mut colon = Message::default();
+        colon.set_in_order(1, Value::Varint(29));
+        let mut func = Message::default();
+        func.set_in_order(1, Value::Varint(16));
+        func.set_in_order(2, Value::Varint(168));
+        func.set_in_order(3, Value::Varint(1));
+
+        let model = merge_model_with_formulas(&[
+            // Horizontal merge A2:B2 -> row=1, col=0, rows=1, cols=2
+            vec![
+                cell_ref_node(1, 0),
+                cell_ref_node(1, 1),
+                colon.clone(),
+                func.clone(),
+            ],
+            // Vertical merge B6:B8 -> row=5, col=1, rows=3, cols=1
+            vec![
+                cell_ref_node(5, 1),
+                cell_ref_node(7, 1),
+                colon.clone(),
+                func.clone(),
+            ],
+            // 2D merge D7:E8 (reversed corners E8:D7) -> row=6, col=3, rows=2, cols=2
+            vec![
+                cell_ref_node(7, 4),
+                cell_ref_node(6, 3),
+                colon.clone(),
+                func.clone(),
+            ],
+            // Whittled-down 1x1 single cell reference
+            vec![cell_ref_node(2, 2), func.clone()],
+            // Malformed negative zigzag coordinate must be refused
+            vec![cell_ref_node(-1, 0), cell_ref_node(2, 1), colon.clone()],
+            // Malformed >2 cell reference corners must be refused
+            vec![
+                cell_ref_node(0, 0),
+                cell_ref_node(1, 1),
+                cell_ref_node(2, 2),
+                colon,
+            ],
+        ]);
+
+        let merges = merges_from_owner(&model);
+        assert_eq!(
+            merges,
+            vec![
+                Merge {
+                    row: 1,
+                    column: 0,
+                    rows: 1,
+                    columns: 2,
+                },
+                Merge {
+                    row: 5,
+                    column: 1,
+                    rows: 3,
+                    columns: 1,
+                },
+                Merge {
+                    row: 6,
+                    column: 3,
+                    rows: 2,
+                    columns: 2,
+                },
+                Merge {
+                    row: 2,
+                    column: 2,
+                    rows: 1,
+                    columns: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn huge_two_corner_merge_saturates_without_overflow_or_allocation() {
+        let model = merge_model_with_formulas(&[vec![
+            cell_ref_node(0, 0),
+            cell_ref_node(i64::MAX, i64::MAX),
+        ]]);
+        let merges = merges_from_owner(&model);
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].row, 0);
+        assert_eq!(merges[0].column, 0);
+        assert!(merges[0].rows >= usize::try_from(i64::MAX).unwrap_or(usize::MAX));
+        assert!(merges[0].columns >= usize::try_from(i64::MAX).unwrap_or(usize::MAX));
     }
 }
 

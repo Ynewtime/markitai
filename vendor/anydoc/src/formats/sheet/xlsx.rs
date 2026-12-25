@@ -52,34 +52,44 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
         Styles::read(sibling_part(pkg, &wb_rels, wb_part, rel_type::STYLES, "styles.xml")?);
 
     // Sheets in workbook order; markitai: hidden and veryHidden sheets too,
-    // their heading marked (`hidden_name`).
-    let mut sheets: Vec<(String, String)> = Vec::new();
+    // their heading marked (`hidden_name`), except known internal Excel add-in
+    // `veryHidden` binary-XML cache sheets (skipped with a warning).
+    struct SheetEntry {
+        raw_name: String,
+        display_name: String,
+        very_hidden: bool,
+        part: String,
+    }
+    let mut sheets: Vec<SheetEntry> = Vec::new();
     for sheet in workbook
         .first_descendant(ns::SML, "sheets")
         .into_iter()
         .flat_map(|s| s.find_all(ns::SML, "sheet"))
     {
-        let name = sheet.attr_unqualified("name").unwrap_or_default().to_string();
-        let name = if matches!(sheet.attr_unqualified("state"), Some("hidden" | "veryHidden")) {
-            super::hidden_name(&name)
+        let raw_name = sheet.attr_unqualified("name").unwrap_or_default().to_string();
+        let state = sheet.attr_unqualified("state");
+        let very_hidden = state == Some("veryHidden");
+        let display_name = if matches!(state, Some("hidden" | "veryHidden")) {
+            super::hidden_name(&raw_name)
         } else {
-            name
+            raw_name.clone()
         };
         let Some(target) =
             sheet.attr_qualified(ns::R, "id").and_then(|rid| wb_rels.internal_target(rid))
         else {
-            log::warn!("skipping sheet {name:?} with no worksheet relationship");
+            log::warn!("skipping sheet {display_name:?} with no worksheet relationship");
             continue;
         };
         match path::resolve(wb_part, target) {
-            Ok(t) => sheets.push((name, t.path)),
-            Err(e) => log::warn!("skipping sheet {name:?} with unresolvable target: {e}"),
+            Ok(t) => sheets.push(SheetEntry { raw_name, display_name, very_hidden, part: t.path }),
+            Err(e) => log::warn!("skipping sheet {display_name:?} with unresolvable target: {e}"),
         }
     }
 
     let multi_sheet = sheets.len() > 1;
     let mut doc = Document::default();
     let mut failed = 0usize;
+    let mut skipped_addin_sheets: Vec<String> = Vec::new();
     // One budget for the workbook, so sheets cannot multiply the cap.
     let mut slots = 0u64;
     let mut text_bytes = 0u64;
@@ -88,7 +98,13 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     let mut people = None;
     let mut assets = AssetSink::new();
     let mut hidden = HiddenCells::default();
-    for (name, part) in &sheets {
+    for entry in &sheets {
+        if entry.very_hidden && is_known_addin_cache_sheet_name(&entry.raw_name) {
+            skipped_addin_sheets.push(entry.raw_name.clone());
+            continue;
+        }
+        let name = &entry.display_name;
+        let part = &entry.part;
         // markitai: the sheet's rows are read as the parser closes each one,
         // so its cells never stand as one XML tree.
         let mut rows = Rows::new(&shared, &styles, date1904, &mut text_bytes);
@@ -103,6 +119,10 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
             continue;
         };
         let mut content = read_sheet(worksheet, rows)?;
+        if entry.very_hidden && is_addin_cache_content(&content) {
+            skipped_addin_sheets.push(entry.raw_name.clone());
+            continue;
+        }
         content.checkboxes = read_vml_checkboxes(pkg, part)?;
         // markitai: cell hyperlinks and notes.
         let sheet_rels = read_rels(pkg, &rels_part_for(part))?;
@@ -127,7 +147,23 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
         push_sheet_images(&mut doc, name, multi_sheet, built, pictures);
     }
     hidden.warn(&mut doc);
-    if !sheets.is_empty() && failed == sheets.len() {
+    if !skipped_addin_sheets.is_empty() {
+        let quoted: Vec<String> = skipped_addin_sheets.iter().map(|s| format!("{s:?}")).collect();
+        doc.warnings.push(if skipped_addin_sheets.len() == 1 {
+            format!(
+                "Skipped veryHidden add-in cache sheet {} containing internal XML/binary cache data.",
+                quoted[0]
+            )
+        } else {
+            format!(
+                "Skipped {} veryHidden add-in cache sheets ({}) containing internal XML/binary cache data.",
+                skipped_addin_sheets.len(),
+                quoted.join(", ")
+            )
+        });
+    }
+    let attempted = sheets.len().saturating_sub(skipped_addin_sheets.len());
+    if attempted > 0 && failed == attempted {
         return Err(ConvertError::malformed("no sheet in the workbook could be read"));
     }
     if uncached > 0 {
@@ -139,6 +175,90 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     }
     doc.assets = assets.assets;
     Ok(doc)
+}
+
+/// markitai: known internal Excel add-in `veryHidden` cache/metadata sheet
+/// names (FactSet, XLink, Bloomberg, Refinitiv/Eikon, Capital IQ, internal
+/// `_xlfn` sheets). Checked ONLY when `state="veryHidden"`.
+fn is_known_addin_cache_sheet_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "__fdscache__"
+            | "fdscache"
+            | "xlinkmeta"
+            | "xlinkdata"
+            | "__trcache__"
+            | "__ciqcache__"
+            | "__bbgcache__"
+            | "__bloombergcache__"
+            | "blp_cache"
+            | "bdp_cache"
+            | "__eikoncache__"
+            | "__refinitivcache__"
+            | "_xlfn"
+    ) || lower.starts_with("__fdscache")
+        || lower.starts_with("__trcache")
+        || lower.starts_with("__ciqcache")
+        || lower.starts_with("__bloomberg")
+        || lower.starts_with("__refinitiv")
+        || lower.starts_with("__eikon")
+        || lower.starts_with("_xlfn.")
+}
+
+/// markitai: content heuristic for unfamiliar `veryHidden` sheets that hold
+/// internal add-in XML/base64/UTF-16-packed binary cache blobs rather than
+/// genuine user data. Checked ONLY when `state="veryHidden"`.
+fn is_addin_cache_content(content: &SheetContent) -> bool {
+    if content.cells.is_empty() {
+        return false;
+    }
+    // 1. Add-in XML cache notice banner (e.g. FactSet's =FDS cache notice).
+    if content.cells.len() <= 4
+        && content.cells.values().any(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("xml data for use with this workbook")
+                && (lower.contains("factset")
+                    || lower.contains("=fds")
+                    || lower.contains("bloomberg")
+                    || lower.contains("refinitiv"))
+        })
+    {
+        return true;
+    }
+    let mut total_chars = 0usize;
+    let mut pua_chars = 0usize;
+    let mut total_bytes = 0usize;
+    let mut blob_bytes = 0usize;
+    for value in content.cells.values() {
+        let trimmed = value.trim();
+        total_bytes += trimmed.len();
+        for c in trimmed.chars() {
+            total_chars += 1;
+            if matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF) {
+                pua_chars += 1;
+            }
+        }
+        let is_raw_xml = trimmed.len() >= 200
+            && trimmed.starts_with('<')
+            && trimmed.ends_with('>')
+            && (trimmed.contains("<?xml") || trimmed.contains("xmlns") || trimmed.contains("</"));
+        let is_base64_blob = trimmed.len() >= 256
+            && !trimmed.contains(char::is_whitespace)
+            && trimmed.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+            });
+        if is_raw_xml || is_base64_blob {
+            blob_bytes += trimmed.len();
+        }
+    }
+    // 2. Binary-packed UTF-16 cache blobs (like FactSet/XLinkMeta) contain a
+    //    high density of Unicode Private Use Area scalars (~10% vs 0% in prose).
+    if total_chars >= 200 && pua_chars >= 10 && pua_chars * 100 >= total_chars * 2 {
+        return true;
+    }
+    // 3. Raw XML or long single-token base64/hex cache payloads dominating the sheet.
+    total_bytes >= 256 && blob_bytes * 2 >= total_bytes
 }
 
 /// markitai: a built sheet: its grid, the notes of its cells, and how many
@@ -514,14 +634,7 @@ impl<'a> Rows<'a> {
                 }
                 continue;
             }
-            match cell_text(
-                c,
-                value,
-                self.shared,
-                self.styles,
-                self.date1904,
-                self.text_bytes,
-            ) {
+            match cell_text(c, value, self.shared, self.styles, self.date1904, self.text_bytes) {
                 Ok(text) if !text.is_empty() => {
                     out.cells.insert((cr, cc), text);
                 }
@@ -1773,5 +1886,74 @@ line two</t></is></c><c r="B2" t="inlineStr"><is><t>example.com</t></is></c><c r
         let built = build_table(sheet, &mut slots).unwrap();
         assert_eq!((slots, built.hidden_rows, built.hidden_cols), (3, 1, 1));
         assert_eq!(texts(&built.table.unwrap()), vec![vec!["one [x] ok", "", "[x] ok"]]);
+    }
+
+    #[test]
+    fn very_hidden_addin_cache_sheets_are_skipped_with_warning_while_user_very_hidden_survives() {
+        let visible = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Metric</t></is></c><c r="B1" t="inlineStr"><is><t>Value</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Revenue</t></is></c><c r="B2"><v>42</v></c></row></sheetData>"#;
+        let fds_cache = r#"<sheetData><row r="1"><c r="B1" t="inlineStr"><is><t>This sheet contains FactSet XML data for use with this workbook's =FDS codes.</t></is></c></row></sheetData>"#;
+        let pua_blob: String = std::iter::repeat_n("䯀翪阕\u{E913}\u{F897}神㳨독練", 40).collect();
+        let xlink_meta = format!(
+            r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>_DM|DocDefn|ABC</t></is></c><c r="B1" t="inlineStr"><is><t>{pua_blob}</t></is></c></row></sheetData>"#
+        );
+        let unknown_b64_name_body = format!(
+            r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{}</t></is></c></row></sheetData>"#,
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5".repeat(8)
+        );
+        let user_very_hidden = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Audit</t></is></c><c r="B1" t="inlineStr"><is><t>VERY_HIDDEN_SHEET_CANARY_3033</t></is></c></row></sheetData>"#;
+        let wb = Wb {
+            sheets: vec![
+                ("__FDSCACHE__", "veryHidden", fds_cache),
+                ("XLinkMeta", "veryHidden", &xlink_meta),
+                ("OpaqueAddinCache", "veryHidden", &unknown_b64_name_body),
+                ("VeryHiddenAudit", "veryHidden", user_very_hidden),
+                ("Summary", "", visible),
+            ],
+            ..Wb::default()
+        };
+        let doc = parse(&wb.build()).unwrap();
+        let rendered = crate::render::markdown::document_to_markdown(&doc);
+        assert!(rendered.contains("Summary"), "{rendered}");
+        assert!(rendered.contains("Revenue"), "{rendered}");
+        assert!(
+            rendered.contains("VeryHiddenAudit (hidden sheet)")
+                && rendered.contains("VERY_HIDDEN_SHEET_CANARY_3033"),
+            "genuine user veryHidden sheet must be preserved: {rendered}"
+        );
+        for skipped in ["__FDSCACHE__", "XLinkMeta", "OpaqueAddinCache", "_DM|DocDefn"] {
+            assert!(!rendered.contains(skipped), "cache sheet {skipped} leaked: {rendered}");
+        }
+        assert_eq!(doc.warnings.len(), 1, "{:?}", doc.warnings);
+        assert!(
+            doc.warnings[0].contains("__FDSCACHE__")
+                && doc.warnings[0].contains("XLinkMeta")
+                && doc.warnings[0].contains("OpaqueAddinCache"),
+            "{:?}",
+            doc.warnings
+        );
+
+        // A visible or ordinary hidden sheet with the same name is NOT skipped.
+        let non_very_hidden = Wb {
+            sheets: vec![("XLinkMeta", "hidden", user_very_hidden), ("Summary", "", visible)],
+            ..Wb::default()
+        };
+        let doc2 = parse(&non_very_hidden.build()).unwrap();
+        let md2 = crate::render::markdown::document_to_markdown(&doc2);
+        assert!(md2.contains("XLinkMeta (hidden sheet)"), "{md2}");
+        assert!(doc2.warnings.is_empty(), "{:?}", doc2.warnings);
+    }
+
+    #[test]
+    fn unquoted_yen_currency_format_renders_in_xlsx_cells() {
+        let wb = Wb {
+            styles: Some(
+                r#"<numFmts><numFmt numFmtId="164" formatCode="¥#,##0"/><numFmt numFmtId="165" formatCode="€#,##0.00"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs>"#,
+            ),
+            ..one_sheet(
+                r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>云存储</t></is></c><c r="B1" s="1"><v>1280000</v></c><c r="C1" s="2"><v>1450.5</v></c></row></sheetData>"#,
+            )
+        };
+        let doc = parse(&wb.build()).unwrap();
+        assert_eq!(texts(first_table(&doc)), vec![vec!["云存储", "¥1,280,000", "€1,450.50"]]);
     }
 }

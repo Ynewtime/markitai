@@ -561,6 +561,35 @@ fn push_literal(raw: &mut Vec<Tok>, c: char) {
     }
 }
 
+/// markitai: Unicode General Category `Sc` (Currency_Symbol) characters
+/// accepted unquoted by Excel number formats alongside ASCII `$`.
+fn is_currency_symbol(c: char) -> bool {
+    matches!(
+        c,
+        '$'
+            | '\u{00A2}'..='\u{00A5}' // ¢ £ ¤ ¥
+            | '\u{058F}' // ֏ Armenian dram
+            | '\u{060B}' // ؋ Afghani
+            | '\u{07FE}'..='\u{07FF}' // NKo currency signs
+            | '\u{09F2}'..='\u{09F3}' // Bengali rupee
+            | '\u{09FB}' // Bengali ganda
+            | '\u{0AF1}' // Gujarati rupee
+            | '\u{0BF9}' // Tamil rupee
+            | '\u{0E3F}' // ฿ Thai baht
+            | '\u{17DB}' // ៛ Khmer riel
+            | '\u{20A0}'..='\u{20CF}' // € ₩ ₹ ₽ ₺ ₫ ₱ ₪ ₴ ₦ ₿ ...
+            | '\u{A838}' // North Indic rupee
+            | '\u{FDFC}' // ﷼ Rial
+            | '\u{FE69}' // ﹩ Small dollar
+            | '\u{FF04}' // ＄ Fullwidth dollar
+            | '\u{FFE0}'..='\u{FFE1}' // ￠ ￡
+            | '\u{FFE5}'..='\u{FFE6}' // ￥ ￦
+            | '\u{11FDD}'..='\u{11FE0}' // Tamil currency signs
+            | '\u{1E2FF}' // Wancho ngün
+            | '\u{1ECB0}' // Indic Siyaq rupee
+    )
+}
+
 fn parse_section(s: &str) -> Option<Section> {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
@@ -691,7 +720,11 @@ fn parse_section(s: &str) -> Option<Section> {
                 raw.push(Tok::BareDigits(chars[i..end].iter().collect()));
                 i = end;
             }
-            '$' | '-' | '+' | '(' | ')' | ':' | ' ' => {
+            '-' | '+' | '(' | ')' | ':' | ' ' => {
+                push_literal(&mut raw, c);
+                i += 1;
+            }
+            c if is_currency_symbol(c) => {
                 push_literal(&mut raw, c);
                 i += 1;
             }
@@ -1486,7 +1519,21 @@ mod tests {
         assert!(NumberFormat::parse("abc0").is_none());
         assert!(NumberFormat::parse("0;0;0;0;0").is_none());
         // Unquoted currency letters are outside the implemented grammar.
-        assert!(NumberFormat::parse("€0.00").is_none());
+        assert!(NumberFormat::parse("EUR0.00").is_none());
+    }
+
+    #[test]
+    fn unquoted_international_currency_symbols_format_properly() {
+        assert_eq!(fmt("¥#,##0", 1_280_000.0), "¥1,280,000");
+        assert_eq!(fmt("￥#,##0", 620_000.0), "￥620,000");
+        assert_eq!(fmt("€#,##0.00", 1234.5), "€1,234.50");
+        assert_eq!(fmt("#,##0.00 €", 1234.5), "1,234.50 €");
+        assert_eq!(fmt("£#,##0.00", 99.9), "£99.90");
+        assert_eq!(fmt("₩#,##0", 50_000.0), "₩50,000");
+        assert_eq!(fmt("₹#,##0.00", 1234.5), "₹1,234.50");
+        assert_eq!(fmt("¥#,##0;(¥#,##0)", -4200.0), "(¥4,200)");
+        assert_eq!(fmt("฿#,##0.00", 12.5), "฿12.50");
+        assert_eq!(fmt("₽#,##0", 7500.0), "₽7,500");
     }
 
     #[test]

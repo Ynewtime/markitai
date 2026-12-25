@@ -9,23 +9,29 @@
 /// The character a `w:sym` element shows, when it maps to Unicode.
 ///
 /// `font` is the element's `w:font`, `code` its `w:char` (hexadecimal).
-/// Characters outside the private-use block are already Unicode. A legacy
-/// symbol font's private-use code is looked up in that font's table; fonts
-/// without a table, and unassigned codes, give `None` rather than a
-/// character the reader could not display.
+/// Legacy symbol fonts (`Symbol`, `Wingdings`, `Webdings`) store their byte
+/// codes either in the private-use block (`F0xx`) or directly in the low-byte
+/// range (`0020`..=`00FF`), and both map identically through the font's table.
+/// Other fonts' codes outside the private-use block are already Unicode; fonts
+/// without a table, and unassigned codes, give `None` rather than a character
+/// the reader could not display.
 pub fn symbol_char(font: &str, code: &str) -> Option<char> {
     let code = u32::from_str_radix(code.trim(), 16).ok()?;
-    if !(0xF000..=0xF0FF).contains(&code) {
-        // A private-use code outside the symbol-font block has no meaning
-        // without the font; anything else is a Unicode scalar value.
-        return char::from_u32(code).filter(|c| !is_private_use(*c) && !c.is_control());
+    if matches!(code, 0x0020..=0x00FF | 0xF000..=0xF0FF) {
+        let byte = (code & 0xFF) as u8;
+        match font.trim().to_ascii_lowercase().as_str() {
+            "symbol" => return symbol_font(byte),
+            "wingdings" => return wingdings(byte),
+            "webdings" => return None,
+            _ => {}
+        }
     }
-    let byte = (code & 0xFF) as u8;
-    match font.trim().to_ascii_lowercase().as_str() {
-        "symbol" => symbol_font(byte),
-        "wingdings" => wingdings(byte),
-        _ => None,
+    if (0xF000..=0xF0FF).contains(&code) {
+        return None;
     }
+    // A private-use code outside the symbol-font block has no meaning
+    // without the font; anything else is a Unicode scalar value.
+    char::from_u32(code).filter(|c| !is_private_use(*c) && !c.is_control())
 }
 
 /// A legacy presentation glyph, identified by its actual typeface and
@@ -300,23 +306,35 @@ mod tests {
     #[test]
     fn symbol_font_codes_map_to_unicode() {
         assert_eq!(symbol_char("Symbol", "F061"), Some('α'));
+        assert_eq!(symbol_char("Symbol", "0061"), Some('α'));
+        assert_eq!(symbol_char("Symbol", "F0DA"), Some('∨'));
+        assert_eq!(symbol_char("Symbol", "00DA"), Some('∨'));
         assert_eq!(symbol_char("symbol", "F0B7"), Some('•'));
+        assert_eq!(symbol_char("symbol", "00B7"), Some('•'));
         assert_eq!(symbol_char("Symbol", "F0AE"), Some('→'));
+        assert_eq!(symbol_char("Symbol", "00AE"), Some('→'));
         assert_eq!(symbol_char("Symbol", "F0E5"), Some('∑'));
-        // Large-delimiter pieces have no character.
+        // Large-delimiter pieces have no character in either range.
         assert_eq!(symbol_char("Symbol", "F0EB"), None);
+        assert_eq!(symbol_char("Symbol", "00EB"), None);
+        // Real Unicode codepoints outside the legacy byte range still pass through.
+        assert_eq!(symbol_char("Symbol", "2228"), Some('∨'));
     }
 
     #[test]
     fn wingdings_codes_map_to_common_marks() {
         assert_eq!(symbol_char("Wingdings", "F0FC"), Some('✓'));
+        assert_eq!(symbol_char("Wingdings", "00FC"), Some('✓'));
         assert_eq!(symbol_char("Wingdings", "F0A7"), Some('▪'));
+        assert_eq!(symbol_char("Wingdings", "00A7"), Some('▪'));
         assert_eq!(symbol_char("Wingdings", "F0E0"), Some('→'));
         assert_eq!(symbol_char("Wingdings", "F0CA"), Some('↘'));
         assert_eq!(symbol_char("Wingdings", "F04A"), Some('☺'));
-        // A pictograph, and a font this table does not cover.
+        // A pictograph, and a font this table does not cover (both F0xx and 00xx).
         assert_eq!(symbol_char("Wingdings", "F021"), None);
+        assert_eq!(symbol_char("Wingdings", "0021"), None);
         assert_eq!(symbol_char("Webdings", "F0FC"), None);
+        assert_eq!(symbol_char("Webdings", "00FC"), None);
     }
 
     #[test]

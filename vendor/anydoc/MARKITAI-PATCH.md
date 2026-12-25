@@ -677,6 +677,35 @@ reference (`needless_borrows_for_generic_args`).
   UTF-8 lossily, and spreadsheet cell-reference / column-index parsing rejects
   malformed or out-of-range coordinates with checked arithmetic instead of
   overflowing.
+- `src/formats/sheet/numfmt.rs`: accept unquoted Unicode currency symbols
+  (General Category `Sc`, including `¥`, `￥`, `€`, `£`, `₩`, `₹`, `₽`, `฿`,
+  etc.) alongside ASCII `$` in Excel number format codes so formats such as
+  `¥#,##0` preserve their currency prefix and grouping instead of falling back
+  to `General`.
+- `src/formats/sheet/xlsx.rs`: skip known internal Excel add-in `veryHidden`
+  binary-XML/PUA/base64 cache sheets (e.g. `__FDSCACHE__`, `XLinkMeta`,
+  Bloomberg/Refinitiv/Capital IQ internal caches) and emit a diagnostic warning
+  in `Document::warnings`, while strictly preserving genuine user `veryHidden`
+  and `hidden` data sheets.
+- `src/formats/docx/{symbols,numbering,content,mod}.rs` and
+  `src/package/xml.rs`: map low-byte (`0020`–`00FF`) `<w:sym>` codes identically
+  to `F0xx` private-use codes for legacy symbol fonts (`Symbol`, `Wingdings`,
+  `Webdings`); preserve Word task-list checkboxes from ballot-box bullet
+  numbering (`☐`/`☑`/`☒`), `<w14:checkbox>` SDT content controls (inline and
+  block), and leading ballot-box bullet items as `Inline::Checkbox`.
+- `src/formats/doc/mod.rs`: harden legacy Word 97-2003 `.doc` `HYPERLINK` field
+  handling (`0x13`/`0x14`/`0x15`) with `[MS-OSHARED]` `Data`-stream `Hyperlink
+  Object` (`URLMoniker` / `hlstmfMonikerSavedAsStr` + location) fallback,
+  bounded field nesting, repeated-separator / unclosed-field / `PlcfFldMom`
+  visibility / nested-link guards, and strict safe-scheme validation (blocking
+  `javascript:`, `vbscript:`, `data:`, `file:`, Windows drive/UNC paths, and
+  control characters).
+- `src/formats/epub/mod.rs`: filter `META-INF/container.xml` `<rootfile>`
+  entries by `media-type="application/oebps-package+xml"` (falling back to the
+  first `<rootfile>` only when none carries that media type) and support EPUB 3
+  SVG-only spine content documents (`image/svg+xml`) by extracting `<title>`,
+  `<desc>`, `<text>`/`<tspan>`/`<a>`, `<image>`, and `<foreignObject>` content
+  (or retaining the SVG itself as an image asset for pure vector pages).
 
 ## Its own workspace
 

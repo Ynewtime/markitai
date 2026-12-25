@@ -806,19 +806,42 @@ fn rst(
                     i = end;
                     continue;
                 }
-                let mut options = HashMap::new();
+                let mut options: HashMap<String, String> = HashMap::new();
                 let mut body_start = i + 1;
                 while body_start < end {
-                    let option = lines[body_start].trim();
+                    let raw_opt = lines[body_start];
+                    let option = raw_opt.trim();
                     if option.is_empty() {
                         break;
                     }
                     if let Some((key, value)) =
                         option.strip_prefix(':').and_then(|v| v.split_once(':'))
+                        && !key.is_empty()
                         && (value.is_empty() || value.starts_with(char::is_whitespace))
                     {
-                        options.insert(key, value.trim());
+                        let opt_indent = indent(raw_opt);
+                        let mut val = value.trim().to_owned();
                         body_start += 1;
+                        while body_start < end {
+                            let next = lines[body_start];
+                            let next_trimmed = next.trim();
+                            if next_trimmed.is_empty()
+                                || indent(next) <= opt_indent
+                                || (next_trimmed.starts_with(':')
+                                    && next_trimmed[1..].split_once(':').is_some_and(|(k, v)| {
+                                        !k.is_empty()
+                                            && (v.is_empty() || v.starts_with(char::is_whitespace))
+                                    }))
+                            {
+                                break;
+                            }
+                            if !val.is_empty() {
+                                val.push('\n');
+                            }
+                            val.push_str(next_trimmed);
+                            body_start += 1;
+                        }
+                        options.insert(key.to_ascii_lowercase(), val);
                     } else {
                         break;
                     }
@@ -833,8 +856,10 @@ fn rst(
                         format!("$$\n{}\n$$", format!("{}\n{body}", argument.trim()).trim()),
                     ),
                     "image" | "figure" => {
-                        let rendered =
-                            image(options.get("alt").copied().unwrap_or(""), argument.trim());
+                        let rendered = image(
+                            options.get("alt").map(String::as_str).unwrap_or(""),
+                            argument.trim(),
+                        );
                         push_block(
                             &mut out,
                             if let Some(target) = options.get("target") {
@@ -846,6 +871,66 @@ fn rst(
                         if !body.is_empty() {
                             let caption = rst(&body, warnings, depth + 1, Some(&refs));
                             push_block(&mut out, caption.trim_end().to_owned());
+                        }
+                    }
+                    "table" => {
+                        if options.contains_key("file") || options.contains_key("url") {
+                            warn(
+                                warnings,
+                                "RST directive 'table' with external resource preserved without execution.",
+                            );
+                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                        } else if !body.is_empty() {
+                            let title = argument.trim();
+                            if !title.is_empty() {
+                                push_block(&mut out, format!("*{}*", rst_inline(title, &refs)));
+                            }
+                            let nested = rst(&body, warnings, depth + 1, Some(&refs));
+                            push_block(&mut out, nested.trim_end().to_owned());
+                        } else {
+                            warn(
+                                warnings,
+                                "RST directive 'table' preserved without execution.",
+                            );
+                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                        }
+                    }
+                    "list-table" => {
+                        if options.contains_key("file") || options.contains_key("url") {
+                            warn(
+                                warnings,
+                                "RST directive 'list-table' with external resource preserved without execution.",
+                            );
+                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                        } else if let Some(rendered) =
+                            rst_list_table(argument.trim(), &options, &body, &refs)
+                        {
+                            push_block(&mut out, rendered);
+                        } else {
+                            warn(
+                                warnings,
+                                "RST directive 'list-table' with unsupported structure preserved as source.",
+                            );
+                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                        }
+                    }
+                    "csv-table" => {
+                        if options.contains_key("file") || options.contains_key("url") {
+                            warn(
+                                warnings,
+                                "RST directive 'csv-table' with external resource preserved without execution.",
+                            );
+                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                        } else if let Some(rendered) =
+                            rst_csv_table(argument.trim(), &options, &body, &refs)
+                        {
+                            push_block(&mut out, rendered);
+                        } else {
+                            warn(
+                                warnings,
+                                "RST directive 'csv-table' with unsupported structure preserved as source.",
+                            );
+                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
                         }
                     }
                     "note" | "warning" | "tip" | "important" | "caution" | "admonition" => {
@@ -1061,6 +1146,388 @@ fn simple_ranges(line: &str) -> Option<Vec<(usize, usize)>> {
     (ranges.len() >= 2).then_some(ranges)
 }
 
+fn rst_valid_widths(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("grid")
+    {
+        return true;
+    }
+    trimmed
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .all(|part| part.parse::<u64>().is_ok_and(|n| n > 0))
+}
+
+fn rst_parse_table_options(
+    options: &HashMap<String, String>,
+    row_count: usize,
+    col_count: usize,
+    extra_header_rows: usize,
+) -> Option<(usize, usize)> {
+    if let Some(widths) = options.get("widths")
+        && !rst_valid_widths(widths)
+    {
+        return None;
+    }
+    let opt_header_rows = match options.get("header-rows") {
+        Some(raw) => raw.trim().parse::<usize>().ok()?,
+        None => 0,
+    };
+    let header_rows = extra_header_rows.checked_add(opt_header_rows)?;
+    if header_rows > row_count {
+        return None;
+    }
+    let stub_columns = match options.get("stub-columns") {
+        Some(raw) => raw.trim().parse::<usize>().ok()?,
+        None => 0,
+    };
+    if stub_columns > col_count {
+        return None;
+    }
+    Some((header_rows, stub_columns))
+}
+
+fn format_rst_table(
+    title: &str,
+    rows: &[Vec<String>],
+    header_rows: usize,
+    stub_columns: usize,
+    refs: &RstRefs<'_>,
+) -> Option<String> {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.is_empty() || cols == 0 {
+        return None;
+    }
+    let rendered = if header_rows >= 2 {
+        let mut html = String::from("<table>\n<thead>\n");
+        for row in &rows[..header_rows] {
+            html.push_str("<tr>");
+            for col in 0..cols {
+                html.push_str("<th>");
+                if let Some(cell) = row.get(col) {
+                    push_html_table_cell(&mut html, cell);
+                }
+                html.push_str("</th>");
+            }
+            html.push_str("</tr>\n");
+        }
+        html.push_str("</thead>\n");
+        if header_rows < rows.len() {
+            html.push_str("<tbody>\n");
+            for row in &rows[header_rows..] {
+                html.push_str("<tr>");
+                for col in 0..cols {
+                    let tag = if col < stub_columns { "th" } else { "td" };
+                    html.push('<');
+                    html.push_str(tag);
+                    html.push('>');
+                    if let Some(cell) = row.get(col) {
+                        push_html_table_cell(&mut html, cell);
+                    }
+                    html.push_str("</");
+                    html.push_str(tag);
+                    html.push('>');
+                }
+                html.push_str("</tr>\n");
+            }
+            html.push_str("</tbody>\n");
+        }
+        html.push_str("</table>");
+        html
+    } else {
+        table(rows, header_rows == 1)
+    };
+    if title.is_empty() {
+        Some(rendered)
+    } else {
+        Some(format!("*{}*\n\n{rendered}", rst_inline(title, refs)))
+    }
+}
+
+/// Expand leading tabs to 8-column stops for RST bullet list indentation math.
+fn expand_leading_tabs(line: &str) -> String {
+    let mut col = 0usize;
+    let mut rest_start = 0usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            ' ' => {
+                col += 1;
+                rest_start = idx + 1;
+            }
+            '\t' => {
+                col += 8 - (col % 8);
+                rest_start = idx + 1;
+            }
+            _ => break,
+        }
+    }
+    if !line[..rest_start].contains('\t') {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(col + line.len() - rest_start);
+    out.extend(std::iter::repeat_n(' ', col));
+    out.push_str(&line[rest_start..]);
+    out
+}
+
+fn is_bullet_line(line: &str, marker: Option<u8>) -> Option<u8> {
+    let &first = line.as_bytes().first()?;
+    if !matches!(first, b'*' | b'-' | b'+') {
+        return None;
+    }
+    if let Some(expected) = marker
+        && first != expected
+    {
+        return None;
+    }
+    match line.as_bytes().get(1) {
+        None | Some(b' ' | b'\t') => Some(first),
+        _ => None,
+    }
+}
+
+/// Split a dedented RST bullet list into item blocks, stripping each item's
+/// leading bullet marker while preserving its internal relative indentation.
+fn split_rst_bullet_items(lines: &[String]) -> Option<Vec<Vec<String>>> {
+    let first = lines.iter().position(|line| !line.trim().is_empty())?;
+    let last = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    let slice = &lines[first..=last];
+    let marker = is_bullet_line(&slice[0], None)?;
+    let mut items: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for line in slice {
+        if line.trim().is_empty() {
+            current.push(String::new());
+            continue;
+        }
+        if indent(line) == 0 {
+            is_bullet_line(line, Some(marker))?;
+            if !current.is_empty() {
+                items.push(std::mem::take(&mut current));
+            }
+            // Replace the single-byte ASCII bullet with a space so all lines in
+            // this item share the exact same column origin before dedenting.
+            let mut stripped = String::with_capacity(line.len());
+            stripped.push(' ');
+            stripped.push_str(&line[1..]);
+            current.push(expand_leading_tabs(&stripped));
+        } else {
+            current.push(line.clone());
+        }
+    }
+    if !current.is_empty() {
+        items.push(current);
+    }
+    let dedented = items
+        .into_iter()
+        .map(|chunk| {
+            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let block = dedent(&refs);
+            if block.is_empty() {
+                Vec::new()
+            } else {
+                block.lines().map(str::to_owned).collect()
+            }
+        })
+        .collect();
+    Some(dedented)
+}
+
+fn rst_list_table(
+    title: &str,
+    options: &HashMap<String, String>,
+    body: &str,
+    refs: &RstRefs<'_>,
+) -> Option<String> {
+    let lines: Vec<String> = body.lines().map(expand_leading_tabs).collect();
+    let row_blocks = split_rst_bullet_items(&lines)?;
+    if row_blocks.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(row_blocks.len());
+    for row_block in &row_blocks {
+        let cell_blocks = split_rst_bullet_items(row_block)?;
+        if cell_blocks.is_empty() {
+            return None;
+        }
+        let mut cells = Vec::with_capacity(cell_blocks.len());
+        for cell_lines in cell_blocks {
+            // Join wrapped lines within a paragraph with a space and separate
+            // paragraphs with a newline (which `table()` renders as `<br>`).
+            let mut paragraphs: Vec<String> = Vec::new();
+            let mut current = String::new();
+            for raw in cell_lines {
+                let t = raw.trim();
+                if t.is_empty() {
+                    if !current.is_empty() {
+                        paragraphs.push(std::mem::take(&mut current));
+                    }
+                } else {
+                    if !current.is_empty() {
+                        current.push(' ');
+                    }
+                    current.push_str(&rst_inline(t, refs));
+                }
+            }
+            if !current.is_empty() {
+                paragraphs.push(current);
+            }
+            cells.push(paragraphs.join("\n"));
+        }
+        rows.push(cells);
+    }
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return None;
+    }
+    let (header_rows, stub_columns) = rst_parse_table_options(options, rows.len(), cols, 0)?;
+    format_rst_table(title, &rows, header_rows, stub_columns, refs)
+}
+
+fn parse_rst_char_option(value: &str, allow_named: bool) -> Option<char> {
+    let trimmed = value.trim();
+    if allow_named {
+        if trimmed.eq_ignore_ascii_case("tab") {
+            return Some('\t');
+        }
+        if trimmed.eq_ignore_ascii_case("space") {
+            return Some(' ');
+        }
+    }
+    let mut chars = trimmed.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
+}
+
+/// Linear-time RFC 4180 + Docutils `csv-table` parser supporting `:delim:`,
+/// `:quote:`, `:escape:`, and `skipinitialspace` (`!keep_space`).
+fn parse_rst_csv(
+    source: &str,
+    delim: char,
+    quote: char,
+    escape: Option<char>,
+    keep_space: bool,
+) -> Option<Vec<Vec<String>>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = source.chars().peekable();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut had_field_content = false;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if Some(ch) == escape {
+                field.push(chars.next()?);
+            } else if ch == quote {
+                if chars.peek() == Some(&quote) {
+                    chars.next();
+                    field.push(quote);
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        if at_field_start && !keep_space && matches!(ch, ' ' | '\t') && ch != delim {
+            continue;
+        }
+        if at_field_start && ch == quote {
+            in_quotes = true;
+            at_field_start = false;
+            had_field_content = true;
+            continue;
+        }
+        if Some(ch) == escape {
+            field.push(chars.next()?);
+            at_field_start = false;
+            had_field_content = true;
+            continue;
+        }
+        if ch == delim {
+            row.push(std::mem::take(&mut field));
+            at_field_start = true;
+            had_field_content = true;
+            continue;
+        }
+        if ch == '\n' {
+            if had_field_content || !row.is_empty() {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            at_field_start = true;
+            had_field_content = false;
+            continue;
+        }
+        field.push(ch);
+        at_field_start = false;
+        had_field_content = true;
+    }
+    if in_quotes {
+        return None;
+    }
+    if had_field_content || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    Some(rows)
+}
+
+fn rst_csv_table(
+    title: &str,
+    options: &HashMap<String, String>,
+    body: &str,
+    refs: &RstRefs<'_>,
+) -> Option<String> {
+    let delim = match options.get("delim") {
+        Some(raw) => parse_rst_char_option(raw, true)?,
+        None => ',',
+    };
+    let quote = match options.get("quote") {
+        Some(raw) => parse_rst_char_option(raw, false)?,
+        None => '"',
+    };
+    let escape = match options.get("escape") {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_rst_char_option(raw, false)?),
+        _ => None,
+    };
+    let keep_space = options.contains_key("keepspace");
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut extra_header_rows = 0usize;
+    if let Some(header_raw) = options.get("header") {
+        let parsed = parse_rst_csv(header_raw, delim, quote, escape, keep_space)?;
+        if parsed.is_empty() {
+            return None;
+        }
+        extra_header_rows = parsed.len();
+        rows.extend(parsed);
+    }
+    if !body.trim().is_empty() {
+        rows.extend(parse_rst_csv(body, delim, quote, escape, keep_space)?);
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    for row in &mut rows {
+        for cell in row.iter_mut() {
+            *cell = rst_inline(cell.trim(), refs);
+        }
+    }
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return None;
+    }
+    let (header_rows, stub_columns) =
+        rst_parse_table_options(options, rows.len(), cols, extra_header_rows)?;
+    format_rst_table(title, &rows, header_rows, stub_columns, refs)
+}
+
 fn org_inline(text: &str, depth: usize) -> String {
     if depth > MAX_DEPTH {
         return text.to_owned();
@@ -1196,6 +1663,66 @@ fn org_inline(text: &str, depth: usize) -> String {
     out
 }
 
+fn is_org_headline(line: &str) -> bool {
+    if !line.starts_with('*') {
+        return false;
+    }
+    let count = line.bytes().take_while(|b| *b == b'*').count();
+    line[count..].starts_with(char::is_whitespace)
+}
+
+fn is_org_tag_group(token: &str) -> bool {
+    let Some(inner) = token.strip_prefix(':').and_then(|s| s.strip_suffix(':')) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner.split(':').all(|tag| {
+            !tag.is_empty()
+                && tag
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '#' | '%'))
+        })
+}
+
+/// Strip Org headline workflow keywords (`TODO`/`DONE`), priority cookies
+/// (`[#A]`), and trailing `:tag1:tag2:` groups while leaving ordinary colons
+/// and empty-result headings intact.
+fn clean_org_heading(raw: &str) -> &str {
+    let mut text = raw.trim();
+    for keyword in ["TODO", "DONE"] {
+        if let Some(after) = text.strip_prefix(keyword)
+            && after.starts_with(char::is_whitespace)
+        {
+            let rest = after.trim_start();
+            if !rest.is_empty() {
+                text = rest;
+                break;
+            }
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 5
+        && bytes[0] == b'['
+        && bytes[1] == b'#'
+        && bytes[2].is_ascii_alphanumeric()
+        && bytes[3] == b']'
+        && text[4..].starts_with(char::is_whitespace)
+    {
+        let rest = text[4..].trim_start();
+        if !rest.is_empty() {
+            text = rest;
+        }
+    }
+    if let Some(split_pos) = text.rfind(char::is_whitespace) {
+        let tail = text[split_pos..].trim_start();
+        let head = text[..split_pos].trim_end();
+        if !head.is_empty() && is_org_tag_group(tail) {
+            text = head;
+        }
+    }
+    text
+}
+
 fn org(
     source: &str,
     metadata: &mut serde_json::Map<String, serde_json::Value>,
@@ -1211,6 +1738,7 @@ fn org(
     }
     let lines: Vec<_> = source.lines().collect();
     let mut out = Blocks::new(source.len());
+    let mut no_drawer_end_until = 0usize;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -1342,14 +1870,38 @@ fn org(
         if line.starts_with('*') {
             let count = line.bytes().take_while(|b| *b == b'*').count();
             if line[count..].starts_with(char::is_whitespace) {
+                let heading = clean_org_heading(&line[count..]);
                 out.push(format!(
                     "{} {}",
                     "#".repeat(count.min(6)),
-                    org_inline(line[count..].trim(), 0)
+                    org_inline(heading, 0)
                 ));
                 i += 1;
                 continue;
             }
+        }
+        let trimmed_both = trimmed.trim_end();
+        if (trimmed_both.eq_ignore_ascii_case(":PROPERTIES:")
+            || trimmed_both.eq_ignore_ascii_case(":LOGBOOK:"))
+            && i >= no_drawer_end_until
+        {
+            let mut j = i + 1;
+            let mut closed = None;
+            while j < lines.len() {
+                if lines[j].trim().eq_ignore_ascii_case(":END:") {
+                    closed = Some(j);
+                    break;
+                }
+                if is_org_headline(lines[j]) {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = closed {
+                i = end_idx + 1;
+                continue;
+            }
+            no_drawer_end_until = j;
         }
         if trimmed.starts_with('|') && trimmed.ends_with('|') {
             let start = i;
@@ -1987,6 +2539,11 @@ fn tex_fragment(
                 language = value;
                 pos = next;
             }
+            if environment == "otherlanguage"
+                && let Some((_, next, _)) = argument(source, pos)
+            {
+                pos = next;
+            }
             if environment == "lstlisting" {
                 language = options
                     .split(',')
@@ -2051,7 +2608,7 @@ fn tex_fragment(
                     })
                 }
                 "document" | "center" | "flushleft" | "flushright" | "figure" | "figure*"
-                | "table" | "table*" | "minipage" => {
+                | "table" | "table*" | "minipage" | "RTL" | "LTR" | "otherlanguage" => {
                     tex_fragment(body, state, depth + 1, list, enum_depth)
                         .trim_matches('\n')
                         .to_owned()
@@ -2229,6 +2786,14 @@ fn tex_fragment(
             pos = end;
             continue;
         }
+        if name == "foreignlanguage"
+            && arg.is_some_and(|(_, _, closed)| closed)
+            && let Some((body, end, true)) = argument(source, pos)
+        {
+            out.push_str(&tex_fragment(body, state, depth + 1, None, 0));
+            pos = end;
+            continue;
+        }
         let raw = arg.map(|(value, _, _)| value);
         match name {
             "title" | "author" | "date"
@@ -2252,8 +2817,9 @@ fn tex_fragment(
                 out.push_str(&format!(" ({})", text.trim()));
             }
             "documentclass" | "usepackage" | "title" | "author" | "date" | "maketitle"
-            | "label" | "index" | "centering" | "newpage" | "clearpage" | "pagebreak"
-            | "tableofcontents" | "hline" | "toprule" | "midrule" | "bottomrule" | "cline" => {}
+            | "label" | "index" | "centering" | "raggedright" | "raggedleft" | "arraybackslash"
+            | "strut" | "newpage" | "clearpage" | "pagebreak" | "tableofcontents" | "hline"
+            | "toprule" | "midrule" | "bottomrule" | "cline" => {}
             "chapter" | "section" | "subsection" | "subsubsection" | "paragraph"
             | "subparagraph" => {
                 let level = match name {
@@ -2285,7 +2851,7 @@ fn tex_fragment(
                 out.push_str("\n\n");
             }
             "textbf" | "emph" | "textit" | "texttt" | "underline" | "sout" | "textsc"
-            | "textrm" | "textnormal" | "textsf" | "mbox" => {
+            | "textrm" | "textnormal" | "textsf" | "mbox" | "RL" | "LR" => {
                 let body = tex_fragment(raw.unwrap_or(""), state, depth + 1, None, 0);
                 out.push_str(&match name {
                     "textbf" => format!("**{body}**"),
@@ -2383,17 +2949,21 @@ fn tex_fragment(
                 } else {
                     String::new()
                 };
-                out.push_str(&body);
-                out.push(match name {
-                    "'" => '\u{301}',
-                    "`" => '\u{300}',
-                    "^" => '\u{302}',
-                    "\"" => '\u{308}',
-                    "~" => '\u{303}',
-                    "c" => '\u{327}',
-                    "v" => '\u{30c}',
-                    _ => '\u{30b}',
-                });
+                if body.is_empty() && matches!(name, "^" | "~") {
+                    out.push_str(name);
+                } else {
+                    out.push_str(&body);
+                    out.push(match name {
+                        "'" => '\u{301}',
+                        "`" => '\u{300}',
+                        "^" => '\u{302}',
+                        "\"" => '\u{308}',
+                        "~" => '\u{303}',
+                        "c" => '\u{327}',
+                        "v" => '\u{30c}',
+                        _ => '\u{30b}',
+                    });
+                }
             }
             _ => {
                 warn(
@@ -2412,23 +2982,262 @@ fn tex_fragment(
     out
 }
 
+const MAX_TEX_COLSPAN: usize = 64;
+const MAX_TEX_ROWSPAN: usize = 256;
+const MAX_TEX_GRID_AREA: usize = 1_000_000;
+
+#[derive(Clone, PartialEq, Eq)]
+struct TexCell {
+    content: String,
+    colspan: usize,
+    rowspan: usize,
+}
+
+/// Escape an HTML table cell's rendered text, turning hard breaks (`"  \n"` or
+/// blank-line paragraph breaks) into `<br>`, folding soft single-newline source
+/// wraps into spaces, and preserving only safe inline tags emitted by
+/// `tex_fragment` (`<sup>`, `<sub>`, `<u>`) while escaping all other `<`, `>`,
+/// and `&`.
+fn push_html_table_cell(out: &mut String, text: &str) {
+    let mut emitted = false;
+    let mut pending_sep: Option<&str> = None;
+    for raw_line in text.lines() {
+        let hard_break = raw_line.ends_with("  ");
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if emitted {
+                pending_sep = Some("<br>");
+            }
+            continue;
+        }
+        if let Some(sep) = pending_sep.take() {
+            out.push_str(sep);
+        }
+        let mut pos = 0;
+        while pos < trimmed.len() {
+            let tail = &trimmed[pos..];
+            if let Some(tag) = ["<sup>", "</sup>", "<sub>", "</sub>", "<u>", "</u>", "<br>"]
+                .into_iter()
+                .find(|t| tail.starts_with(t))
+            {
+                out.push_str(tag);
+                pos += tag.len();
+                continue;
+            }
+            let ch = tail.chars().next().unwrap();
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                _ => out.push(ch),
+            }
+            pos += ch.len_utf8();
+        }
+        emitted = true;
+        pending_sep = Some(if hard_break { "<br>" } else { " " });
+    }
+}
+
+fn parse_tex_cell(raw: &str, state: &mut TexState<'_>, depth: usize) -> Option<TexCell> {
+    let mut body = raw.trim();
+    let mut colspan = 1usize;
+    let mut rowspan = 1usize;
+    let mut saw_multicolumn = false;
+    let mut saw_multirow = false;
+
+    // Unwrap `\multicolumn{n}{spec}{body}` and/or `\multirow[vpos]{n}[bs]{w}[vm]{body}`
+    // when they wrap the entire cell (supporting either nesting order).
+    for _ in 0..2 {
+        let trimmed = body.trim();
+        if !trimmed.starts_with('\\') {
+            break;
+        }
+        let (cmd, after_cmd) = command(trimmed, 0);
+        if cmd == "multicolumn" && !saw_multicolumn {
+            let (count_str, next, true) = argument(trimmed, after_cmd)? else {
+                return None;
+            };
+            let (_, next, true) = argument(trimmed, next)? else {
+                return None;
+            };
+            let (inner, end, true) = argument(trimmed, next)? else {
+                return None;
+            };
+            if !trimmed[end..].trim().is_empty() {
+                return None;
+            }
+            let n = count_str.trim().parse::<usize>().ok()?;
+            if n == 0 || n > MAX_TEX_COLSPAN {
+                return None;
+            }
+            colspan = n;
+            saw_multicolumn = true;
+            body = inner;
+        } else if cmd == "multirow" && !saw_multirow {
+            let mut cursor = after_cmd;
+            if let Some((_, next, true)) = group(trimmed, cursor, b'[', b']', true) {
+                cursor = next;
+            }
+            let (count_str, next, true) = argument(trimmed, cursor)? else {
+                return None;
+            };
+            cursor = next;
+            if let Some((_, next, true)) = group(trimmed, cursor, b'[', b']', true) {
+                cursor = next;
+            }
+            let (_, next, true) = argument(trimmed, cursor)? else {
+                return None;
+            };
+            cursor = next;
+            if let Some((_, next, true)) = group(trimmed, cursor, b'[', b']', true) {
+                cursor = next;
+            }
+            let (inner, end, true) = argument(trimmed, cursor)? else {
+                return None;
+            };
+            if !trimmed[end..].trim().is_empty() {
+                return None;
+            }
+            let n = count_str.trim().parse::<usize>().ok()?;
+            if n == 0 || n > MAX_TEX_ROWSPAN {
+                return None;
+            }
+            rowspan = n;
+            saw_multirow = true;
+            body = inner;
+        } else {
+            break;
+        }
+    }
+
+    if body.contains("\\multicolumn") || body.contains("\\multirow") {
+        return None;
+    }
+
+    let content = tex_fragment(body.trim(), state, depth + 1, None, 0)
+        .trim()
+        .to_owned();
+    Some(TexCell {
+        content,
+        colspan,
+        rowspan,
+    })
+}
+
+fn render_spanned_tex_html(rows: &[Vec<TexCell>], header_rows: usize) -> Option<String> {
+    let row_count = rows.len();
+    let cols = rows
+        .first()?
+        .iter()
+        .try_fold(0usize, |acc, c| acc.checked_add(c.colspan))?;
+    if cols == 0 || row_count.checked_mul(cols)? > MAX_TEX_GRID_AREA {
+        return None;
+    }
+    let mut covered = vec![false; row_count * cols];
+    let mut html_rows: Vec<Vec<&TexCell>> = Vec::with_capacity(row_count);
+
+    for (r, row) in rows.iter().enumerate() {
+        let mut c = 0usize;
+        let mut emitted = Vec::with_capacity(row.len());
+        for cell in row {
+            let end_c = c.checked_add(cell.colspan)?;
+            let end_r = r.checked_add(cell.rowspan)?;
+            if end_c > cols || end_r > row_count {
+                return None;
+            }
+            // In LaTeX `tabular`, rows below a `\multirow` still write empty `&`
+            // placeholder cells for covered columns.
+            if covered[r * cols + c] {
+                if cell.rowspan != 1 || !cell.content.trim().is_empty() {
+                    return None;
+                }
+                for cc in c..end_c {
+                    if !covered[r * cols + cc] {
+                        return None;
+                    }
+                }
+                c = end_c;
+                continue;
+            }
+            for rr in r..end_r {
+                for cc in c..end_c {
+                    let slot = &mut covered[rr * cols + cc];
+                    if *slot {
+                        return None;
+                    }
+                    *slot = true;
+                }
+            }
+            emitted.push(cell);
+            c = end_c;
+        }
+        if c != cols {
+            return None;
+        }
+        html_rows.push(emitted);
+    }
+
+    let mut out = String::from("<table>\n");
+    let write_row = |out: &mut String, cells: &[&TexCell], is_header: bool| {
+        let tag = if is_header { "th" } else { "td" };
+        out.push_str("<tr>");
+        for cell in cells {
+            out.push('<');
+            out.push_str(tag);
+            if cell.rowspan > 1 {
+                out.push_str(&format!(" rowspan=\"{}\"", cell.rowspan));
+            }
+            if cell.colspan > 1 {
+                out.push_str(&format!(" colspan=\"{}\"", cell.colspan));
+            }
+            out.push('>');
+            push_html_table_cell(out, &cell.content);
+            out.push_str("</");
+            out.push_str(tag);
+            out.push('>');
+        }
+        out.push_str("</tr>\n");
+    };
+    if header_rows > 0 {
+        out.push_str("<thead>\n");
+        for cells in &html_rows[..header_rows] {
+            write_row(&mut out, cells, true);
+        }
+        out.push_str("</thead>\n");
+        if header_rows < html_rows.len() {
+            out.push_str("<tbody>\n");
+            for cells in &html_rows[header_rows..] {
+                write_row(&mut out, cells, false);
+            }
+            out.push_str("</tbody>\n");
+        }
+    } else {
+        for cells in &html_rows {
+            write_row(&mut out, cells, false);
+        }
+    }
+    out.push_str("</table>");
+    Some(out)
+}
+
 fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -> Option<String> {
-    if source.contains("\\multicolumn")
-        || source.contains("\\multirow")
-        || !long && source.contains("\\begin")
-    {
+    if !long && source.contains("\\begin") {
         return None;
     }
     let mut caption = None;
-    let mut first_head = None;
-    let mut head_len = None;
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
+    let mut first_head: Option<Vec<Vec<TexCell>>> = None;
+    let mut head_len: Option<usize> = None;
+    let mut saw_foot = false;
+    let mut saw_last_foot = false;
+    let mut foot_rows: Vec<Vec<TexCell>> = Vec::new();
+    let mut last_foot_rows: Vec<Vec<TexCell>> = Vec::new();
+    let mut rows: Vec<Vec<TexCell>> = Vec::new();
+    let mut row: Vec<TexCell> = Vec::new();
     let mut cell = String::new();
     let mut pos = 0;
     let mut braces = 0;
     let mut math = false;
-    let mut header = false;
+    let mut header_rows = 0usize;
     while pos < source.len() {
         let tail = &source[pos..];
         let ch = tail.chars().next().unwrap();
@@ -2483,10 +3292,16 @@ fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -
                             && row.is_empty()
                             && cell.trim().is_empty() =>
                     {
-                        let (text, end, true) = argument(source, next)? else {
+                        let start =
+                            group(source, next, b'[', b']', true).map_or(next, |(_, n, _)| n);
+                        let (text, end, true) = argument(source, start)? else {
                             return None;
                         };
-                        caption = Some(tex_fragment(text, state, depth + 1, None, 0));
+                        caption = Some(
+                            tex_fragment(text, state, depth + 1, None, 0)
+                                .trim()
+                                .to_owned(),
+                        );
                         pos = end;
                         continue;
                     }
@@ -2512,9 +3327,24 @@ fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -
                                     return None;
                                 }
                                 head_len = Some(rows.len());
-                                header = !rows.is_empty();
+                                header_rows = rows.len();
                             }
-                            "endfoot" | "endlastfoot" if rows.len() == head_len.unwrap_or(0) => {}
+                            "endfoot" if !saw_foot && first_head.is_none() => {
+                                saw_foot = true;
+                                let foot_start = head_len.unwrap_or(0);
+                                if rows.len() < foot_start {
+                                    return None;
+                                }
+                                foot_rows = rows.drain(foot_start..).collect();
+                            }
+                            "endlastfoot" if !saw_last_foot && first_head.is_none() => {
+                                saw_last_foot = true;
+                                let foot_start = head_len.unwrap_or(0);
+                                if rows.len() < foot_start {
+                                    return None;
+                                }
+                                last_foot_rows = rows.drain(foot_start..).collect();
+                            }
                             _ => return None,
                         }
                         pos = next;
@@ -2523,28 +3353,62 @@ fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -
                     _ => {}
                 }
             }
+            if braces == 0 && !math && name == "label" {
+                if let Some((_, end, true)) = argument(source, next) {
+                    pos = end;
+                    continue;
+                }
+                return None;
+            }
             if braces == 0
                 && !math
                 && matches!(
                     name,
-                    "hline" | "toprule" | "midrule" | "bottomrule" | "cline"
+                    "hline"
+                        | "toprule"
+                        | "midrule"
+                        | "bottomrule"
+                        | "cline"
+                        | "cmidrule"
+                        | "addlinespace"
                 )
             {
-                if name == "midrule" || name == "hline" && rows.len() == 1 {
-                    header = true;
+                if head_len.is_none()
+                    && header_rows == 0
+                    && ((name == "midrule" && !rows.is_empty())
+                        || (name == "hline" && rows.len() == 1))
+                {
+                    header_rows = rows.len();
                 }
                 pos = next;
                 if name == "cline"
                     && let Some((_, next, _)) = argument(source, pos)
                 {
                     pos = next;
+                } else if name == "cmidrule" {
+                    if let Some((_, next, _)) = group(source, pos, b'(', b')', true) {
+                        pos = next;
+                    }
+                    if let Some((_, next, _)) = group(source, pos, b'[', b']', true) {
+                        pos = next;
+                    }
+                    if let Some((_, next, _)) = argument(source, pos) {
+                        pos = next;
+                    }
+                } else if name == "addlinespace"
+                    && let Some((_, next, _)) = group(source, pos, b'[', b']', true)
+                {
+                    pos = next;
                 }
                 continue;
             }
             if matches!(name, "\\" | "tabularnewline") && braces == 0 && !math {
-                row.push(tex_fragment(cell.trim(), state, depth + 1, None, 0));
+                row.push(parse_tex_cell(&cell, state, depth)?);
                 cell.clear();
-                if row.iter().any(|v| !v.is_empty()) {
+                if row
+                    .iter()
+                    .any(|v| !v.content.is_empty() || v.colspan > 1 || v.rowspan > 1)
+                {
                     rows.push(std::mem::take(&mut row));
                 } else {
                     row.clear();
@@ -2569,7 +3433,7 @@ fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -
             braces -= 1;
         }
         if ch == '&' && braces == 0 && !math {
-            row.push(tex_fragment(cell.trim(), state, depth + 1, None, 0));
+            row.push(parse_tex_cell(&cell, state, depth)?);
             cell.clear();
         } else {
             cell.push(ch);
@@ -2577,14 +3441,32 @@ fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -
         pos += ch.len_utf8();
     }
     if !cell.trim().is_empty() || !row.is_empty() {
-        row.push(tex_fragment(cell.trim(), state, depth + 1, None, 0));
+        row.push(parse_tex_cell(&cell, state, depth)?);
         rows.push(row);
     }
-    if first_head.is_some() || rows.is_empty() || rows.iter().any(|row| row.len() != rows[0].len())
-    {
+    if !last_foot_rows.is_empty() {
+        rows.extend(last_foot_rows);
+    } else if !foot_rows.is_empty() {
+        rows.extend(foot_rows);
+    }
+    if first_head.is_some() || rows.is_empty() || header_rows > rows.len() {
         return None;
     }
-    let rendered = table(&rows, header);
+    let has_spans = rows
+        .iter()
+        .any(|r| r.iter().any(|c| c.colspan > 1 || c.rowspan > 1));
+    let rendered = if has_spans || header_rows >= 2 {
+        render_spanned_tex_html(&rows, header_rows)?
+    } else {
+        if rows.iter().any(|r| r.len() != rows[0].len()) {
+            return None;
+        }
+        let plain_rows: Vec<Vec<String>> = rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|c| c.content).collect())
+            .collect();
+        table(&plain_rows, header_rows == 1)
+    };
     Some(if let Some(caption) = caption {
         format!("{caption}\n\n{rendered}")
     } else {
@@ -3205,13 +4087,157 @@ Ada \& Grace & $x_1$ \\ \hline
         let doc = read(
             r"\begin{custom}Preserve \special{content}.\end{custom}
 \input{outside.tex}
-\begin{tabular}{cc}\multicolumn{2}{c}{Combined}\\\end{tabular}",
+\begin{tabular}{cc}A & B \\ C\end{tabular}",
             "tex",
         );
         assert!(doc.markdown.contains("Preserve \\special{content}."));
         assert!(doc.markdown.contains("\\input{outside.tex}"));
-        assert!(doc.markdown.contains("Combined"));
+        assert!(doc.markdown.contains("A & B"));
         assert!(doc.warnings.len() >= 3);
+    }
+
+    #[test]
+    fn org_strips_property_and_logbook_drawers_and_heading_metadata() {
+        let doc = read(
+            "* TODO [#A] Architecture Design :core:perf:\n\
+             :PROPERTIES:\n\
+             :ID: arch-001\n\
+             :OWNER: Bob\n\
+             :END:\n\
+             :LOGBOOK:\n\
+             CLOCK: [2026-01-15 Thu 09:00]--[2026-01-15 Thu 10:00] =>  1:00\n\
+             :END:\n\n\
+             Prose with colons: 12:30:00 and :literal: stays intact.\n\n\
+             ** DONE [#B] Section 2: Ratios 1:2 :release_1:\n\n\
+             #+BEGIN_SRC org\n\
+             :PROPERTIES:\n\
+             :KEPT_IN_CODE: true\n\
+             :END:\n\
+             #+END_SRC\n",
+            "org",
+        );
+        assert!(
+            doc.markdown.contains("# Architecture Design\n"),
+            "{}",
+            doc.markdown
+        );
+        assert!(!doc.markdown.contains("TODO"));
+        assert!(!doc.markdown.contains("[#A]"));
+        assert!(!doc.markdown.contains(":core:perf:"));
+        assert!(!doc.markdown.contains(":OWNER:"));
+        assert!(!doc.markdown.contains("CLOCK:"));
+        assert!(
+            doc.markdown
+                .contains("Prose with colons: 12:30:00 and :literal: stays intact.")
+        );
+        assert!(
+            doc.markdown.contains("## Section 2: Ratios 1:2\n"),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains(":KEPT_IN_CODE: true"));
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
+    }
+
+    #[test]
+    fn rst_list_table_and_csv_table_render_and_block_external_includes() {
+        let doc = read(
+            r#".. list-table:: Metrics Table
+   :header-rows: 1
+   :widths: 20 80
+   :stub-columns: 1
+
+   * - Tool
+     - Speed
+   * - Rust
+     - 0.4 ms
+
+.. csv-table:: CSV Directive
+   :header: "Region", "Value"
+
+   "APAC", 42
+   "EMEA", 38
+
+.. csv-table:: Blocked File
+   :file: secret.csv
+
+.. csv-table:: Blocked URL
+   :url: https://example.invalid/data.csv
+"#,
+            "rst",
+        );
+        assert!(
+            doc.markdown
+                .contains("*Metrics Table*\n\n| Tool | Speed |\n| --- | --- |\n| Rust | 0.4 ms |"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains(
+                "*CSV Directive*\n\n| Region | Value |\n| --- | --- |\n| APAC | 42 |\n| EMEA | 38 |"
+            ),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("```rst\n.. csv-table:: Blocked File"));
+        assert!(doc.markdown.contains("```rst\n.. csv-table:: Blocked URL"));
+        assert!(
+            doc.warnings
+                .iter()
+                .any(|w| w.contains("csv-table") && w.contains("external resource")),
+            "{:?}",
+            doc.warnings
+        );
+    }
+
+    #[test]
+    fn tex_spanned_tables_render_as_clean_html_while_simple_tables_stay_gfm() {
+        let doc = read(
+            r"\begin{document}
+\begin{tabular}{ccc}
+\toprule
+\multicolumn{2}{c}{Group} & Total \\
+\midrule
+\multirow{2}{*}{North} & Q1 & 10 \\
+& Q2 & 20 \\
+\bottomrule
+\end{tabular}
+
+\begin{tabular}{ll}
+\hline
+Key & Val \\
+\hline
+a & 1 \\
+\hline
+\end{tabular}
+\end{document}",
+            "tex",
+        );
+        assert!(doc.markdown.contains("<table>"), "{}", doc.markdown);
+        assert!(
+            doc.markdown
+                .contains("<tr><th colspan=\"2\">Group</th><th>Total</th></tr>"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("<tr><td rowspan=\"2\">North</td><td>Q1</td><td>10</td></tr>"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown.contains("<tr><td>Q2</td><td>20</td></tr>"),
+            "{}",
+            doc.markdown
+        );
+        assert!(
+            doc.markdown
+                .contains("| Key | Val |\n| --- | --- |\n| a | 1 |"),
+            "{}",
+            doc.markdown
+        );
+        assert!(doc.warnings.is_empty(), "{:?}", doc.warnings);
     }
 
     #[test]

@@ -1,6 +1,10 @@
 //! Filesystem container checks; semantic decoding is shared with ZIP packages.
 
-use super::{Budget, MAX_ENTRIES, MAX_PACKAGE, MAX_PART, Result, checked_entry, error, finish};
+use super::{
+    Budget, MAX_ENTRIES, MAX_PACKAGE, MAX_PART, Result, checked_entry, error, finish,
+    unpack_index_zip,
+};
+use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,15 +24,30 @@ struct Inventory {
 
 pub(super) fn open(path: &Path) -> Result<(iwork::Document, usize)> {
     let inventory = inventory(path)?;
+    let outer_entries = inventory.entries.len();
     let mut entries = Vec::new();
+    let mut seen_names = HashSet::new();
     let mut budget = Budget::default();
     for entry in &inventory.entries {
         if entry.metadata.is_dir() || entry.name.rsplit('/').next() == Some(".DS_Store") {
             continue;
         }
         let data = read_entry(&inventory.root, entry)?;
-        let data = checked_entry(&entry.name, data, &mut budget)?;
-        entries.push((entry.name.clone(), data));
+        if entry.name == "Index.zip" {
+            unpack_index_zip(
+                &data,
+                outer_entries,
+                &mut seen_names,
+                &mut entries,
+                &mut budget,
+            )?;
+        } else {
+            if !seen_names.insert(entry.name.clone()) {
+                return Err(error("duplicate package entry name"));
+            }
+            let data = checked_entry(&entry.name, data, &mut budget)?;
+            entries.push((entry.name.clone(), data));
+        }
     }
     // Catch ordinary edits and replacements during a read. This is not an
     // atomic snapshot against an adversary changing ancestor directories.
