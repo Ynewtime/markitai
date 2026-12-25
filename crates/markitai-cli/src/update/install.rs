@@ -681,6 +681,14 @@ fn unpack_tar_xz(
 /// (the Unix archive's `markitai-mcp` link is left out: the install
 /// keeps its own), within size limits. Returns the unpacked folder.
 pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Error> {
+    unpack_with_entry_limit(work, downloaded, ENTRY_LIMIT)
+}
+
+fn unpack_with_entry_limit(
+    work: &Work,
+    downloaded: &Downloaded,
+    entry_limit: usize,
+) -> Result<PathBuf, Error> {
     let destination = work.path.join("unpacked");
     // Without a Content-Length the room was not checked before the download.
     let dir = work.path.parent().unwrap_or(&work.path);
@@ -708,7 +716,7 @@ pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Er
     let mut account = |size: u64| -> Result<(), Error> {
         written = written.saturating_add(size);
         count += 1;
-        if written > UNPACKED_LIMIT || count > ENTRY_LIMIT {
+        if written > UNPACKED_LIMIT || count > entry_limit {
             return Err(Error::Archive("unpacks to more than any release".into()));
         }
         Ok(())
@@ -717,6 +725,11 @@ pub(crate) fn unpack(work: &Work, downloaded: &Downloaded) -> Result<PathBuf, Er
     if archive_name.ends_with(".zip") {
         let file = std::fs::File::open(&downloaded.archive).map_err(archive_error)?;
         let mut archive = zip::ZipArchive::new(file).map_err(archive_error)?;
+        // Reject oversized ZIP entry counts in O(1) from the central directory
+        // before creating any directories or files on disk.
+        if archive.len() > entry_limit {
+            return Err(Error::Archive("unpacks to more than any release".into()));
+        }
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(archive_error)?;
             let shown = entry
@@ -2448,38 +2461,65 @@ pub(crate) mod tests {
 
     #[test]
     fn directory_entries_count_toward_archive_entry_limit() {
+        assert_eq!(ENTRY_LIMIT, 20_000);
         let root = tempfile::tempdir().unwrap();
         let install = shell_install(root.path());
-        // Tar with ENTRY_LIMIT + 1 directory entries is rejected.
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::fast(),
-        ));
-        for index in 0..=ENTRY_LIMIT {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(0);
-            header.set_mode(0o755);
-            header.set_entry_type(tar::EntryType::Directory);
-            let name = format!("d{index}/");
-            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
-            header.set_cksum();
-            builder.append(&header, std::io::empty()).unwrap();
-        }
-        let tar_bytes = builder.into_inner().unwrap().finish().unwrap();
+
+        // Exercise tar directory-entry counting with a smaller internal limit so
+        // the test proves tar directory entries count toward the limit without
+        // creating and deleting 20,000 directories on NTFS.
+        const TAR_ENTRY_LIMIT: usize = 64;
+        let build_dir_tar = |count: usize| -> Vec<u8> {
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            for index in 0..count {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o755);
+                header.set_entry_type(tar::EntryType::Directory);
+                let name = format!("d{index}/");
+                header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+                header.set_cksum();
+                builder.append(&header, std::io::empty()).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap()
+        };
+
+        // Exactly TAR_ENTRY_LIMIT directory entries are accepted.
+        let tar_ok_bytes = build_dir_tar(TAR_ENTRY_LIMIT);
+        let work = prepare(&install).unwrap();
+        let tar_ok_path = work.path.join("dirs-ok.tar.gz");
+        std::fs::write(&tar_ok_path, &tar_ok_bytes).unwrap();
+        unpack_with_entry_limit(
+            &work,
+            &Downloaded {
+                archive: tar_ok_path,
+                size: tar_ok_bytes.len() as u64,
+            },
+            TAR_ENTRY_LIMIT,
+        )
+        .unwrap();
+
+        // TAR_ENTRY_LIMIT + 1 directory entries are rejected.
+        let tar_bytes = build_dir_tar(TAR_ENTRY_LIMIT + 1);
         let work = prepare(&install).unwrap();
         let tar_path = work.path.join("dirs.tar.gz");
         std::fs::write(&tar_path, &tar_bytes).unwrap();
-        let err = unpack(
+        let err = unpack_with_entry_limit(
             &work,
             &Downloaded {
                 archive: tar_path,
                 size: tar_bytes.len() as u64,
             },
+            TAR_ENTRY_LIMIT,
         )
         .unwrap_err();
         assert!(matches!(err, Error::Archive(_)), "{err:?}");
 
-        // ZIP with ENTRY_LIMIT + 1 directory entries is rejected.
+        // ZIP with production ENTRY_LIMIT + 1 directory entries is rejected in
+        // O(1) before any directory is created on disk.
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default();
         for index in 0..=ENTRY_LIMIT {
@@ -2498,5 +2538,12 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::Archive(_)), "{err:?}");
+        assert!(
+            std::fs::read_dir(work.path.join("unpacked"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "ZIP entry-limit pre-check should reject before extracting entries"
+        );
     }
 }

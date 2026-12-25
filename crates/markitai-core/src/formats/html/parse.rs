@@ -2660,12 +2660,11 @@ mod tests {
             "<style>".repeat(500),
             "<!--".repeat(500)
         );
-        let start = std::time::Instant::now();
-        let _ = prefilter_html(&adversarial);
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(500),
-            "unclosed tags took {:?}",
-            start.elapsed()
+        let _ = super::super::assert_linear_budget(
+            "unclosed pre/style/comment tags",
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(3),
+            || prefilter_html(&adversarial),
         );
 
         // P1-9: HTML5 comment endings `<!-->`, `<!--->`, `--!>`.
@@ -2764,13 +2763,13 @@ mod tests {
         // Long non-ASCII punctuation-only `<p>` (< 10 words) and invalid trailing UTF-8
         // must decode per codepoint in O(1) (linear overall time).
         let long_non_ascii = format!("<p>{}</p>", "—·•…".repeat(8000));
-        let start = std::time::Instant::now();
-        assert!(!has_prose_paragraph(long_non_ascii.as_bytes()));
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
-            "has_prose_paragraph took {:?} on 96 KB non-ASCII punctuation",
-            start.elapsed()
+        let has_prose = super::super::assert_linear_budget(
+            "has_prose_paragraph on 96 KB non-ASCII punctuation",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || has_prose_paragraph(long_non_ascii.as_bytes()),
         );
+        assert!(!has_prose);
         let mut with_bad_tail = b"<p>\xe4\xb8\xad\xe6\x96\x87\xe6\xb5\x8b\xe8\xaf\x95\xe5\x86\x85\xe5\xae\xb9\xe8\xb6\x85\xe8\xbf\x87\xe5\x8d\x81\xe5\xad\x97".to_vec();
         with_bad_tail.push(0xff);
         with_bad_tail.extend_from_slice(b"</p>");
@@ -2822,12 +2821,11 @@ mod tests {
             "{pad}<math>{}</math>",
             r#"<annotation encoding="text/tex">"#.repeat(4000)
         );
-        let start = std::time::Instant::now();
-        let _ = prefilter_html(&unclosed_anns);
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
-            "unclosed annotations took {:?}",
-            start.elapsed()
+        let _ = super::super::assert_linear_budget(
+            "unclosed math annotations",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || prefilter_html(&unclosed_anns),
         );
 
         // P1-5a: Spaced `=` and entity-encoded `type` on JSON-LD `<script>` must survive.

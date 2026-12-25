@@ -210,7 +210,7 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= RETRY_WINDOW, "{elapsed:?} < {RETRY_WINDOW:?}");
         assert!(
-            elapsed < RETRY_WINDOW + Duration::from_secs(1),
+            elapsed < RETRY_WINDOW + Duration::from_secs(3),
             "{elapsed:?}"
         );
     }

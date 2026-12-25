@@ -250,15 +250,16 @@ mod tests {
         assert!(facts.is_inactive_tabpanel(root, "t3999"));
         assert!(!facts.is_inactive_tabpanel(root, "missing"));
 
-        let start = std::time::Instant::now();
-        for i in 0..4000 {
-            let miss = format!("y{i}");
-            assert!(!facts.is_inactive_tabpanel(root, &miss));
-        }
-        assert!(
-            start.elapsed() < std::time::Duration::from_millis(200),
-            "4000 cached inactive tabpanel lookups took {:?}",
-            start.elapsed()
+        super::super::assert_linear_budget(
+            "4000 cached inactive tabpanel lookups",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || {
+                for i in 0..4000 {
+                    let miss = format!("y{i}");
+                    assert!(!facts.is_inactive_tabpanel(root, &miss));
+                }
+            },
         );
     }
 }

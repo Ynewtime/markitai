@@ -11,33 +11,41 @@
 //! `portable-media` feature has Vision only.
 
 use crate::{Error, Result};
+use markitai_vision::{MAX_LINES, MAX_TEXT, cjk, layout, top_then_left};
+#[cfg(test)]
+use markitai_vision::{ROSETTA, pixel_bounds, recognition_failure, supported_language, tag};
 use serde_json::Value;
 
-#[cfg(any(target_os = "macos", test))]
-mod auto;
-mod cjk;
-mod layout;
 #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 pub(crate) mod paddle;
 mod page;
 mod pixels;
+pub(crate) use markitai_vision::trace;
 pub(crate) use pixels::check_input_size;
-#[cfg(target_os = "macos")]
-mod reader;
-pub(crate) mod trace;
-#[cfg(target_os = "macos")]
-mod vision;
 
-/// For a Markitai executable, at the very start of `main`: see [`reader::start`].
-#[cfg(target_os = "macos")]
-pub fn start_vision_reader() {
-    reader::start(|| std::env::args_os().any(|argument| argument == "--ocr") && vision_chosen());
+impl From<markitai_vision::Error> for Error {
+    fn from(error: markitai_vision::Error) -> Self {
+        match error {
+            markitai_vision::Error::Unsupported(message) => Error::Unsupported(message),
+            markitai_vision::Error::TextRecognition(message) => Error::TextRecognition(message),
+            markitai_vision::Error::Config(message) => Error::Config(message),
+            markitai_vision::Error::Conversion(message) => Error::Conversion(message),
+        }
+    }
 }
 
-/// All that `markitai-vision-reader` does: see [`reader::serve`].
+/// For a Markitai executable, at the very start of `main`: see [`markitai_vision::start_reader`].
+#[cfg(target_os = "macos")]
+pub fn start_vision_reader() {
+    markitai_vision::start_reader(|| {
+        std::env::args_os().any(|argument| argument == "--ocr") && vision_chosen()
+    });
+}
+
+/// All that `markitai-vision-reader` does: see [`markitai_vision::serve`].
 #[cfg(target_os = "macos")]
 pub fn serve_vision_reader() -> ! {
-    reader::serve()
+    markitai_vision::serve()
 }
 
 #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
@@ -137,7 +145,7 @@ fn thousands(n: usize) -> String {
 /// not read; `subject` names it ("Local OCR could not read ...").
 #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn unread_warning(subject: &str) -> String {
-    let languages = vision::languages();
+    let languages = markitai_vision::languages();
     unread_message(subject, &languages)
 }
 
@@ -147,7 +155,7 @@ pub(crate) fn unread_warning(subject: &str) -> String {
 pub(crate) fn unread_warning(subject: &str) -> String {
     #[cfg(target_os = "macos")]
     if selected().is_ok_and(|backend| backend == Backend::Vision) {
-        return unread_message(subject, &vision::languages());
+        return unread_message(subject, &markitai_vision::languages());
     }
     paddle_unread_message(subject)
 }
@@ -188,7 +196,7 @@ fn unread_message(subject: &str, languages: &[String]) -> String {
 
 #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
 pub(crate) fn available() -> bool {
-    objc2::available!(macos = 11.0)
+    markitai_vision::available()
 }
 
 #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
@@ -204,7 +212,7 @@ pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
                 .into(),
         ));
     }
-    reader::prestart();
+    markitai_vision::prestart_reader();
     let spelling = configured(cfg)?;
     let image = pixels::upright(bytes)?;
     with_pixels(
@@ -241,7 +249,7 @@ fn recognize_pixels(
                 .into(),
         ));
     }
-    reader::prestart();
+    markitai_vision::prestart_reader();
     let spelling = configured(cfg)?;
     with_pixels(
         read(&pixels::prepare_rgb(image.clone())?, &spelling),
@@ -416,7 +424,7 @@ const BACKEND_VARIABLE: &str = "MARKITAI_OCR_BACKEND";
 fn selected() -> Result<Backend> {
     let requested = std::env::var(BACKEND_VARIABLE).unwrap_or_default();
     #[cfg(target_os = "macos")]
-    let vision = objc2::available!(macos = 11.0);
+    let vision = markitai_vision::available();
     match requested.trim().to_ascii_lowercase().as_str() {
         "" => Ok(Backend::Paddle),
         "paddle" => Ok(Backend::Paddle),
@@ -458,7 +466,7 @@ pub(crate) fn recognize(bytes: &[u8], cfg: &Value) -> Result<OcrResult> {
     let backend = selected()?;
     #[cfg(target_os = "macos")]
     if backend == Backend::Vision {
-        reader::prestart();
+        markitai_vision::prestart_reader();
     }
     let spelling = configured(cfg)?;
     let image = pixels::upright(bytes)?;
@@ -497,7 +505,7 @@ fn vision_instead(error: &Error) -> bool {
     let download_failed = matches!(error, Error::Fetch(message)
         if message.starts_with("Local OCR download of"));
     let chosen = std::env::var(BACKEND_VARIABLE).is_ok_and(|value| !value.trim().is_empty());
-    let works = objc2::available!(macos = 11.0) && !crate::system_frameworks::translated();
+    let works = markitai_vision::available() && !crate::system_frameworks::translated();
     if !download_failed || chosen || !works {
         return false;
     }
@@ -533,7 +541,7 @@ fn recognize_pixels(
     let backend = selected()?;
     #[cfg(target_os = "macos")]
     if backend == Backend::Vision {
-        reader::prestart();
+        markitai_vision::prestart_reader();
     }
     let spelling = configured(cfg)?;
     let read = match backend {
@@ -599,328 +607,25 @@ pub(crate) fn read_lines(images: Vec<image::RgbImage>, cfg: &Value) -> Result<Ve
     }
 }
 
-/// One reading of an image in one language, after the enlarged second reading
-/// of small text and the recovery of dropped characters.
+/// Recognize prepared pixels with macOS Vision (through the isolated reader
+/// subprocess when available, or in-process otherwise) and assemble the raw
+/// lines into an [`OcrResult`].
 #[cfg(target_os = "macos")]
-struct Pass {
-    lines: Vec<Line>,
-    /// How many times the image was enlarged for these lines; 1 when read as is.
-    scale: f32,
-}
-
-/// Read prepared pixels in one Vision language. Small Chinese or Japanese
-/// text, and Chinese, Japanese or Korean text that the first reading missed,
-/// are read a second time from an enlarged copy, and that reading replaces
-/// the first.
-#[cfg(target_os = "macos")]
-fn pass(image: &pixels::Prepared, language: &str) -> Result<Pass> {
-    let space = (image.width, image.height);
-    let mut lap = trace::Lap::start();
-    let read = pass_with(image, |image, may_enlarge| {
-        vision::recognize(image, language, space, may_enlarge)
-    });
-    trace::line(format_args!("vision pass {language} ms={:.0}", lap.ms()));
-    read
-}
-
-/// [`pass`] with all of Chinese, Japanese, Korean and English asked for at once
-/// and the language detected by Vision.
-#[cfg(target_os = "macos")]
-fn pass_detecting(image: &pixels::Prepared) -> Result<Pass> {
-    let space = (image.width, image.height);
-    let mut lap = trace::Lap::start();
-    let read = pass_with(image, |image, may_enlarge| {
-        vision::recognize_detecting(image, space, may_enlarge)
-    });
-    trace::line(format_args!("vision pass detected ms={:.0}", lap.ms()));
-    read
-}
-
-#[cfg(target_os = "macos")]
-fn pass_with(
-    image: &pixels::Prepared,
-    read: impl Fn(&pixels::Prepared, bool) -> Result<vision::Reading>,
-) -> Result<Pass> {
-    let first = read(image, true)?;
-    Ok(match first.enlarge {
-        Some(factor) => {
-            let larger = pixels::enlarge(image, factor)?;
-            Pass {
-                lines: read(&larger, false)?.lines,
-                scale: factor,
-            }
-        }
-        None => Pass {
-            lines: first.lines,
-            scale: 1.0,
-        },
-    })
-}
-
-/// The result of the reading used. Table cells it missed and numbers it
-/// garbled are read again first, unless the page is turned.
-#[cfg(target_os = "macos")]
-fn finish(image: &pixels::Prepared, pass: Pass, language: &str, unread: bool) -> Result<OcrResult> {
-    let mut lines = pass.lines;
-    if !unread && layout::orientation(&lines) == layout::Turn::Upright {
-        vision::reread(image, language, &mut lines);
-    }
-    // Vision that stopped responding is not a reading of the image.
-    vision::responding()?;
-    if reader::serving() {
-        return Ok(OcrResult {
-            raw: lines,
-            scale: pass.scale,
-            language: language.to_owned(),
-            unread,
-            ..Default::default()
-        });
-    }
+fn read(image: &pixels::Prepared, spelling: &str) -> Result<OcrResult> {
+    let reading = markitai_vision::read(image, spelling)?;
+    let lines: Vec<Line> = reading
+        .lines
+        .into_iter()
+        .map(|line| line.map_marks(|()| page::Marks::default()))
+        .collect();
     let mut result = assemble(lines, image.width, image.height)?;
-    result.scale = pass.scale;
-    result.language = language.to_owned();
-    result.unread = unread;
+    result.scale = reading.scale;
+    result.language = reading.language;
+    result.unread = reading.unread;
     Ok(result)
 }
 
-/// Recognize prepared pixels in the language `ocr.lang` names (`spelling`, as
-/// [`configured`] normalized it). Only the default `en` is a policy: see
-/// [`read_default`]. Every other language, English with a region included,
-/// is read as that one language.
-#[cfg(target_os = "macos")]
-fn read(image: &pixels::Prepared, spelling: &str) -> Result<OcrResult> {
-    match reader::read(image, spelling) {
-        reader::Outcome::Read(result) => result,
-        reader::Outcome::NoReader => read_here(image, spelling),
-    }
-}
-
-/// [`read`] in this process, which a reader does; a program with no reader does
-/// it too, and then a request that never returns is the error of
-/// [`vision::responding`].
-#[cfg(target_os = "macos")]
-fn read_here(image: &pixels::Prepared, spelling: &str) -> Result<OcrResult> {
-    if spelling == "en" {
-        let policy = std::env::var("MARKITAI_OCR_VISION_POLICY").unwrap_or_default();
-        return match policy.trim().to_ascii_lowercase().as_str() {
-            "detect" => read_detect_default(image),
-            "sequential" | "legacy" => read_default(image),
-            _ if objc2::available!(macos = 13.0) => read_detect_default(image),
-            _ => read_default(image),
-        };
-    }
-    let language = tag(spelling);
-    finish(image, pass(image, &language)?, &language, false)
-}
-
-#[cfg(target_os = "macos")]
-const ENGLISH: &str = "en-US";
-#[cfg(target_os = "macos")]
-const CHINESE: &str = "zh-Hans";
-#[cfg(target_os = "macos")]
-const KOREAN: &str = "ko-KR";
-#[cfg(target_os = "macos")]
-const JAPANESE: &str = "ja-JP";
-
-/// The default language policy on macOS 13+: a single multi-language Vision
-/// request with automatic language detection (`setAutomaticallyDetectsLanguage`),
-/// classifying the observed script for downstream aids (`en-US` keeps Latin
-/// number mending; `zh-Hans`/`ja-JP`/`ko-KR` apply their respective CJK aids).
-/// Falls back to an explicit Korean pass only when the multi-language reading
-/// failed or returned weak, doubtful Chinese (Vision can read Hangul as low-
-/// confidence Han).
-#[cfg(target_os = "macos")]
-fn read_detect_default(image: &pixels::Prepared) -> Result<OcrResult> {
-    use auto::Verdict;
-    use cjk::Script;
-    let mut detected = pass_detecting(image)?;
-    let script = auto::detected_script(&detected.lines);
-    let verdict = auto::judge(&detected.lines);
-    trace_pass("detected", &Ok(&detected), Some(verdict));
-    // When multi-language detection finds no CJK script and is unsure (e.g.
-    // low-resolution bitmap Latin where a Chinese-prioritized recognizer scores
-    // 0.5), give pure `en-US` a pass before trying Korean or marking unread.
-    if script.is_none() && verdict == Verdict::Failed {
-        let english = pass(image, ENGLISH);
-        if let Ok(english) = english {
-            let en_verdict = auto::judge(&english.lines);
-            trace_pass(ENGLISH, &Ok(&english), Some(en_verdict));
-            if en_verdict != Verdict::Failed {
-                return finish(image, english, ENGLISH, false);
-            }
-        }
-    }
-    let needs_korean = match script {
-        Some(Script::Chinese) => {
-            auto::credible(&detected.lines, Script::Japanese) < auto::CONVINCING
-                && verdict != Verdict::Sound
-        }
-        None => verdict == Verdict::Failed,
-        _ => false,
-    };
-    let mut elsewhere = false;
-    if needs_korean {
-        let korean = pass(image, KOREAN);
-        trace_pass(KOREAN, &korean.as_ref(), None);
-        if let Ok(korean) = korean {
-            elsewhere = auto::saw(&korean.lines, &detected.lines);
-            let ko_strength = auto::strength(&korean.lines, Script::Korean);
-            let prev_strength = script
-                .map(|s| auto::strength(&detected.lines, s))
-                .unwrap_or(0.0);
-            if auto::reads(&korean.lines, Script::Korean) && ko_strength > prev_strength {
-                return finish(image, korean, KOREAN, false);
-            }
-        }
-    }
-    match script {
-        Some(Script::Chinese) => finish(image, detected, CHINESE, false),
-        Some(Script::Japanese) => finish(image, detected, JAPANESE, false),
-        Some(Script::Korean) => finish(image, detected, KOREAN, false),
-        None => {
-            let unread = auto::unread(verdict, &detected.lines, elsewhere);
-            if unread {
-                detected.lines.retain(auto::sure);
-            }
-            finish(image, detected, ENGLISH, unread)
-        }
-    }
-}
-
-/// The default language policy ([`auto`]): English first, as for `en-US`. When
-/// that reading found no text, or doubts a quarter of its lines, or is of one
-/// or two confident lines (English returns confident Latin fragments for lines
-/// that mix Latin with Chinese), the image is read as Chinese, which also reads
-/// Latin, Japanese and Traditional Chinese. When English found no text or
-/// doubts half of its lines it is read as Korean too, unless the Chinese
-/// reading has enough credible letters to settle it (Vision's Chinese
-/// recognizer makes confident Han of Hangul); the reading with the most text
-/// of its script is kept. Text holding kana is read as Japanese once more,
-/// which has its own aids. A reading that fails is not an error: the English
-/// reading stands, as it always did, and the result is marked unread when text
-/// was seen and not read.
-#[cfg(target_os = "macos")]
-fn read_default(image: &pixels::Prepared) -> Result<OcrResult> {
-    use auto::Verdict;
-    use cjk::Script;
-    let english = pass(image, ENGLISH)?;
-    let verdict = auto::judge(&english.lines);
-    trace_pass(ENGLISH, &Ok(&english), Some(verdict));
-    if verdict == Verdict::Sound {
-        return finish(image, english, ENGLISH, false);
-    }
-    // The strongest reading so far: its language, lines and strength.
-    let mut best: Option<(&str, Pass, f32)> = None;
-    let mut elsewhere = false;
-    let mut settled = false;
-    // A Vision language this system lacks, or a failed reading, is not a
-    // failure of the conversion: English has read the image.
-    let chinese = pass(image, CHINESE);
-    trace_pass(CHINESE, &chinese.as_ref(), None);
-    if let Ok(chinese) = chinese {
-        elsewhere = auto::saw(&chinese.lines, &english.lines);
-        if auto::reads(&chinese.lines, Script::Japanese) {
-            settled = auto::credible(&chinese.lines, Script::Japanese) >= auto::CONVINCING;
-            let strength = auto::strength(&chinese.lines, Script::Japanese);
-            best = Some((CHINESE, chinese, strength));
-        }
-    }
-    let korean = (verdict == Verdict::Failed && !settled).then(|| pass(image, KOREAN));
-    if let Some(korean) = &korean {
-        trace_pass(KOREAN, &korean.as_ref(), None);
-    }
-    if let Some(Ok(korean)) = korean {
-        elsewhere |= auto::saw(&korean.lines, &english.lines);
-        let strength = auto::strength(&korean.lines, Script::Korean);
-        if auto::reads(&korean.lines, Script::Korean)
-            && best.as_ref().is_none_or(|(_, _, other)| strength > *other)
-        {
-            best = Some((KOREAN, korean, strength));
-        }
-    }
-    let kana = matches!(&best, Some((CHINESE, pass, _)) if auto::japanese(&pass.lines));
-    if kana && let Ok(japanese) = pass(image, JAPANESE) {
-        let strength = auto::strength(&japanese.lines, Script::Japanese);
-        let floor = best.as_ref().map_or(0.0, |(_, _, other)| *other);
-        if auto::reads(&japanese.lines, Script::Japanese) && strength >= floor {
-            best = Some((JAPANESE, japanese, strength));
-        }
-    }
-    // No single language read the image, yet it is not plainly English: a page
-    // that mixes Chinese, Japanese, Korean and Latin, or text that one
-    // language's recognizer gives up on, is read once more with all of them
-    // asked for and Vision detecting the language.
-    if best.is_none() && verdict != Verdict::Sound {
-        let all = pass_detecting(image);
-        trace_pass("detected", &all.as_ref(), None);
-        if let Ok(all) = all {
-            let strength = [Script::Chinese, Script::Japanese, Script::Korean]
-                .into_iter()
-                .filter(|script| auto::reads(&all.lines, *script))
-                .map(|script| auto::strength(&all.lines, script))
-                .fold(0.0, f32::max);
-            if strength > 0.0 || auto::judge(&all.lines) == Verdict::Sound {
-                elsewhere = true;
-                best = Some((CHINESE, all, strength));
-            }
-        }
-    }
-    match best {
-        Some((language, pass, _)) => finish(image, pass, language, false),
-        None => {
-            let unread = auto::unread(verdict, &english.lines, elsewhere);
-            let mut english = english;
-            if unread {
-                // What English makes of another script is not text: keep
-                // only the lines it is sure of.
-                english.lines.retain(auto::sure);
-            }
-            finish(image, english, ENGLISH, unread)
-        }
-    }
-}
-
-/// One line of `MARKITAI_OCR_TRACE` for a reading of the default policy: what a
-/// language read, or why it could not, so that a page left unread can be told
-/// from a language this system lacks.
-#[cfg(target_os = "macos")]
-fn trace_pass(
-    language: &str,
-    pass: &std::result::Result<&Pass, &Error>,
-    verdict: Option<auto::Verdict>,
-) {
-    if !trace::enabled() {
-        return;
-    }
-    match pass {
-        Ok(pass) => {
-            let sure = pass.lines.iter().filter(|line| auto::sure(line)).count();
-            trace::line(format_args!(
-                "engine=vision language={language} lines={} sure={sure} scale={} verdict={verdict:?}",
-                pass.lines.len(),
-                pass.scale
-            ));
-        }
-        Err(error) => trace::line(format_args!(
-            "engine=vision language={language} failed: {error}"
-        )),
-    }
-}
-
-const MAX_LINES: usize = 10_000;
-const MAX_TEXT: usize = 8 * 1024 * 1024;
-
-#[derive(Clone, Debug)]
-struct Line {
-    text: String,
-    confidence: f32,
-    bounds: [f32; 4],
-    /// The direction the text runs, from the line's top-left to its top-right
-    /// corner, in top-left pixel coordinates: `[1, 0]` for upright text.
-    direction: [f32; 2],
-    /// What the page's pixels tell of it ([`page`]); nothing without them.
-    marks: page::Marks,
-}
+type Line = markitai_vision::Line<page::Marks>;
 
 fn failure(message: &str) -> Error {
     Error::TextRecognition(format!("Local OCR: {message}"))
@@ -954,91 +659,9 @@ pub fn lang_spelling(value: &str) -> Option<String> {
     .then_some(normalized)
 }
 
-/// The Vision language a normalized `ocr.lang` spelling asks for.
-#[cfg(any(target_os = "macos", test))]
-fn tag(spelling: &str) -> String {
-    match spelling {
-        "zh" | "zh-cn" | "cn" | "ch" | "zh-hans" => "zh-Hans",
-        "zh-tw" | "cht" | "chinese-cht" | "zh-hant" => "zh-Hant",
-        "ja" | "jp" | "japan" => "ja-JP",
-        "ko" | "korean" => "ko-KR",
-        "ar" | "arabic" => "ar-SA",
-        "en" => "en-US",
-        "fr" | "french" => "fr-FR",
-        "de" | "german" => "de-DE",
-        "es" => "es-ES",
-        "it" => "it-IT",
-        "pt" => "pt-BR",
-        other => other,
-    }
-    .to_owned()
-}
-
 #[cfg(test)]
 fn language(cfg: &Value) -> Result<String> {
     Ok(tag(&configured(cfg)?))
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn supported_language(requested: &str, supported: &[String]) -> Result<String> {
-    if let Some(exact) = supported
-        .iter()
-        .find(|tag| tag.eq_ignore_ascii_case(requested))
-    {
-        return Ok(exact.clone());
-    }
-    // Short ISO codes can select the engine's regional spelling; an explicitly
-    // requested region/script is never silently replaced by another language.
-    if !requested.contains('-') {
-        let prefix = format!("{}-", requested.to_ascii_lowercase());
-        if let Some(regional) = supported
-            .iter()
-            .find(|tag| tag.to_ascii_lowercase().starts_with(&prefix))
-        {
-            return Ok(regional.clone());
-        }
-    }
-    Err(Error::Config(format!(
-        "ocr.lang is not supported by the installed macOS Vision text recognizer ({requested}); \
-         it reads {}",
-        supported.join(", ")
-    )))
-}
-
-/// Names the cause when Vision fails in a process translated by Rosetta.
-#[cfg(any(target_os = "macos", test))]
-const ROSETTA: &str = "under Rosetta translation";
-
-/// The error for a failed Vision request. `reported` is the request's error
-/// description, or `None` when Vision returned failure without one. Under
-/// Rosetta (an x86_64 build on Apple silicon) every measured system fails the
-/// request without an error, so the message names that cause and the remedy;
-/// it does not claim anything about physical Intel Macs.
-#[cfg(any(target_os = "macos", test))]
-fn recognition_failure(reported: Option<&str>, translated: bool) -> Error {
-    let detail = reported.unwrap_or("Vision reported failure without an error");
-    if translated {
-        failure(&format!(
-            "Vision text recognition failed {ROSETTA} ({detail}); this x86_64 build is running on \
-             Apple silicon, so use the native arm64 build for local OCR"
-        ))
-    } else {
-        failure(&format!("Vision text recognition failed: {detail}"))
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn pixel_bounds(rectangle: [f64; 4], width: u32, height: u32) -> Result<[f32; 4]> {
-    let [x, y, w, h] = rectangle;
-    if rectangle.iter().any(|n| !n.is_finite()) || w < 0.0 || h < 0.0 {
-        return Err(failure("recognizer returned invalid text geometry"));
-    }
-    Ok([
-        (x.clamp(0.0, 1.0) * f64::from(width)) as f32,
-        ((1.0 - y - h).clamp(0.0, 1.0) * f64::from(height)) as f32,
-        ((x + w).clamp(0.0, 1.0) * f64::from(width)) as f32,
-        ((1.0 - y).clamp(0.0, 1.0) * f64::from(height)) as f32,
-    ])
 }
 
 /// What assembling an image's lines may also read: its pixels (for bold and
@@ -2237,14 +1860,6 @@ fn styled(
     Some((out, before))
 }
 
-/// Top edge, then left edge: the order `columns` and `rows` start from. One
-/// named comparator, so the two sorts share one compiled sort.
-fn top_then_left(a: &Line, b: &Line) -> std::cmp::Ordering {
-    a.bounds[1]
-        .total_cmp(&b.bounds[1])
-        .then_with(|| a.bounds[0].total_cmp(&b.bounds[0]))
-}
-
 /// A section must have sustained, overlapping prose on both sides of
 /// its widest gutter. Receipts and other short cells stay in row order.
 fn gutter(lines: &[Line], height: f32, inset: bool) -> Option<(f32, f32)> {
@@ -3314,8 +2929,9 @@ pub(crate) mod tests {
             reported.ends_with("failed: The request was cancelled."),
             "{reported}"
         );
-        let translated = recognition_failure(None, true);
+        let translated = Error::from(recognition_failure(None, true));
         assert!(matches!(translated, Error::TextRecognition(_)));
+        assert_eq!(translated.code(), "conversion_error");
         let translated = translated.to_string();
         assert!(translated.starts_with("Local OCR: "), "{translated}");
         for part in [ROSETTA, "without an error", "x86_64", "native arm64 build"] {

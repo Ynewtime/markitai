@@ -534,8 +534,11 @@ class LicenseSetTests(unittest.TestCase):
 class SdistTests(unittest.TestCase):
     def test_files_embedded_from_outside_a_crate_are_in_the_sdist(self):
         """maturin copies each crate's own files; anything else a build embeds is in SDIST_EXTRA."""
+        crates = ["markitai-core", "markitai-cli", "markitai-python"]
+        if (ROOT / "crates/markitai-vision").is_dir():
+            crates.append("markitai-vision")
         outside = set()
-        for crate in ["markitai-core", "markitai-cli", "markitai-python"]:
+        for crate in crates:
             base = ROOT / "crates" / crate
             for source in (base / "src").rglob("*.rs"):
                 text = source.read_text(encoding="utf-8")
@@ -547,12 +550,37 @@ class SdistTests(unittest.TestCase):
                     outside.add((base / relative.lstrip("/")).resolve())
         # tests/support is only included under #[cfg(test)], which a wheel build never compiles.
         outside = {path for path in outside if not path.is_relative_to(ROOT / "tests") and not any(
-            path.is_relative_to(ROOT / "crates" / crate) for crate in ["markitai-core", "markitai-cli", "markitai-python"])}
+            path.is_relative_to(ROOT / "crates" / crate) for crate in crates)}
         self.assertTrue(outside, "the scan finds the workbench's vendored assets")
         for path in outside:
             relative = path.relative_to(ROOT).as_posix()
             self.assertTrue(any(relative == extra or relative.startswith(extra.rstrip("/") + "/")
                                 for extra in release_build.SDIST_EXTRA), relative)
+
+    def test_smoke_sdist_disables_lto_for_throwaway_wheel_only(self):
+        seen_envs = []
+        smoked = []
+
+        def fake_run(command, **kwargs):
+            seen_envs.append(dict(kwargs["env"]))
+            wheel_dir = Path(command[command.index("--wheel-dir") + 1])
+            wheel_dir.mkdir(parents=True, exist_ok=True)
+            (wheel_dir / "markitai-2.0.0-cp310-abi3-linux_x86_64.whl").write_bytes(b"whl")
+
+        with (patch.dict(os.environ, {"HOME": str(ROOT), "USERPROFILE": str(ROOT),
+                                      "SOURCE_DATE_EPOCH": "1700000000"}, clear=True),
+              patch.object(release_build, "run", side_effect=fake_run),
+              patch.object(release_build, "smoke_wheel", side_effect=lambda *a, **kw: smoked.append((a, kw)))):
+            release_build.smoke_sdist(Path("markitai-2.0.0.tar.gz"), sys.executable)
+        self.assertEqual(len(seen_envs), 1)
+        self.assertEqual(seen_envs[0]["CARGO_PROFILE_RELEASE_LTO"], "off")
+        self.assertEqual(seen_envs[0]["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "16")
+        self.assertEqual(len(smoked), 1)
+        # Published build paths keep Cargo.toml's release profile untouched.
+        for fn in (release_build.build_cli, release_build.build_wheel, release_build.build_sdist):
+            src = inspect.getsource(fn)
+            self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", src, fn.__name__)
+            self.assertNotIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", src, fn.__name__)
 
 
 class ArchiveTests(unittest.TestCase):

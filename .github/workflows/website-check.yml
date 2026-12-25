@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths: &paths
       - 'docs/**'
+      - '!docs/validation/drivers/**'
       - 'scripts/install/**'
       - 'README.md'
       - 'AGENTS.md'
@@ -13,9 +14,13 @@ on:
       - 'CHANGELOG.md'
       - 'CHANGELOG.zh.md'
       - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'crates/markitai-cli/**'
       - 'crates/markitai-core/**'
-      - 'Cargo.lock'
+      - '!crates/*/tests/**'
+      - 'crates/markitai-core/tests/fixtures/config_defaults.json'
+      - '!crates/markitai-cli/src/server/web/dist/**'
+      - '!crates/markitai-cli/src/server/web/src/**/*.test.ts'
       - '.github/workflows/website-check.yml'
   pull_request:
     paths: *paths
@@ -37,9 +42,9 @@ env:
 jobs:
   docs:
     name: Documentation contracts
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # The full history brings the tags the changelog guard reads.
@@ -70,19 +75,61 @@ jobs:
 
       # The site documents markitai 2.x; the contract tests compare its pages
       # with the CLI built from this commit (--help, config schema, presets).
+      # Cache only the ~40 MiB debug binary keyed by CLI source hash; on miss,
+      # read-only restore check.yml's Cargo cache to avoid redundant 1 GiB saves.
+      - name: CLI cache key
+        id: cli-key
+        run: |
+          cli_hash=$(python3 scripts/ci_cache.py cli-bin-key)
+          deps=$(python3 scripts/ci_cache.py key)
+          vendor=$(python3 scripts/ci_cache.py vendor-key)
+          prefix="check-v1-ubuntu-24.04-rust$RUSTUP_TOOLCHAIN"
+          {
+            echo "bin_key=website-cli-v1-ubuntu-24.04-rust$RUSTUP_TOOLCHAIN-$cli_hash"
+            echo "cargo_key=$prefix-$deps-$vendor"
+            echo "cargo_restore<<EOF"
+            echo "$prefix-$deps-"
+            echo "$prefix-"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached markitai CLI
+        id: cli-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/markitai
+          key: ${{ steps.cli-key.outputs.bin_key }}
+
       - name: Install Rust
+        if: steps.cli-cache.outputs.cache-hit != 'true'
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal
 
-      - name: Restore Cargo dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore check Cargo cache (read-only)
+        if: steps.cli-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: website-contracts-v1
-          cache-bin: false
-          cache-workspace-crates: false
-          cache-on-failure: false
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.cli-key.outputs.cargo_key }}
+          restore-keys: ${{ steps.cli-key.outputs.cargo_restore }}
+
+      - name: Reuse cached vendored crates
+        if: steps.cli-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/ci_cache.py restore
 
       - name: Build the markitai CLI
+        if: steps.cli-cache.outputs.cache-hit != 'true'
         run: cargo build --locked -p markitai-cli
+
+      - name: Cache the markitai CLI
+        if: steps.cli-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/markitai
+          key: ${{ steps.cli-key.outputs.bin_key }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0

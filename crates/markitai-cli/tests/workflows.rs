@@ -93,6 +93,33 @@ fn problems(files: &BTreeMap<String, String>) -> Vec<String> {
                                         say(format!("leaves out `{key}`, which {file} requires"));
                                     }
                                 }
+                                if let Some(callee) = parsed.get(file)
+                                    && let Some(caller_perms) = effective_permissions(job, workflow)
+                                {
+                                    for (callee_job_name, callee_job) in callee
+                                        .get("jobs")
+                                        .and_then(Value::as_mapping)
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        let Some(callee_job_name) = callee_job_name.as_str() else {
+                                            continue;
+                                        };
+                                        if let Some(requested) =
+                                            effective_permissions(callee_job, callee)
+                                        {
+                                            for (scope, level) in requested {
+                                                let granted =
+                                                    caller_perms.get(&scope).copied().unwrap_or(0);
+                                                if level > granted {
+                                                    say(format!(
+                                                        "calls {file} whose job `{callee_job_name}` requests `{scope}` permission beyond caller grant"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -333,6 +360,28 @@ fn references(expression: &str, context: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Effective `permissions` mapping for a job (job-level overrides workflow-level).
+/// Returns `None` when neither declares `permissions` (GitHub default).
+fn effective_permissions(job: &Value, workflow: &Value) -> Option<BTreeMap<String, u8>> {
+    let raw = job
+        .get("permissions")
+        .or_else(|| workflow.get("permissions"))?;
+    let map = raw.as_mapping()?;
+    Some(
+        map.iter()
+            .filter_map(|(k, v)| {
+                let level = match v.as_str()? {
+                    "none" => 0,
+                    "read" => 1,
+                    "write" => 2,
+                    _ => return None,
+                };
+                Some((k.as_str()?.to_owned(), level))
+            })
+            .collect(),
+    )
+}
+
 #[test]
 fn the_workflows_are_ones_github_accepts() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
@@ -511,4 +560,339 @@ fn each_mistake_github_would_refuse_is_named() {
             wrong.join("\n")
         );
     }
+
+    // A caller whose permissions do not cover a callee job's requested scope is refused.
+    let perm_files = BTreeMap::from([
+        (
+            "caller.yml".to_owned(),
+            r#"
+on: workflow_dispatch
+permissions: {}
+jobs:
+  call:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/called.yml
+"#
+            .to_owned(),
+        ),
+        (
+            "called.yml".to_owned(),
+            r#"
+on:
+  workflow_call:
+permissions: {}
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - run: echo ok
+"#
+            .to_owned(),
+        ),
+    ]);
+    let perm_wrong = problems(&perm_files);
+    assert!(
+        perm_wrong
+            .iter()
+            .any(|p| p.contains("requests `actions` permission beyond caller grant")),
+        "{perm_wrong:?}"
+    );
+}
+
+fn load_workflows() -> BTreeMap<String, (String, Value)> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(&directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "yml" || extension == "yaml")
+        {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let value = yaml_serde::from_str::<Value>(&text).unwrap();
+            files.insert(name, (text, value));
+        }
+    }
+    files
+}
+
+#[test]
+fn release_skip_tests_is_dry_run_only_and_ignored_when_publishing() {
+    let workflows = load_workflows();
+    let (_, release) = &workflows["release.yml"];
+
+    // Declared only on workflow_dispatch, boolean, default false.
+    let skip_tests = release["on"]["workflow_dispatch"]["inputs"]["skip_tests"]
+        .as_mapping()
+        .expect("release.yml must declare workflow_dispatch input skip_tests");
+    assert_eq!(
+        skip_tests.get("type").and_then(Value::as_str),
+        Some("boolean")
+    );
+    assert_eq!(
+        skip_tests.get("default").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // prepare exports run_tests and guards skipping on non-publish workflow_dispatch.
+    let prepare = &release["jobs"]["prepare"];
+    assert!(
+        prepare["outputs"]["run_tests"].as_str().is_some(),
+        "prepare must export run_tests"
+    );
+    let mode_step = prepare["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step.get("id").and_then(Value::as_str) == Some("mode"))
+        .expect("prepare must have mode step");
+    let mode_run = mode_step["run"].as_str().unwrap();
+    assert!(
+        mode_run.contains(r#""$publish" != true"#)
+            && mode_run.contains(r#""$EVENT" = workflow_dispatch"#)
+            && mode_run.contains(r#""$SKIP_TESTS" = true"#),
+        "prepare mode step must only skip tests on non-publishing workflow_dispatch:\n{mode_run}"
+    );
+
+    // test job unconditionally runs when publish == 'true' regardless of run_tests.
+    let test_if = release["jobs"]["test"]["if"]
+        .as_str()
+        .expect("release.yml test job must have an if condition");
+    assert!(
+        test_if.contains("needs.prepare.outputs.publish == 'true'")
+            && test_if.contains("||")
+            && test_if.contains("needs.prepare.outputs.run_tests == 'true'"),
+        "release.yml test job must always run when publish == 'true': {test_if}"
+    );
+
+    // github-release still depends on test.
+    let gh_needs = names(release["jobs"]["github-release"].get("needs"));
+    assert!(gh_needs.contains("test"));
+}
+
+#[test]
+fn desktop_web_concurrency_isolates_release_artifact_runs() {
+    let workflows = load_workflows();
+    let (_, desktop) = &workflows["desktop-web.yml"];
+
+    let group = desktop["concurrency"]["group"]
+        .as_str()
+        .expect("desktop-web.yml must declare concurrency.group");
+    assert!(
+        group.contains("github.workflow") && group.contains("inputs.archive"),
+        "desktop-web.yml concurrency.group must isolate by github.workflow and inputs.archive: {group}"
+    );
+    let cancel = desktop["concurrency"]["cancel-in-progress"]
+        .as_str()
+        .expect("desktop-web.yml concurrency.cancel-in-progress must be an expression");
+    assert!(
+        cancel.contains("github.event_name == 'push'")
+            && cancel.contains("github.ref != 'refs/heads/main'"),
+        "desktop-web.yml must only cancel superseded non-main pushes: {cancel}"
+    );
+
+    // Record what was built (Windows) matches macOS/Linux (not gated on steps.e2e.outcome).
+    let win_record = desktop["jobs"]["app"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step.get("name").and_then(Value::as_str) == Some("Record what was built (Windows)")
+        })
+        .expect("desktop-web.yml must have Record what was built (Windows)");
+    let win_if = win_record["if"].as_str().unwrap();
+    assert!(
+        !win_if.contains("steps.e2e"),
+        "unexpected e2e gate: {win_if}"
+    );
+    assert!(win_if.contains("steps.app.outcome == 'success'"));
+}
+
+#[test]
+fn check_decouples_intel_lint_balances_shards_and_scopes_cache_pruning() {
+    let workflows = load_workflows();
+    let (check_text, check) = &workflows["check.yml"];
+    let jobs = check["jobs"].as_mapping().unwrap();
+
+    // intel-build must not run clippy; intel-lint runs clippy as a sibling job needing intel-build.
+    let intel_build_steps = check["jobs"]["intel-build"]["steps"].as_sequence().unwrap();
+    assert!(
+        intel_build_steps.iter().all(|step| {
+            !step
+                .get("run")
+                .and_then(Value::as_str)
+                .is_some_and(|run| run.contains("--lint"))
+        }),
+        "intel-build must not run --lint (it blocks intel-test)"
+    );
+
+    let intel_lint = jobs
+        .get("intel-lint")
+        .expect("check.yml must have sibling intel-lint job");
+    assert!(names(intel_lint.get("needs")).contains("intel-build"));
+    let intel_lint_runs_clippy = intel_lint["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .any(|step| {
+            step.get("run")
+                .and_then(Value::as_str)
+                .is_some_and(|run| run.contains("--lint"))
+        });
+    assert!(
+        intel_lint_runs_clippy,
+        "intel-lint must run check.py --lint"
+    );
+
+    // intel-test starts right after intel-build (not waiting for intel-lint), uses hash sharding,
+    // and does not install Rust.
+    let intel_test = &check["jobs"]["intel-test"];
+    let intel_test_needs = names(intel_test.get("needs"));
+    assert!(intel_test_needs.contains("intel-build"));
+    assert!(!intel_test_needs.contains("intel-lint"));
+    let intel_test_steps = intel_test["steps"].as_sequence().unwrap();
+    assert!(
+        intel_test_steps.iter().all(|step| {
+            !step
+                .get("run")
+                .and_then(Value::as_str)
+                .is_some_and(|run| run.contains("rustup toolchain install"))
+        }),
+        "intel-test should not install Rust (check.py invokes cargo-nextest directly)"
+    );
+    let shard_run = intel_test_steps
+        .iter()
+        .filter_map(|step| step.get("run").and_then(Value::as_str))
+        .find(|run| run.contains("--run-tests"))
+        .expect("intel-test must invoke check.py --run-tests");
+    assert!(
+        shard_run.contains("hash:$SHARD/2"),
+        "expected hash sharding: {shard_run}"
+    );
+    assert!(
+        !shard_run.contains("count:$SHARD/2"),
+        "unexpected count sharding: {shard_run}"
+    );
+
+    // Cache key uses Rust-only vendor-key, never HEAD:vendor.
+    assert!(!check_text.contains("HEAD:vendor"));
+    assert!(check_text.contains("ci_cache.py vendor-key"));
+
+    // Only prune-caches requests actions: write.
+    for (job_name, job) in jobs {
+        let name = job_name.as_str().unwrap();
+        let perms = effective_permissions(job, check).unwrap_or_default();
+        if name == "prune-caches" {
+            assert_eq!(perms.get("actions").copied(), Some(2));
+        } else {
+            assert_eq!(
+                perms.get("actions").copied().unwrap_or(0),
+                0,
+                "job {name} must not request actions permission"
+            );
+        }
+    }
+
+    // plan narrows docs-only changes for both push and pull_request and exports docs_only.
+    assert!(
+        check["jobs"]["plan"]["outputs"]["docs_only"]
+            .as_str()
+            .is_some()
+    );
+    let plan_run = check["jobs"]["plan"]["steps"][0]["run"].as_str().unwrap();
+    assert!(plan_run.contains("pull_request") && plan_run.contains("docs_only=true"));
+}
+
+#[test]
+fn workflows_pin_runners_align_action_shas_and_enforce_hygiene_contracts() {
+    let workflows = load_workflows();
+
+    // No workflow may float on ubuntu-latest, and shared actions must pin one SHA across all workflows.
+    let mut action_shas: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (file, (text, value)) in &workflows {
+        assert!(
+            !text.contains("ubuntu-latest"),
+            "{file} must pin ubuntu-24.04 instead of ubuntu-latest"
+        );
+        for (_, s) in strings(value) {
+            if let Some((action, sha)) = s.split_once('@')
+                && matches!(
+                    action,
+                    "actions/checkout"
+                        | "actions/setup-python"
+                        | "actions/upload-artifact"
+                        | "actions/download-artifact"
+                        | "actions/cache/restore"
+                        | "actions/cache/save"
+                )
+            {
+                action_shas
+                    .entry(action.to_owned())
+                    .or_default()
+                    .insert(sha.to_owned());
+            }
+        }
+    }
+    for (action, shas) in &action_shas {
+        assert_eq!(
+            shas.len(),
+            1,
+            "{action} has mismatched pinned SHAs across workflows: {shas:?}"
+        );
+    }
+
+    // website-check.yml replaces Swatinem/rust-cache with ~40 MiB debug binary caching and keeps
+    // config_defaults.json after !crates/*/tests/**.
+    let (web_text, web) = &workflows["website-check.yml"];
+    assert!(!web_text.contains("Swatinem/rust-cache"));
+    assert!(web_text.contains("target/debug/markitai"));
+    let paths: Vec<&str> = web["on"]["push"]["paths"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let exclude_tests = paths
+        .iter()
+        .position(|p| *p == "!crates/*/tests/**")
+        .expect("website-check.yml must exclude !crates/*/tests/**");
+    let keep_defaults = paths
+        .iter()
+        .position(|p| *p == "crates/markitai-core/tests/fixtures/config_defaults.json")
+        .expect("website-check.yml must keep config_defaults.json");
+    assert!(
+        keep_defaults > exclude_tests,
+        "config_defaults.json must appear after !crates/*/tests/** in paths"
+    );
+
+    // Windows build/test workflows include defensive Defender exclusion + LLVM PATH setup.
+    for file in ["check.yml", "release.yml", "desktop-web.yml", "native.yml"] {
+        let (text, _) = &workflows[file];
+        assert!(
+            text.contains("Add-MpPreference -ExclusionPath") && text.contains("lld-link.exe"),
+            "{file} must configure defensive Windows Defender exclusions and LLVM lld-link PATH"
+        );
+    }
+
+    // native.yml runs path-scoped PR binding checks and weekly schedule MSRV on ubuntu-24.04 only.
+    let (_, native) = &workflows["native.yml"];
+    assert!(
+        native["on"]["pull_request"]["paths"]
+            .as_sequence()
+            .is_some()
+    );
+    assert!(native["on"]["schedule"].as_sequence().is_some());
+    let native_if = native["jobs"]["native"]["if"].as_str().unwrap();
+    assert!(
+        !native_if.contains("schedule"),
+        "schedule must not run native matrix: {native_if}"
+    );
+    let msrv = &native["jobs"]["minimum-rust"];
+    assert_eq!(msrv["runs-on"].as_str(), Some("ubuntu-24.04"));
+    assert!(msrv["if"].as_str().unwrap().contains("schedule"));
 }

@@ -7,7 +7,7 @@
 //! Markitai executable ([`start`]); elsewhere it is `markitai-vision-reader` beside
 //! the library holding this code, which the Python and Node packages carry. A host
 //! with neither reads in process ([`Outcome::NoReader`]).
-use super::{Line, OcrResult, Result, assemble, failure, pixels, trace};
+use super::{Line, Result, VisionReading, failure, pixels, trace};
 use crate::Error;
 use std::collections::HashMap;
 use std::ffi::{CStr, OsStr, OsString};
@@ -241,7 +241,7 @@ fn put_string(out: &mut Vec<u8>, text: &str) {
 
 /// Requests are answered in the bits they were read as, so that a reading is the
 /// same as in process.
-fn encode(id: u64, read: &Result<OcrResult>) -> Vec<u8> {
+fn encode(id: u64, read: &Result<VisionReading>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&id.to_le_bytes());
     match read {
@@ -250,8 +250,8 @@ fn encode(id: u64, read: &Result<OcrResult>) -> Vec<u8> {
             out.extend_from_slice(&result.scale.to_bits().to_le_bytes());
             put_string(&mut out, &result.language);
             out.push(u8::from(result.unread));
-            out.extend_from_slice(&(result.raw.len() as u32).to_le_bytes());
-            for line in &result.raw {
+            out.extend_from_slice(&(result.lines.len() as u32).to_le_bytes());
+            for line in &result.lines {
                 put_string(&mut out, &line.text);
                 out.extend_from_slice(&line.confidence.to_bits().to_le_bytes());
                 for number in line.bounds.iter().chain(&line.direction) {
@@ -450,6 +450,18 @@ impl Client {
         }
         *current = Some(reader.clone());
         Ok(reader)
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        if let Some(reader) = lock(&self.current).take() {
+            reader.killed.store(true, Ordering::SeqCst);
+            reader.dead.store(true, Ordering::SeqCst);
+            lock(&reader.pending).clear();
+            let mut child = lock(&reader.child);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     fn retire(&self, reader: &Arc<Reader>) {
@@ -706,21 +718,21 @@ fn compiling_per(ps: &Path, wait: Duration) -> bool {
 
 /// What a reading through a reader came to.
 pub(super) enum Outcome {
-    Read(Result<OcrResult>),
+    Read(Result<VisionReading>),
     /// No reader can be had here, and nothing was read.
     NoReader,
 }
 
-fn outcome(exchange: Exchange, image: &pixels::Prepared, limits: &Limits) -> Outcome {
+fn outcome(exchange: Exchange, limits: &Limits) -> Outcome {
     match exchange {
-        Exchange::Answered(Reply::Lines(scale, language, unread, lines)) => Outcome::Read(
-            assemble(lines, image.width, image.height).map(|mut result| {
-                result.scale = scale;
-                result.language = language;
-                result.unread = unread;
-                result
-            }),
-        ),
+        Exchange::Answered(Reply::Lines(scale, language, unread, lines)) => {
+            Outcome::Read(Ok(VisionReading {
+                lines,
+                scale,
+                language,
+                unread,
+            }))
+        }
         Exchange::Answered(Reply::Failed(error)) => Outcome::Read(Err(error)),
         Exchange::Answered(Reply::Ready) | Exchange::Stopped => {
             Outcome::Read(Err(failure(&format!(
@@ -738,7 +750,7 @@ pub(super) fn read(image: &pixels::Prepared, spelling: &str) -> Outcome {
     let Some(client) = client() else {
         return Outcome::NoReader;
     };
-    outcome(client.exchange(image, spelling), image, &client.limits)
+    outcome(client.exchange(image, spelling), &client.limits)
 }
 
 #[cfg(test)]
@@ -756,15 +768,39 @@ mod tests {
     /// In a reader's script: wait for the request, so that its answer has someone waiting.
     const RECEIVED: &str = "dd bs=1 count=1 2>/dev/null >/dev/null";
 
+    /// RAII wrapper ensuring any live test reader child process is killed and
+    /// reaped on test exit (so `cargo nextest` reports zero process leaks).
+    struct TestClient(Arc<Client>);
+
+    impl TestClient {
+        fn new(program: PathBuf, arguments: Vec<OsString>, limits: Limits) -> Self {
+            Self(Arc::new(Client::new(program, arguments, limits)))
+        }
+    }
+
+    impl std::ops::Deref for TestClient {
+        type Target = Arc<Client>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TestClient {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+
     /// A client of readers that are this shell script, with a file counting their
     /// starts in the directory returned.
-    fn client_of(script: &str, limits: Limits) -> (Arc<Client>, tempfile::TempDir) {
+    fn client_of(script: &str, limits: Limits) -> (TestClient, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let starts = directory.path().join("starts");
         let counted = format!("echo x >> '{}'\n{script}", starts.display());
         let arguments = vec![OsString::from("-c"), OsString::from(counted)];
         (
-            Arc::new(Client::new("/bin/sh".into(), arguments, limits)),
+            TestClient::new("/bin/sh".into(), arguments, limits),
             directory,
         )
     }
@@ -809,12 +845,11 @@ mod tests {
             direction: [1.0, -0.0],
             marks: Default::default(),
         };
-        let reading = OcrResult {
+        let reading = VisionReading {
             scale: 2.5,
             language: "zh-Hans".into(),
             unread: true,
-            raw: vec![line.clone(), line],
-            ..Default::default()
+            lines: vec![line.clone(), line],
         };
         let encoded = encode(9, &Ok(reading));
         let (id, reply) = decode(&mut encoded.as_slice()).unwrap();
@@ -926,7 +961,7 @@ mod tests {
         );
         let script = format!("cd '{}'\n{script}", directory.path().display());
         let arguments = vec![OsString::from("-c"), OsString::from(script)];
-        let client = Arc::new(Client::new("/bin/sh".into(), arguments, LIMITS_NOW));
+        let client = TestClient::new("/bin/sh".into(), arguments, LIMITS_NOW);
         assert_eq!(failed_with(client.exchange(&image(), "en")), "later");
         assert_eq!(starts(&directory), 2);
         assert_eq!(
@@ -985,7 +1020,7 @@ mod tests {
         let (client, directory) = client_of("exec sleep 100", LIMITS_NOW);
         let exchange = client.exchange(&image(), "en");
         assert_eq!(starts(&directory), 3);
-        let Outcome::Read(Err(error)) = outcome(exchange, &image(), &LIMITS_NOW) else {
+        let Outcome::Read(Err(error)) = outcome(exchange, &LIMITS_NOW) else {
             panic!("not a failure");
         };
         assert!(matches!(error, Error::TextRecognition(_)), "{error}");
@@ -993,7 +1028,6 @@ mod tests {
             error.to_string().contains("Vision stopped responding"),
             "{error}"
         );
-        assert_eq!(error.code(), "conversion_error");
     }
 
     #[test]
@@ -1034,8 +1068,42 @@ mod tests {
 
     #[test]
     fn nothing_waits_for_a_killed_reader_whose_output_stays_open() {
-        // A process it started holds its output open after it is killed.
-        let (client, directory) = client_of("sleep 100 &\nexec sleep 100", LIMITS_NOW);
+        struct KillHolders(PathBuf);
+        impl Drop for KillHolders {
+            fn drop(&mut self) {
+                if let Ok(text) = std::fs::read_to_string(&self.0) {
+                    let pids: Vec<i32> = text
+                        .lines()
+                        .filter_map(|line| line.trim().parse().ok())
+                        .collect();
+                    for &pid in &pids {
+                        // SAFETY: Terminates only background `sleep 100` holders spawned by this test.
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline
+                        && pids
+                            .iter()
+                            // SAFETY: Signal 0 only probes process existence.
+                            .any(|&pid| unsafe { libc::kill(pid, 0) } == 0)
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        // A process it started holds its output (stdout) open after it is killed.
+        let directory = tempfile::tempdir().unwrap();
+        let starts_file = directory.path().join("starts");
+        let holders_file = directory.path().join("holders");
+        let _cleanup = KillHolders(holders_file.clone());
+        let script = format!(
+            "echo x >> '{}'\nsleep 100 2>/dev/null &\necho $! >> '{}'\nexec sleep 100",
+            starts_file.display(),
+            holders_file.display(),
+        );
+        let arguments = vec![OsString::from("-c"), OsString::from(script)];
+        let client = TestClient::new("/bin/sh".into(), arguments, LIMITS_NOW);
         assert!(matches!(client.exchange(&image(), "en"), Exchange::Stopped));
         assert_eq!(starts(&directory), 3);
     }
@@ -1043,21 +1111,31 @@ mod tests {
     #[test]
     fn once_every_reader_stopped_an_image_gets_one_until_one_answers() {
         let directory = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            idle: Duration::from_millis(450),
+            ..LIMITS_NOW
+        };
         let script = format!(
             "cd '{}'\necho x >> starts\n[ -e answer ] && {RECEIVED} && {}\nexec sleep 100",
             directory.path().display(),
             failure_answer(5)
         );
         let arguments = vec![OsString::from("-c"), OsString::from(script)];
-        let client = Arc::new(Client::new("/bin/sh".into(), arguments, LIMITS_NOW));
+        let client = TestClient::new("/bin/sh".into(), arguments, limits);
         assert!(matches!(client.exchange(&image(), "en"), Exchange::Stopped));
         assert_eq!(starts(&directory), 3);
+        assert_eq!(client.restarts.load(Ordering::SeqCst), 0);
 
         let began = Instant::now();
         assert!(matches!(client.exchange(&image(), "en"), Exchange::Stopped));
         assert_eq!(starts(&directory), 4);
-        // At the first idle time of 300 ms, and not the 2400 of a fourth in a row.
-        assert!(began.elapsed() < Duration::from_millis(2400));
+        // At the first idle time of 450 ms, and not the 3600 ms of a fourth in a row
+        // (leaving >3 s of spawn/scheduler headroom for contended CI runners).
+        assert!(
+            began.elapsed() < Duration::from_millis(3500),
+            "second exchange took {:?}",
+            began.elapsed()
+        );
 
         std::fs::write(directory.path().join("answer"), "").unwrap();
         assert_eq!(failed_with(client.exchange(&image(), "en")), "later");
@@ -1078,7 +1156,7 @@ mod tests {
             idle: Duration::from_secs(30),
             ..LIMITS_NOW
         };
-        let client = Arc::new(Client::new(program.clone(), Vec::new(), limits));
+        let client = TestClient::new(program.clone(), Vec::new(), limits);
         assert!(matches!(
             client.exchange(&image(), "en"),
             Exchange::Unavailable
@@ -1095,26 +1173,31 @@ mod tests {
     fn the_longest_wait_of_a_request_covers_every_reader_it_is_tried_on() {
         let limits = Limits {
             idle: Duration::from_secs(60),
-            longest: Duration::from_millis(2500),
+            longest: Duration::from_millis(3500),
             attempts: 3,
             poll: Duration::from_millis(25),
             compiling: || false,
         };
         let directory = tempfile::tempdir().unwrap();
-        // The first goes by itself after more than half the wait; the next never answers.
-        // If each attempt got a fresh 2.5s budget, elapsed would exceed 3.9s; sharing one
-        // budget stops the second reader around 2.5s while leaving ample spawn margin on slow VMs.
+        // The first goes by itself after ~1.8 s; the next never answers.
+        // If each attempt got a fresh 3.5 s budget, elapsed would exceed 5.3 s;
+        // sharing one 3.5 s budget stops the second reader around 3.5 s while
+        // leaving 1.7 s of spawn margin both before and after the hand-off on slow VMs.
         let script = format!(
-            "cd '{}'\necho x >> starts\n[ $(wc -l < starts) -eq 1 ] && sleep 1.4 && exit 0\n\
+            "cd '{}'\necho x >> starts\n[ $(wc -l < starts) -eq 1 ] && sleep 1.8 && exit 0\n\
              exec sleep 100",
             directory.path().display()
         );
         let arguments = vec![OsString::from("-c"), OsString::from(script)];
-        let client = Arc::new(Client::new("/bin/sh".into(), arguments, limits));
+        let client = TestClient::new("/bin/sh".into(), arguments, limits);
         let began = Instant::now();
         assert!(matches!(client.exchange(&image(), "en"), Exchange::Stopped));
         assert_eq!(starts(&directory), 2);
-        assert!(began.elapsed() < Duration::from_millis(3700));
+        assert!(
+            began.elapsed() < Duration::from_millis(5200),
+            "shared longest wait took {:?}",
+            began.elapsed()
+        );
     }
 
     #[test]

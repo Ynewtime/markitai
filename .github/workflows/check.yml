@@ -57,6 +57,7 @@ jobs:
     outputs:
       native: ${{ steps.plan.outputs.native }}
       intel: ${{ steps.plan.outputs.intel }}
+      docs_only: ${{ steps.plan.outputs.docs_only }}
     steps:
       - id: plan
         env:
@@ -66,6 +67,9 @@ jobs:
           REPO: ${{ github.repository }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           # Pull requests leave out the Intel Mac (it waits for a macOS runner
           # and has the longest run); main and releases run it.
@@ -73,24 +77,35 @@ jobs:
           elif [ "$EVENT" = pull_request ]; then list='["macos-15", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "windows-11-arm"]'
           else list='["macos-15", "macos-15-intel", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "windows-11-arm"]'
           fi
-          # A push to main that changes only Markdown (guides, changelogs), the
-          # docs/ website tooling and llms*.txt runs on one Linux machine: only
-          # the helper tests read those (Rust tests read docs/schema,
-          # docs/validation, licenses/ and fixtures, which stay in scope), and
-          # they behave the same everywhere. Any doubt runs every platform.
-          if [ "$EVENT" = push ] && [ -z "$PLATFORMS" ]; then
-            if files=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate --jq '.files[].filename' 2>/dev/null) \
-                && [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] \
+          # A push or pull request that changes only Markdown (guides, changelogs),
+          # the docs/ website tooling and llms*.txt runs helper checks on one Linux
+          # machine: only the helper tests read those (Rust tests read Cargo.*,
+          # crates/, vendor/, scripts/, docs/schema, docs/validation, licenses/,
+          # .github/ and fixtures, which stay in scope), and they behave the same
+          # everywhere. Any doubt runs every platform.
+          docs_only=false
+          if [ -z "$PLATFORMS" ] && { [ "$EVENT" = push ] || [ "$EVENT" = pull_request ]; }; then
+            files=""
+            if [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              files=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate --jq '.files[].filename' 2>/dev/null) || files=""
+            elif [ "$EVENT" = pull_request ] && [ -n "$PR_NUMBER" ]; then
+              files=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename' 2>/dev/null) \
+                || files=$(gh api "repos/$REPO/compare/$PR_BASE...$PR_HEAD" --paginate --jq '.files[].filename' 2>/dev/null) \
+                || files=""
+            fi
+            if [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] \
                 && ! grep -q '/fixtures/' <<<"$files" \
                 && ! grep -q '^docs/\(schema\|validation\)/' <<<"$files" \
                 && ! grep -qvE '^[^/]+\.md$|^docs/|^llms(-full)?\.txt$' <<<"$files"; then
-              echo "Only documentation changed: Linux only"
+              echo "Only documentation changed: Linux helper checks only"
               list='["ubuntu-24.04"]'
+              docs_only=true
             fi
           fi
           {
             echo "native=$(jq -c 'map(select(. != "macos-15-intel"))' <<<"$list")"
             echo "intel=$(jq 'index("macos-15-intel") != null' <<<"$list")"
+            echo "docs_only=$docs_only"
           } >> "$GITHUB_OUTPUT"
 
   # The workflows themselves, with actionlint: what GitHub would refuse, and
@@ -144,6 +159,19 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Exclude build paths from Windows Defender and add LLVM tools
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (Test-Path (Join-Path $llvm 'lld-link.exe')) {
+            $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -154,25 +182,35 @@ jobs:
         with:
           bun-version: '1.5.0'
       - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+        env:
+          DOCS_ONLY: ${{ needs.plan.outputs.docs_only }}
+        run: |
+          if [ "$DOCS_ONLY" = true ]; then
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          else
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          fi
       # check.py runs the Rust tests with nextest when it is installed.
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - if: needs.plan.outputs.docs_only != 'true'
+        uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-nextest@0.9.149
-      # Keyed by the third-party dependencies (ci_cache.py key) and the vendor/
-      # tree. main restores only a cache of the same dependencies, so a saved
-      # cache never carries crates the lock dropped; other refs take the
-      # closest one.
+      # Keyed by the third-party dependencies (ci_cache.py key) and the Rust
+      # vendored crates (ci_cache.py vendor-key, excluding vendor/web/). main
+      # restores only a cache of the same dependencies, so a saved cache never
+      # carries crates the lock dropped; other refs take the closest one.
       - name: Cache key
         id: key
+        if: needs.plan.outputs.docs_only != 'true'
         env:
           OS: ${{ matrix.os }}
           MAIN: ${{ github.ref == 'refs/heads/main' }}
         run: |
           prefix="check-v1-$OS-rust$RUSTUP_TOOLCHAIN"
           dependencies=$(python scripts/ci_cache.py key)
+          vendor=$(python scripts/ci_cache.py vendor-key)
           {
-            echo "key=$prefix-$dependencies-$(git rev-parse HEAD:vendor)"
+            echo "key=$prefix-$dependencies-$vendor"
             echo "restore<<EOF"
             echo "$prefix-$dependencies-"
             if [ "$MAIN" != true ]; then echo "$prefix-"; fi
@@ -180,6 +218,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - name: Restore the Cargo cache
         id: cache
+        if: needs.plan.outputs.docs_only != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -190,19 +229,27 @@ jobs:
           key: ${{ steps.key.outputs.key }}
           restore-keys: ${{ steps.key.outputs.restore }}
       - name: Reuse the cached vendored crates
+        if: needs.plan.outputs.docs_only != 'true'
         run: python scripts/ci_cache.py restore
       - name: Formatting, tests, lint and harness tests
-        run: python scripts/check.py
+        env:
+          DOCS_ONLY: ${{ needs.plan.outputs.docs_only }}
+        run: |
+          if [ "$DOCS_ONLY" = true ]; then
+            python scripts/check.py --helpers-only
+          else
+            python scripts/check.py
+          fi
       # Only a passing check saves: a key is never saved twice, and a build
       # stopped by an error or a cancel would leave crates out of it. A failed
       # prune skips the save (its annotation stays) but does not fail the check.
       - name: Prune the Cargo cache
         id: prune
-        if: (github.ref == 'refs/heads/main' || inputs.save_cache) && steps.cache.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.docs_only != 'true' && (github.ref == 'refs/heads/main' || inputs.save_cache) && steps.cache.outputs.cache-hit != 'true'
         continue-on-error: true
         run: python scripts/ci_cache.py prune
       - name: Save the Cargo cache
-        if: steps.prune.outcome == 'success'
+        if: needs.plan.outputs.docs_only != 'true' && steps.prune.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -214,10 +261,10 @@ jobs:
 
   # The Intel Mac's tests are built on an arm64 Mac, which compiles them in a
   # fraction of the time (cross-compiling like the release workflow's
-  # x86_64 macOS archive), and only run on the Intel Mac. Clippy lints for the
-  # x86_64 target here. It runs after the upload, so the Intel Mac does not wait
-  # for it. Formatting and the helper tests are the same on every macOS and
-  # run on the arm64 one.
+  # x86_64 macOS archive), and only run on the Intel Mac. Clippy for the x86_64
+  # target runs in its own sibling job (`intel-lint`) so `intel-test` starts
+  # right after the archive upload. Formatting and the helper tests are the
+  # same on every macOS and run on the arm64 one.
   intel-build:
     needs: plan
     if: needs.plan.outputs.intel == 'true'
@@ -235,7 +282,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target "$TARGET"
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
       - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-nextest@0.9.149
@@ -248,8 +295,9 @@ jobs:
         run: |
           prefix="check-v1-macos-15-cross-$TARGET-rust$RUSTUP_TOOLCHAIN"
           dependencies=$(python scripts/ci_cache.py key)
+          vendor=$(python scripts/ci_cache.py vendor-key)
           {
-            echo "key=$prefix-$dependencies-$(git rev-parse HEAD:vendor)"
+            echo "key=$prefix-$dependencies-$vendor"
             echo "restore<<EOF"
             echo "$prefix-$dependencies-"
             if [ "$MAIN" != true ]; then echo "$prefix-"; fi
@@ -277,8 +325,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
-      - name: Clippy for the Intel Mac
-        run: python scripts/check.py --target "$TARGET" --lint
       - name: Prune the Cargo cache
         id: prune
         if: (github.ref == 'refs/heads/main' || inputs.save_cache) && steps.cache.outputs.cache-hit != 'true'
@@ -295,8 +341,60 @@ jobs:
             target/
           key: ${{ steps.key.outputs.key }}
 
-  # The tests run on the Intel Mac itself, in shards (its four cores are the
-  # bottleneck: the tests are CPU-bound). Nothing is built here.
+  # Clippy for the x86_64 macOS target, decoupled from intel-build so
+  # intel-test starts immediately after the archive upload and runs in parallel.
+  intel-lint:
+    needs: [plan, intel-build]
+    if: needs.plan.outputs.intel == 'true'
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TARGET: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target "$TARGET"
+      - name: Cache key
+        id: key
+        env:
+          MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          prefix="check-v1-macos-15-cross-$TARGET-rust$RUSTUP_TOOLCHAIN"
+          dependencies=$(python scripts/ci_cache.py key)
+          vendor=$(python scripts/ci_cache.py vendor-key)
+          {
+            echo "key=$prefix-$dependencies-$vendor"
+            echo "restore<<EOF"
+            echo "$prefix-$dependencies-"
+            if [ "$MAIN" != true ]; then echo "$prefix-"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore the Cargo cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.key.outputs.key }}
+          restore-keys: ${{ steps.key.outputs.restore }}
+      - name: Reuse the cached vendored crates
+        run: python scripts/ci_cache.py restore
+      - name: Clippy for the Intel Mac
+        run: python scripts/check.py --target "$TARGET" --lint
+
+  # The tests run on the Intel Mac itself, in hash-balanced shards (its four
+  # cores are the bottleneck: the tests are CPU-bound). Nothing is built here,
+  # and check.py --run-tests invokes cargo-nextest directly without Rust.
   intel-test:
     needs: [plan, intel-build]
     runs-on: macos-15-intel
@@ -314,8 +412,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-nextest@0.9.149
@@ -326,4 +422,26 @@ jobs:
       - name: Run the tests (shard ${{ matrix.shard }} of 2)
         env:
           SHARD: ${{ matrix.shard }}
-        run: python scripts/check.py --run-tests intel-tests/tests.tar.zst --partition "count:$SHARD/2"
+        run: python scripts/check.py --run-tests intel-tests/tests.tar.zst --partition "hash:$SHARD/2"
+
+  # Keep the repository well below GitHub's 10 GiB cache eviction cliff by
+  # retaining the latest two caches per managed lane on main. Scopes
+  # `actions: write` to this lightweight job alone.
+  prune-caches:
+    needs: [plan, check, intel-build]
+    if: ${{ !cancelled() && github.workflow == 'Check' && github.ref == 'refs/heads/main' && needs.plan.outputs.docs_only != 'true' && (needs.check.result == 'success' || needs.intel-build.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prune superseded caches on main
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 scripts/ci_cache.py prune-remote --repo "$REPO" --ref refs/heads/main --keep 2

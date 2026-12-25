@@ -1455,18 +1455,81 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn thread_cpu_time() -> Option<std::time::Duration> {
+        // SAFETY: `libc::timespec` is a plain C struct; zero-initialization avoids
+        // platform-specific padding issues and `clock_gettime` populates `ts` on success.
+        let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        if rc != 0 {
+            return None;
+        }
+        let secs = u64::try_from(ts.tv_sec).ok()?;
+        let nanos = u32::try_from(ts.tv_nsec).ok()?;
+        Some(std::time::Duration::new(secs, nanos))
+    }
+
+    #[cfg(windows)]
+    fn thread_cpu_time() -> Option<std::time::Duration> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `GetCurrentThread` is a valid pseudo-handle and all four outputs
+        // are initialized stack `FILETIME` values.
+        let ok = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let to_100ns =
+            |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        let total_100ns = to_100ns(kernel).checked_add(to_100ns(user))?;
+        let secs = total_100ns / 10_000_000;
+        let nanos = ((total_100ns % 10_000_000) * 100) as u32;
+        Some(std::time::Duration::new(secs, nanos))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn thread_cpu_time() -> Option<std::time::Duration> {
+        None
+    }
+
+    fn measure_cpu_and_wall<T>(
+        f: impl FnOnce() -> T,
+    ) -> (T, std::time::Duration, std::time::Duration) {
+        let cpu_start = thread_cpu_time();
+        let wall_start = std::time::Instant::now();
+        let out = f();
+        let wall = wall_start.elapsed();
+        let cpu = match (cpu_start, thread_cpu_time()) {
+            (Some(start), Some(end)) => end.saturating_sub(start),
+            _ => wall,
+        };
+        (out, cpu, wall)
+    }
+
     #[test]
     fn skewed_horizontal_rules_on_wide_strip_is_not_quadratic() {
         // Reproduces P1-8: wide low-height page with maximum skew slope 0.08
         // previously iterated `(150 + 2*8000) * 200_000 = 3.23B` positions.
         let image = paper(64_000, 120);
         let page = Page::new(&image).unwrap();
-        let start = std::time::Instant::now();
-        assert!(page.horizontal_rules_skewed(20.0, 0.08).is_empty());
+        let (rules, cpu, wall) = measure_cpu_and_wall(|| page.horizontal_rules_skewed(20.0, 0.08));
+        assert!(rules.is_empty());
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(1),
-            "skewed rule scan took {:?}",
-            start.elapsed()
+            cpu < std::time::Duration::from_secs(1) && wall < std::time::Duration::from_secs(5),
+            "skewed rule scan took cpu={cpu:?} wall={wall:?}"
         );
         // Also exercise a slope where skewed scanlines DO exceed `long` in-bounds.
         let mut wide = paper(16_000, 160);
@@ -1482,13 +1545,12 @@ pub(super) mod tests {
             }
         }
         let wide_page = Page::new(&wide).unwrap();
-        let start = std::time::Instant::now();
-        let found = wide_page.horizontal_rules_skewed(20.0, slope);
+        let (found, cpu, wall) =
+            measure_cpu_and_wall(|| wide_page.horizontal_rules_skewed(20.0, slope));
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(1),
-            "in-bounds skewed scan took {:?}",
-            start.elapsed()
+            cpu < std::time::Duration::from_secs(1) && wall < std::time::Duration::from_secs(5),
+            "in-bounds skewed scan took cpu={cpu:?} wall={wall:?}"
         );
     }
 }

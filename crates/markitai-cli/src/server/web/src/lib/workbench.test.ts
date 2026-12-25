@@ -202,7 +202,10 @@ test("code is highlighted by language family without reparsing it as HTML", () =
   const brackets2N = "[".repeat(48_000);
   const unclosed2N = "[a](".repeat(12_000);
   type CpuUsage = { user: number; system: number };
-  const nodeProcess = (globalThis as { process?: { cpuUsage?: (prev?: CpuUsage) => CpuUsage } }).process;
+  const nodeProcess = (globalThis as {
+    process?: { platform?: string; cpuUsage?: (prev?: CpuUsage) => CpuUsage };
+  }).process;
+  const isWindows = nodeProcess?.platform === "win32";
   const measureCpuMs = (fn: () => void): number => {
     if (typeof nodeProcess?.cpuUsage === "function") {
       const started = nodeProcess.cpuUsage();
@@ -232,8 +235,9 @@ test("code is highlighted by language family without reparsing it as HTML", () =
   assert.equal(warm2N.bRuns.map(([, text]) => text).join(""), brackets2N);
   assert.equal(warm2N.uRuns.map(([, text]) => text).join(""), unclosed2N);
   // Calibrate a shared batch iteration count so the smaller N workload clears
-  // OS CPU-clock granularity (~15.6ms ticks on Windows) without denominator clipping.
-  const targetBatchMs = 25;
+  // OS CPU-clock granularity (~15.625ms ticks on Windows) without denominator clipping.
+  const targetBatchMs = isWindows ? 65 : 25;
+  const denominatorFloorMs = isWindows ? 20 : 1;
   let batchIters = 1;
   while (batchIters < 64 && runAdversarialBatch(bracketsN, unclosedN, batchIters).elapsed < targetBatchMs) {
     batchIters *= 2;
@@ -256,21 +260,23 @@ test("code is highlighted by language family without reparsing it as HTML", () =
     }
     samplesN.push(tn);
     samples2N.push(t2n);
-    pairedRatios.push(t2n / Math.max(tn, 1));
+    pairedRatios.push(t2n / Math.max(tn, denominatorFloorMs));
   }
   pairedRatios.sort((a, b) => a - b);
   samplesN.sort((a, b) => a - b);
   samples2N.sort((a, b) => a - b);
   const medianRatio = pairedRatios[Math.floor(pairs / 2)] ?? 0;
   const secondLowestRatio = pairedRatios[1] ?? medianRatio;
+  const medianN = samplesN[Math.floor(pairs / 2)] ?? 0;
   const minN = samplesN[0] ?? 0;
   const min2N = samples2N[0] ?? 0;
-  const minRatio = min2N / Math.max(minN, 1);
+  const minRatio = min2N / Math.max(minN, denominatorFloorMs);
   const median2NPerIter = (samples2N[Math.floor(pairs / 2)] ?? 0) / batchIters;
-  const isLinear = medianRatio <= 3.3 || (minRatio <= 3.3 && secondLowestRatio <= 3.3);
+  const fastPathOk = medianN >= denominatorFloorMs || min2N <= denominatorFloorMs * 2.4;
+  const isLinear = fastPathOk && (medianRatio <= 3.3 || (minRatio <= 3.3 && secondLowestRatio <= 3.3));
   assert.ok(
     isLinear,
-    `expected linear Markdown highlight scaling (<=3.3x), got median=${medianRatio.toFixed(2)}x lower2=${secondLowestRatio.toFixed(2)}x min=${minRatio.toFixed(2)}x (iters=${batchIters}, minN=${minN.toFixed(1)}ms, min2N=${min2N.toFixed(1)}ms)`,
+    `expected linear Markdown highlight scaling (<=3.3x), got median=${medianRatio.toFixed(2)}x lower2=${secondLowestRatio.toFixed(2)}x min=${minRatio.toFixed(2)}x (iters=${batchIters}, floor=${denominatorFloorMs}ms, medianN=${medianN.toFixed(1)}ms, minN=${minN.toFixed(1)}ms, min2N=${min2N.toFixed(1)}ms)`,
   );
   assert.ok(
     median2NPerIter < 500,

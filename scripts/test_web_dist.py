@@ -11,6 +11,7 @@ and the workbench tests, the CSS scale check and the colour-contrast check run.
 import gzip
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -142,13 +143,25 @@ class WebDistTest(unittest.TestCase):
         if (installed / "LICENSE").is_file() and json.loads((installed / "package.json").read_text(encoding="utf-8"))["version"] == locked["version"]:
             self.assertEqual((VENDOR / "pele-LICENSE").read_bytes(), (installed / "LICENSE").read_bytes(), stale)
 
-    @unittest.skipUnless(shutil.which("bun") and (WEB / "node_modules/preact").is_dir(), "Bun or the pinned toolchain is not installed")
+    def _require_bun(self, *, need_preact=False):
+        missing = []
+        if not shutil.which("bun"):
+            missing.append("Bun is not installed")
+        if need_preact and not (WEB / "node_modules/preact").is_dir():
+            missing.append("the pinned web toolchain (node_modules/preact) is not installed")
+        if missing:
+            reason = "; ".join(missing)
+            if os.environ.get("CI"):
+                self.fail(f"CI requires Bun for web workbench checks: {reason}")
+            self.skipTest(reason)
+
     def test_a_rebuild_reproduces_dist(self):
+        self._require_bun(need_preact=True)
         result = bounded_run.run(["bun", "build.mjs", "--check"], cwd=WEB, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    @unittest.skipUnless(shutil.which("bun"), "Bun is not installed")
     def test_the_workbench_unit_tests_css_scale_and_contrast_pass(self):
+        self._require_bun()
         tests = sorted(str(path.relative_to(WEB)) for path in (WEB / "src").rglob("*.test.ts"))
         self.assertTrue(tests)
         # The tests import the locked packages; without them two files fail only by "test failed".
@@ -164,6 +177,20 @@ class WebDistTest(unittest.TestCase):
         ]:
             result = bounded_run.run(command, cwd=WEB, encoding="utf-8", errors="replace", timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-4000:])
+
+    def test_missing_bun_fails_in_ci_and_skips_locally(self):
+        with patch("shutil.which", return_value=None):
+            with patch.dict(os.environ, {"CI": "true"}):
+                with self.assertRaises(AssertionError):
+                    self._require_bun()
+                with self.assertRaises(AssertionError):
+                    self._require_bun(need_preact=True)
+            cleaned = {key: value for key, value in os.environ.items() if key != "CI"}
+            with patch.dict(os.environ, cleaned, clear=True):
+                with self.assertRaises(unittest.SkipTest):
+                    self._require_bun()
+                with self.assertRaises(unittest.SkipTest):
+                    self._require_bun(need_preact=True)
 
 
 class WebDependencyTest(unittest.TestCase):

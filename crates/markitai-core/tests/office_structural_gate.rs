@@ -16,7 +16,9 @@
 //! - XML intraword underscore preservation (`Product_0`) with edge escaping and XXE rejection.
 //! - Interleaved ABBA `N`-vs-`2N` linear scaling gate across synthetic Office/RTF inputs.
 
-use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{
+    SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, calibrate_scaling_batch_iters, measure_thread_cpu,
+};
 use markitai_core::formats::extract;
 use markitai_core::{Document, output};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -781,9 +783,10 @@ fn gen_rtf_scaled(para_count: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn extract_with_deadline(
+fn extract_batch_with_deadline(
     label: &str,
     path: std::path::PathBuf,
+    iters: usize,
     max_output_bytes: usize,
     deadline: Duration,
 ) -> Duration {
@@ -791,19 +794,31 @@ fn extract_with_deadline(
     std::thread::Builder::new()
         .name(format!("office-perf-{label}"))
         .spawn(move || {
-            let (result, elapsed) = measure_thread_cpu(|| extract(&path));
+            let (result, elapsed) = measure_thread_cpu(|| {
+                let mut last_len = 0usize;
+                let mut last_non_empty = false;
+                for _ in 0..iters {
+                    match extract(&path) {
+                        Ok(doc) => {
+                            last_len = doc.markdown.len();
+                            last_non_empty = !doc.markdown.trim().is_empty();
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok((last_len, last_non_empty))
+            });
             let _ = tx.send((result, elapsed));
         })
         .expect("spawn office perf worker thread");
 
     match rx.recv_timeout(deadline) {
-        Ok((Ok(doc), elapsed)) => {
+        Ok((Ok((out_len, non_empty)), elapsed)) => {
             assert!(
-                doc.markdown.len() <= max_output_bytes,
-                "output cap exceeded on {label}: {} > {max_output_bytes}",
-                doc.markdown.len()
+                out_len <= max_output_bytes,
+                "output cap exceeded on {label}: {out_len} > {max_output_bytes}"
             );
-            assert!(!doc.markdown.trim().is_empty(), "empty output on {label}");
+            assert!(non_empty, "empty output on {label}");
             elapsed
         }
         Ok((Err(err), elapsed)) => {
@@ -818,10 +833,11 @@ fn extract_with_deadline(
     }
 }
 
-/// Interleaved ABBA `N`-vs-`2N` linear scaling gate (matching `html_perf_stress.rs`).
-/// Warmup `(N, 2N)` followed by `SCALING_ABBA_PAIRS` (7) alternating pairs
-/// `(N, 2N), (2N, N), ...`, measured with per-thread CPU time and validated
-/// via [`assert_linear_cpu_ratios`].
+/// Interleaved ABBA `N`-vs-`2N` linear scaling gate (matching `html_perf_stress.rs`,
+/// `mail_numbers_gate.rs`, and `markup_structured_gate.rs`).
+/// Warmup `(N, 2N)`, batch calibration via [`calibrate_scaling_batch_iters`],
+/// and `SCALING_ABBA_PAIRS` (7) alternating pairs `(N, 2N), (2N, N), ...`,
+/// measured with per-thread CPU time and validated via [`assert_linear_cpu_ratios`].
 fn assert_office_linear_scaling(
     label: &str,
     ext: &str,
@@ -838,20 +854,46 @@ fn assert_office_linear_scaling(
 
     let label_n = format!("{label}-N");
     let label_2n = format!("{label}-2N");
-    let _ = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
-    let _ = extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
+    let _ = extract_batch_with_deadline(&label_n, path_n.clone(), 1, max_output_bytes, deadline);
+    let _ = extract_batch_with_deadline(&label_2n, path_2n.clone(), 1, max_output_bytes, deadline);
+
+    let batch_iters = calibrate_scaling_batch_iters(|iters| {
+        extract_batch_with_deadline(&label_n, path_n.clone(), iters, max_output_bytes, deadline)
+    });
 
     let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
     for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
-            let t_n = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
-            let t_2n =
-                extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
+            let t_n = extract_batch_with_deadline(
+                &label_n,
+                path_n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_2n = extract_batch_with_deadline(
+                &label_2n,
+                path_2n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         } else {
-            let t_2n =
-                extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
-            let t_n = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
+            let t_2n = extract_batch_with_deadline(
+                &label_2n,
+                path_2n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_n = extract_batch_with_deadline(
+                &label_n,
+                path_n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         };
         samples.push(pair);

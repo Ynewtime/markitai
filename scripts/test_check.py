@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import check
 
@@ -67,9 +68,11 @@ class CommandTests(unittest.TestCase):
 
     def test_the_archive_runs_against_the_checkout_and_one_partition(self):
         environment = {"MARKITAI_CHECK_SKIP": "slow_one other"}
-        command = check.archive_run_command(Path("a.tar.zst"), Path("repo"), "count:2/3", environment)
+        command = check.archive_run_command(Path("a.tar.zst"), Path("repo"), "hash:2/3", environment)
+        # Invokes cargo-nextest directly so the test runner needs no Rust toolchain.
+        self.assertEqual(command[:3], ["cargo-nextest", "nextest", "run"])
         self.assertEqual(command[command.index("--workspace-remap") + 1], "repo")
-        self.assertEqual(command[command.index("--partition") + 1], "count:2/3")
+        self.assertEqual(command[command.index("--partition") + 1], "hash:2/3")
         self.assertIn("--no-fail-fast", command)
         # The binaries the tests spawn are at the paths they were compiled with.
         self.assertEqual(command[command.index("--extract-to") + 1], "repo")
@@ -80,12 +83,45 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("--partition", check.archive_run_command(Path("a"), Path("r"), None, {}))
 
     def test_the_modes_need_their_arguments(self):
-        for arguments in (["--build-tests", "a"], ["--lint"], ["--partition", "count:1/2"],
-                          ["--quick", "--run-tests", "a"], ["--lint", "--run-tests", "a", "--target", "t"]):
+        for arguments in (["--build-tests", "a"], ["--lint"], ["--partition", "hash:1/2"],
+                          ["--helper-tests", "test_check.py"],
+                          ["--quick", "--run-tests", "a"], ["--quick", "--helpers-only"],
+                          ["--lint", "--run-tests", "a", "--target", "t"],
+                          ["--helpers-only", "--lint", "--target", "t"]):
             with self.subTest(arguments), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit) as raised:
                 check.main(arguments)
             self.assertEqual(raised.exception.code, 2)
+
+    def test_resolve_path_skips_shim_probes_in_ci(self):
+        with patch.object(check, "unshimmed_path", return_value="probed") as probe:
+            self.assertEqual(check.resolve_path("raw-path", {"CI": "true"}), "raw-path")
+            self.assertEqual(check.resolve_path("raw-path", {"CI": "1"}), "raw-path")
+            probe.assert_not_called()
+            self.assertEqual(check.resolve_path("raw-path", {}), "probed")
+            self.assertEqual(check.resolve_path("raw-path", {"CI": "false"}), "probed")
+            self.assertEqual(probe.call_count, 2)
+
+    def test_helpers_only_runs_only_helper_tests_and_honors_subset(self):
+        seen = []
+        with (patch.object(check, "resolve_path", return_value="path"),
+              patch.object(check, "install_web_dependencies", side_effect=lambda *a: seen.append("bun") or 0),
+              patch.object(check, "helper_tests", side_effect=lambda root, env, files=None: seen.append(files) or 0),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(check.main(["--helpers-only", "--helper-tests", "test_check.py"]), 0)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([path.name for path in seen[0]], ["test_check.py"])
+
+        seen.clear()
+        with (patch.object(check, "resolve_path", return_value="path"),
+              patch.object(check, "install_web_dependencies", side_effect=lambda *a: seen.append("bun") or 0),
+              patch.object(check, "helper_tests", side_effect=lambda root, env, files=None: seen.append(files) or 0),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(check.main(["--helpers-only"]), 0)
+        self.assertEqual(seen, ["bun", None])
+
+        with patch.object(check, "resolve_path", return_value="path"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(check.main(["--helpers-only", "--helper-tests", "test_does_not_exist.py"]), 2)
 
 
 if __name__ == "__main__":

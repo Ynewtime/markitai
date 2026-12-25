@@ -1,10 +1,6 @@
 //! Chinese, Japanese and Korean recognition aids: a second, enlarged reading
 //! of small text or of text the recognizer missed entirely, and recovery of
 //! characters it drops inside a line.
-// Off macOS only the portable engine's reading order uses this module (its
-// letter classes); the aids themselves serve Vision.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-
 use super::Line;
 
 /// Lines whose median height is below this many pixels are read again enlarged.
@@ -20,19 +16,18 @@ const LINE_SHAPE: f32 = 3.0;
 /// may hold a character that is missing from the recognized text.
 const WIDE: f64 = 1.6;
 /// Letters a line needs before its widths are compared.
-pub(super) const MIN_LETTERS: usize = 4;
+pub const MIN_LETTERS: usize = 4;
 /// Recognized characters on each side of a wide box that the second reading covers.
 const CONTEXT: usize = 4;
 /// Characters on each side of a wide box that the second reading must repeat.
 const ANCHOR: usize = 2;
 /// Second readings of wide character regions attempted per image.
-#[cfg(target_os = "macos")]
-pub(super) const MAX_REREADS: usize = 32;
+pub const MAX_REREADS: usize = 32;
 
 /// A writing system whose letters each fill one square, full-width body, so
 /// that the recognizer boxes them about equally wide.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Script {
+pub enum Script {
     /// Han characters.
     Chinese,
     /// Han characters and kana. Small kana and the prolonged sound mark are
@@ -44,7 +39,7 @@ pub(super) enum Script {
 
 /// The script the aids measure for a Vision recognition language; other
 /// languages take no aid.
-pub(super) fn script(language: &str) -> Option<Script> {
+pub fn script(language: &str) -> Option<Script> {
     let is = |tag: &str| language.eq_ignore_ascii_case(tag);
     if is("zh-Hans") || is("zh-Hant") {
         Some(Script::Chinese)
@@ -60,7 +55,7 @@ pub(super) fn script(language: &str) -> Option<Script> {
 impl Script {
     /// Whether `character` is one of this script's full-width letters: the
     /// characters whose boxes are compared and that may be inserted.
-    pub(super) fn letter(self, character: char) -> bool {
+    pub fn letter(self, character: char) -> bool {
         match self {
             Script::Chinese => han(character),
             Script::Japanese => han(character) || kana(character),
@@ -69,12 +64,15 @@ impl Script {
     }
 }
 
-pub(super) use crate::markdown::han;
+/// CJK unified ideographs, extension A and compatibility ideographs.
+pub fn han(character: char) -> bool {
+    matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
 
 /// Full-width hiragana and katakana, small kana, the prolonged sound mark,
 /// the kana iteration marks and the ideographic iteration mark 々; not the
 /// katakana middle dot (punctuation) or half-width katakana.
-pub(super) fn kana(character: char) -> bool {
+pub fn kana(character: char) -> bool {
     matches!(
         character,
         '\u{3041}'..='\u{3096}'
@@ -95,7 +93,7 @@ fn hangul(character: char) -> bool {
 /// the lines holding the script's letters are small: at most `max_pixels`
 /// result. Korean text is not enlarged: Vision reads small Hangul as well at
 /// its own size, and enlarged copies changed vowels and dropped punctuation.
-pub(super) fn enlargement(
+pub fn enlargement(
     lines: &[Line],
     script: Script,
     width: u32,
@@ -116,7 +114,7 @@ pub(super) fn enlargement(
 /// The factor for reading a `width` by `height` image again, enlarged, when
 /// the first reading found no text but another reading found small `lines`
 /// (pixel `[width, height]`): at most `max_pixels` result.
-pub(super) fn missed(lines: &[[f32; 2]], width: u32, height: u32, max_pixels: u64) -> Option<f32> {
+pub fn missed(lines: &[[f32; 2]], width: u32, height: u32, max_pixels: u64) -> Option<f32> {
     let heights = lines
         .iter()
         .filter(|[long, tall]| *long >= LINE_SHAPE * *tall)
@@ -146,18 +144,14 @@ fn factor(mut heights: Vec<f32>, width: u32, height: u32, max_pixels: u64) -> Op
 /// A recognized character whose box is wide enough to hide a dropped one, and
 /// the normalized region `[x, y, width, height]` that a second reading covers.
 #[derive(Debug, PartialEq)]
-pub(super) struct Suspect {
+pub struct Suspect {
     pub index: usize,
     pub region: [f64; 4],
 }
 
 /// Wide letter boxes in one recognized line. `boxes` holds each character's
 /// normalized `[x, y, width, height]`, when the engine gave one.
-pub(super) fn suspects(
-    characters: &[char],
-    boxes: &[Option<[f64; 4]>],
-    script: Script,
-) -> Vec<Suspect> {
+pub fn suspects(characters: &[char], boxes: &[Option<[f64; 4]>], script: Script) -> Vec<Suspect> {
     if characters.len() != boxes.len() {
         return Vec::new();
     }
@@ -227,7 +221,7 @@ fn context(characters: &[char], index: usize, count: usize, before: bool) -> Vec
 /// directly before or after `characters[index]`, with up to two neighbouring
 /// characters on each side read identically, as an insertion index into
 /// `characters`. Any other or ambiguous reading keeps the line unchanged.
-pub(super) fn insertion(
+pub fn insertion(
     characters: &[char],
     index: usize,
     reading: &str,

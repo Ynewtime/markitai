@@ -11,6 +11,6 @@ name = "markitai-vision-reader"
 path = "src/main.rs"
 test = false
 
-# Only what reads with Vision: no portable engine.
+# Only what reads with Vision: no markitai-core, no portable engine.
 [target.'cfg(target_os = "macos")'.dependencies]
-markitai-core = { path = "../markitai-core", default-features = false }
+markitai-vision.workspace = true

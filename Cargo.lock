@@ -2113,6 +2113,7 @@ dependencies = [
  "libc",
  "lopdf",
  "mail-parser",
+ "markitai-vision",
  "markitai-webp-sys",
  "markup5ever",
  "md-5",
@@ -2120,9 +2121,7 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",
- "objc2-foundation",
  "objc2-image-io",
- "objc2-vision",
  "pdf-inspector",
  "png",
  "pulldown-cmark",
@@ -2190,10 +2189,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "markitai-vision"
+version = "2.12.0"
+dependencies = [
+ "image",
+ "libc",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-vision",
+ "tempfile",
+]
+
+[[package]]
 name = "markitai-vision-reader"
 version = "2.12.0"
 dependencies = [
- "markitai-core",
+ "markitai-vision",
 ]
 
 [[package]]

@@ -7569,24 +7569,24 @@ with raw newline &amp; &quot;quotes&quot;",
 
     #[test]
     fn p1_3_metadata_paths_stay_linear_on_pathological_author_title_date_and_jsonld_inputs() {
-        use std::time::Instant;
+        use std::time::Duration;
 
-        // Generous enough to avoid debug-build wall-clock flakes under 4-core
+        // Per-thread CPU budget prevents false wall-clock flakes under 4-core
         // parallel nextest contention while still catching genuine O(N^2)
-        // regressions (which take 5-30+ seconds on these inputs in debug).
-        const LINEAR_BUDGET_MS: u128 = 2_000;
+        // regressions (which take 5-30+ seconds of CPU on these inputs in debug).
+        const LINEAR_CPU_BUDGET: Duration = Duration::from_millis(2_000);
+        const LINEAR_WALL_BUDGET: Duration = Duration::from_secs(10);
 
         // 1. 1 MB author meta tag.
         let huge_author = format!(
             r#"<!DOCTYPE html><html><head><meta name="author" content="{}"></head><body><p>End</p></body></html>"#,
             "A".repeat(1_000_000)
         );
-        let t0 = Instant::now();
-        let _ = extract_html(&huge_author, None).unwrap();
-        assert!(
-            t0.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "1MB author took {:?}",
-            t0.elapsed()
+        let _ = super::super::assert_linear_budget(
+            "1MB author",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || extract_html(&huge_author, None).unwrap(),
         );
 
         // 2. 10,000 comma-separated author names (~116 KB).
@@ -7594,67 +7594,58 @@ with raw newline &amp; &quot;quotes&quot;",
             .map(|i| format!("Author {i}"))
             .collect::<Vec<_>>()
             .join(", ");
-        let t1 = Instant::now();
-        let cleaned = clean_author_string(&many_names).unwrap();
-        assert!(
-            t1.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "10k comma authors took {:?}",
-            t1.elapsed()
+        let cleaned = super::super::assert_linear_budget(
+            "10k comma authors",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || clean_author_string(&many_names).unwrap(),
         );
         assert_eq!(cleaned.split(", ").count(), 10);
 
         // 3. Repeated "By " prefix (5,000x).
         let by_spam = format!("{}Ada Lovelace", "By ".repeat(5_000));
-        let t_by = Instant::now();
-        let _ = clean_author_string(&by_spam);
-        assert!(
-            t_by.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "5k By-prefix took {:?}",
-            t_by.elapsed()
+        let _ = super::super::assert_linear_budget(
+            "5k By-prefix",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || clean_author_string(&by_spam),
         );
 
         // 4. 48 KB repeated title suffix (" | Foo" * 8000): exact and brand-noise site names.
         let huge_title = format!("Title{}", " | Foo".repeat(8_000));
-        let t2 = Instant::now();
-        assert_eq!(
-            clean_title(&huge_title, Some("Foo")).as_deref(),
-            Some("Title")
+        let title_exact = super::super::assert_linear_budget(
+            "48KB repeated title suffix",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || clean_title(&huge_title, Some("Foo")),
         );
-        assert!(
-            t2.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "48KB repeated title suffix took {:?}",
-            t2.elapsed()
+        assert_eq!(title_exact.as_deref(), Some("Title"));
+        let title_brand = super::super::assert_linear_budget(
+            "48KB repeated title suffix (brand-noise site)",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || clean_title(&huge_title, Some("Foo Blog")),
         );
-        let t2_brand = Instant::now();
-        assert_eq!(
-            clean_title(&huge_title, Some("Foo Blog")).as_deref(),
-            Some("Title")
-        );
-        assert!(
-            t2_brand.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "48KB repeated title suffix (brand-noise site) took {:?}",
-            t2_brand.elapsed()
-        );
+        assert_eq!(title_brand.as_deref(), Some("Title"));
 
         // 5. Pathological CJK date input ("2000年" * 5000) and repeated ISO dates.
         let cjk_spam = "2000年".repeat(5_000);
-        let t3 = Instant::now();
-        assert_eq!(parse_structured_date(&cjk_spam), None);
-        assert!(
-            t3.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "5k CJK year spam took {:?}",
-            t3.elapsed()
+        let cjk_date = super::super::assert_linear_budget(
+            "5k CJK year spam",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || parse_structured_date(&cjk_spam),
         );
+        assert_eq!(cjk_date, None);
 
         let iso_spam = "2024-01-01 ".repeat(2_000);
-        let t_iso = Instant::now();
-        let mentions = extract_date_mentions(&iso_spam);
-        assert!(!mentions.is_empty());
-        assert!(
-            t_iso.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "2k repeated ISO dates took {:?}",
-            t_iso.elapsed()
+        let mentions = super::super::assert_linear_budget(
+            "2k repeated ISO dates",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || extract_date_mentions(&iso_spam),
         );
+        assert!(!mentions.is_empty());
 
         // 6. 2,000 JSON-LD @id references to one 40 KB Person node (zero cloning).
         let refs = (0..2_000)
@@ -7670,14 +7661,13 @@ with raw newline &amp; &quot;quotes&quot;",
             ]}}
             </script></head><body><p>Body</p></body></html>"#
         );
-        let t4 = Instant::now();
-        let doc = extract_html(&jsonld_html, None).unwrap();
-        assert_eq!(doc.metadata["author"], "Ada Lovelace");
-        assert!(
-            t4.elapsed().as_millis() < LINEAR_BUDGET_MS,
-            "2k JSON-LD @id refs took {:?}",
-            t4.elapsed()
+        let doc = super::super::assert_linear_budget(
+            "2k JSON-LD @id refs",
+            LINEAR_CPU_BUDGET,
+            LINEAR_WALL_BUDGET,
+            || extract_html(&jsonld_html, None).unwrap(),
         );
+        assert_eq!(doc.metadata["author"], "Ada Lovelace");
     }
 
     #[test]

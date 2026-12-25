@@ -25,7 +25,7 @@ const SHORT: usize = 2;
 
 /// What an English reading shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Verdict {
+pub enum Verdict {
     /// Lines the recognizer is sure of: the reading stands.
     Sound,
     /// Sure of its lines, but there are only a few: read again as Chinese.
@@ -38,8 +38,7 @@ pub(super) enum Verdict {
 }
 
 /// Whether the recognizer is sure of a line.
-#[cfg(target_os = "macos")]
-pub(super) fn sure(line: &Line) -> bool {
+pub fn sure(line: &Line) -> bool {
     line.confidence >= SURE
 }
 
@@ -53,7 +52,7 @@ fn present(lines: &[Line]) -> impl Iterator<Item = &Line> {
 /// carry no script signal (`en-US` reads Arabic digits at 1.0 even on CJK
 /// tables whose headers it dropped or garbled), so script soundness also
 /// checks lines that actually hold alphabetic letters.
-pub(super) fn judge(lines: &[Line]) -> Verdict {
+pub fn judge(lines: &[Line]) -> Verdict {
     let total = present(lines).count();
     let doubtful = present(lines).filter(|line| line.confidence < SURE).count();
     if total == 0 || doubtful * 2 >= total {
@@ -82,7 +81,7 @@ pub(super) fn judge(lines: &[Line]) -> Verdict {
 
 /// The dominant CJK script held by a multi-language (`detect`) reading, or
 /// `None` when the reading is Latin/other script.
-pub(super) fn detected_script(lines: &[Line]) -> Option<Script> {
+pub fn detected_script(lines: &[Line]) -> Option<Script> {
     let korean = reads(lines, Script::Korean).then(|| strength(lines, Script::Korean));
     let cjk = reads(lines, Script::Japanese).then(|| strength(lines, Script::Japanese));
     match (korean, cjk) {
@@ -113,8 +112,7 @@ const CREDIBLE: f32 = 0.45;
 /// Chinese recognizer makes confident Han and kana of Hangul, but never more
 /// than 30 credible letters of it in 184 Korean images, while 27 of 416
 /// Chinese and Japanese images hold fewer.
-#[cfg(target_os = "macos")]
-pub(super) const CONVINCING: usize = 32;
+pub const CONVINCING: usize = 32;
 /// Kana in a Chinese reading mean Japanese text when there are at least this
 /// many, and they are at least one in [`KANA_IN`] of the credible letters.
 const MIN_KANA: usize = 8;
@@ -130,7 +128,7 @@ fn letters(lines: &[Line], script: Script) -> impl Iterator<Item = (&Line, usize
 }
 
 /// The letters of `script` in the lines the recognizer is fairly sure of.
-pub(super) fn credible(lines: &[Line], script: Script) -> usize {
+pub fn credible(lines: &[Line], script: Script) -> usize {
     letters(lines, script)
         .filter(|(line, _)| line.confidence >= CREDIBLE)
         .map(|(_, count)| count)
@@ -140,14 +138,14 @@ pub(super) fn credible(lines: &[Line], script: Script) -> usize {
 /// The letters of `script`, each weighed by the confidence of its line: how
 /// much text of that script a reading holds. Readings of the same image in
 /// different languages are compared by it.
-pub(super) fn strength(lines: &[Line], script: Script) -> f32 {
+pub fn strength(lines: &[Line], script: Script) -> f32 {
     letters(lines, script)
         .map(|(line, count)| count as f32 * line.confidence)
         .sum()
 }
 
 /// Whether a reading holds text of `script`.
-pub(super) fn reads(lines: &[Line], script: Script) -> bool {
+pub fn reads(lines: &[Line], script: Script) -> bool {
     let count: usize = letters(lines, script).map(|(_, count)| count).sum();
     let all: usize = present(lines)
         .map(|line| line.text.chars().filter(|c| c.is_alphanumeric()).count())
@@ -157,7 +155,7 @@ pub(super) fn reads(lines: &[Line], script: Script) -> bool {
 
 /// Whether a Chinese reading is of Japanese text: it holds kana, which
 /// Chinese text does not.
-pub(super) fn japanese(lines: &[Line]) -> bool {
+pub fn japanese(lines: &[Line]) -> bool {
     let kana: usize = present(lines)
         .filter(|line| line.confidence >= CREDIBLE)
         .map(|line| line.text.chars().filter(|c| cjk::kana(*c)).count())
@@ -177,7 +175,7 @@ fn long(line: &Line) -> bool {
 /// Whether another reading saw text where English found none: a line of at
 /// least [`SEEN`] characters that no English line overlaps. (Other readings
 /// of an English table of numbers read the same cells, and some more.)
-pub(super) fn saw(other: &[Line], english: &[Line]) -> bool {
+pub fn saw(other: &[Line], english: &[Line]) -> bool {
     let apart =
         |a: [f32; 4], b: [f32; 4]| a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
     present(other)
@@ -189,7 +187,7 @@ pub(super) fn saw(other: &[Line], english: &[Line]) -> bool {
 /// reading failed, and it holds a doubtful line of at least [`SEEN`]
 /// characters, or another reading saw text (`elsewhere`). A blank page, a
 /// photograph without text, or a table of short numbers found none.
-pub(super) fn unread(verdict: Verdict, english: &[Line], elsewhere: bool) -> bool {
+pub fn unread(verdict: Verdict, english: &[Line], elsewhere: bool) -> bool {
     verdict == Verdict::Failed
         && (elsewhere || present(english).any(|line| line.confidence < SURE && long(line)))
 }

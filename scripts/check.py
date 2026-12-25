@@ -9,7 +9,7 @@ all), clippy when any crate changed, and the helper tests (which take seconds). 
 A platform that is slow to build splits the gate across machines (docs/ci.md#checks):
 `--target T --build-tests FILE` cross-builds the Rust tests into a nextest archive on a
 fast machine, `--target T --lint` runs clippy for that target there, and
-`--run-tests FILE [--partition count:1/2]` runs the archive on the platform under test,
+`--run-tests FILE [--partition hash:1/2]` runs the archive on the platform under test,
 after checking that it is the archive of this commit.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -40,7 +40,7 @@ PROBES = {
 # Targeting these explicitly instead of `--workspace` avoids unifying `pyo3`
 # (`markitai-python`) and `napi` (`markitai-node`), which have no Rust tests
 # and otherwise invalidate dependency builds shared with `cargo build -p markitai-cli`.
-TESTED_PACKAGES = ("markitai-core", "markitai-cli", "markitai-ffi")
+TESTED_PACKAGES = ("markitai-vision", "markitai-core", "markitai-cli", "markitai-ffi")
 TESTED = set(TESTED_PACKAGES)
 # Changes here can affect every crate.
 EVERY_CRATE = ("Cargo.toml", "Cargo.lock", "vendor/", ".cargo/", "rust-toolchain", "clippy.toml", "rustfmt.toml",
@@ -74,6 +74,15 @@ def unshimmed_path(path):
             if executable(found, arguments, isolated_env(home, Path(home) / "markitai")) != real:
                 directories.append(str(Path(real).parent))
     return os.pathsep.join(directories + ([path] if path else []))
+
+
+def resolve_path(path, environ=None):
+    """Skip shim subprocess probes in CI, where hosted toolcache paths hold real binaries."""
+    source = os.environ if environ is None else environ
+    ci = source.get("CI", "").strip().lower()
+    if ci and ci not in {"0", "false"}:
+        return path
+    return unshimmed_path(path)
 
 
 def install_web_dependencies(root, environment):
@@ -259,13 +268,13 @@ def helper_parts(root, environment, files):
     return items + [(path, None) for path in files if path not in split]
 
 
-def helper_tests(root, environment, jobs=None):
+def helper_tests(root, environment, jobs=None, files=None):
     """The `scripts/test_*.py` suites, one interpreter per file (or part of a large file), several at once.
 
     Each runs as `unittest discover` would run it from the repository root; a
     failing one's whole output is shown, a passing file gets a line.
     """
-    files = sorted((root / "scripts").glob("test_*.py"))
+    files = sorted((root / "scripts").glob("test_*.py")) if files is None else list(files)
     items = helper_parts(root, environment, files)
 
     def run(item):
@@ -351,11 +360,13 @@ def archive_command(archive, target):
 
 def archive_run_command(archive, root, partition, environment):
     """Run the tests of an archive against the sources in `root` (fixtures are read from them), or one
-    `partition` ("count:1/2") of them. The archive is unpacked into `root`: the integration tests
+    `partition` ("hash:1/2") of them. Invokes `cargo-nextest` directly so the test runner does not need
+    `cargo` or a Rust toolchain installed. The archive is unpacked into `root`: the integration tests
     spawn the binary at the `target/` path the build compiled in (`env!("CARGO_BIN_EXE_...")`),
     which exists only there when the tests run on another machine than they were built on."""
-    return ["cargo", "nextest", "run", "--archive-file", str(archive), "--extract-to", str(root),
-            "--extract-overwrite", "--workspace-remap", str(root), "--no-fail-fast", *(["--partition", partition] if partition else []), *test_skips(environment)]
+    return ["cargo-nextest", "nextest", "run", "--archive-file", str(archive), "--extract-to", str(root),
+            "--extract-overwrite", "--workspace-remap", str(root), "--no-fail-fast",
+            *(["--partition", partition] if partition else []), *test_skips(environment)]
 
 
 def manifest_path(archive):
@@ -469,19 +480,25 @@ def main(argv=None):
     mode.add_argument("--build-tests", metavar="FILE", help="build the Rust tests for --target into a nextest archive")
     mode.add_argument("--lint", action="store_true", help="run only clippy, for --target")
     mode.add_argument("--run-tests", metavar="FILE", help="run only the Rust tests of the archive FILE")
+    mode.add_argument("--helpers-only", action="store_true",
+                      help="run only the Python helper tests (no Rust build, test, clippy or fmt)")
+    parser.add_argument("--helper-tests", nargs="+", metavar="FILE",
+                        help="with --helpers-only: specific scripts/test_*.py filenames to run in parallel")
     parser.add_argument("--target", help="the Rust target of --build-tests and --lint")
-    parser.add_argument("--partition", help="with --run-tests: nextest's partition, such as count:1/2")
+    parser.add_argument("--partition", help="with --run-tests: nextest's partition, such as hash:1/2")
     options = parser.parse_args(argv)
     if (options.build_tests or options.lint) and not options.target:
         parser.error("--build-tests and --lint need --target")
     if options.partition and not options.run_tests:
         parser.error("--partition needs --run-tests")
-    if options.quick and (options.build_tests or options.lint or options.run_tests):
+    if options.helper_tests and not options.helpers_only:
+        parser.error("--helper-tests needs --helpers-only")
+    if options.quick and (options.build_tests or options.lint or options.run_tests or options.helpers_only):
         parser.error("--quick runs the whole gate on this machine")
     root = Path(__file__).resolve().parents[1]
     local = root / ".local"
     environment = isolated_env(local / "test-user-home", local / "test-home")
-    environment["PATH"] = unshimmed_path(os.environ.get("PATH", ""))
+    environment["PATH"] = resolve_path(os.environ.get("PATH", ""))
     configure_fast_linker(environment)
 
     def command(*arguments, quiet=False):
@@ -511,6 +528,21 @@ def main(argv=None):
             return 1
         return run_steps([("cargo nextest", command(*archive_run_command(archive, root, options.partition,
                                                                           environment)), None)])
+    if options.helpers_only:
+        selected = None
+        if options.helper_tests:
+            selected = [root / "scripts" / Path(name).name for name in options.helper_tests]
+            missing = [path.name for path in selected if not path.is_file()]
+            if missing:
+                print(f"check.py: missing helper test file(s): {', '.join(missing)}", file=sys.stderr)
+                return 2
+        steps = []
+        if selected is None or any(path.name == "test_web_dist.py" for path in selected):
+            steps.append(("bun install", lambda: install_web_dependencies(root, environment), None))
+            steps.append(("helper tests", lambda: helper_tests(root, environment, files=selected), "bun install"))
+        else:
+            steps.append(("helper tests", lambda: helper_tests(root, environment, files=selected), None))
+        return run_steps(steps)
     rust, tested = True, None
     if options.quick:
         files = changed_files(root, options.base)

@@ -23,6 +23,10 @@ on:
         description: 'Also run the full check on an Intel Mac (a tag run always does)'
         type: boolean
         default: false
+      skip_tests:
+        description: 'Dry runs only: skip the check.yml test job (always ignored when publishing)'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -53,6 +57,7 @@ jobs:
       python_version: ${{ steps.versions.outputs.python_version }}
       prerelease: ${{ steps.versions.outputs.prerelease }}
       publish: ${{ steps.mode.outputs.publish }}
+      run_tests: ${{ steps.mode.outputs.run_tests }}
       test_platforms: ${{ steps.mode.outputs.test_platforms }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,6 +73,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
           INTEL: ${{ inputs.intel_mac_tests }}
+          SKIP_TESTS: ${{ inputs.skip_tests }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
           publish=false
@@ -78,6 +84,12 @@ jobs:
           fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "Publishing: $publish"
+          run_tests=true
+          if [ "$publish" != true ] && [ "$EVENT" = workflow_dispatch ] && [ "$SKIP_TESTS" = true ]; then
+            run_tests=false
+          fi
+          echo "run_tests=$run_tests" >> "$GITHUB_OUTPUT"
+          echo "Running tests: $run_tests"
           platforms='"macos-15", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025", "windows-11-arm"'
           if [ "$publish" = true ] || [ "$INTEL" = true ]; then platforms="$platforms, \"macos-15-intel\""; fi
           echo "test_platforms=[$platforms]" >> "$GITHUB_OUTPUT"
@@ -136,8 +148,10 @@ jobs:
   # (an account runs at most five macOS jobs at once).
   test:
     needs: prepare
+    if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.run_tests == 'true'
     permissions:
       contents: read
+      actions: write  # required by check.yml's main-branch prune-caches job (skipped in Release)
     uses: ./.github/workflows/check.yml
     with:
       platforms: ${{ needs.prepare.outputs.test_platforms }}
@@ -165,6 +179,19 @@ jobs:
       TARGET: ${{ matrix.target }}
       IMAGE: ${{ matrix.image }}
     steps:
+      - name: Exclude build paths from Windows Defender and add LLVM tools
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (Test-Path (Join-Path $llvm 'lld-link.exe')) {
+            $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -220,6 +247,19 @@ jobs:
       TARGET: ${{ matrix.target }}
       IMAGE: ${{ matrix.image }}
     steps:
+      - name: Exclude build paths from Windows Defender and add LLVM tools
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (Test-Path (Join-Path $llvm 'lld-link.exe')) {
+            $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

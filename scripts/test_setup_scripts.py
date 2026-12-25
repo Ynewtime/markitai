@@ -5,6 +5,7 @@ setup.sh runs end to end (POSIX shells present on this host) with a stand-in
 run under pwsh where it is installed. A real archive and a Windows host are
 exercised separately (docs/ci.md#releases).
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import functools
 import hashlib
@@ -1075,35 +1076,52 @@ class SetupPs1Tests(unittest.TestCase):
                 env.pop(name, None)
             load = f"Get-Content -Raw -LiteralPath '{script}'"
 
-            def run(*arguments):
+            def run(index, arguments):
+                run_tmp = work / f"tmp-{index}"
+                run_home = work / f"home-{index}"
+                run_tmp.mkdir()
+                run_home.mkdir()
+                run_env = {**env, "HOME": str(run_home), "USERPROFILE": str(run_home),
+                           "TMPDIR": str(run_tmp), "TMP": str(run_tmp), "TEMP": str(run_tmp),
+                           "LOCALAPPDATA": str(run_home / "LocalAppData"),
+                           "MARKITAI_HOME": str(run_home / "state")}
                 result = bounded_run.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", *arguments],
-                                         text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
+                                         text=True, encoding="utf-8", errors="replace", timeout=120, env=run_env)
                 shown = result.stdout + result.stderr
                 for raw in ["Exception", "Line |", "CategoryInfo", "FullyQualifiedErrorId", "markitai setup:"]:
                     self.assertNotIn(raw, shown)
                 return result.returncode, shown
 
-            # setup.ps1 selects its language from PowerShell's culture. With
-            # redirected output both languages are available on every platform.
-            status, culture = run("-Command", "(Get-Culture).Name")
-            self.assertEqual(status, 0, culture)
-            if culture.strip().lower().startswith("zh"):
+            # Run the independent read-only failure modes concurrently and read
+            # PowerShell's culture from the -NoExit invocation instead of paying
+            # for a separate pwsh startup.
+            runs = [
+                ("file", ["-File", str(script)]),
+                ("irm | iex", ["-Command", f"{load} | Invoke-Expression"]),
+                ("script block", ["-Command", f"& ([scriptblock]::Create(({load})))"]),
+                ("noexit", ["-NoExit", "-Command",
+                            f"{load} | Invoke-Expression; 'still open, exit code ' + $LASTEXITCODE; "
+                            "'markitai-culture=' + (Get-Culture).Name; exit 0"]),
+            ]
+            if os.name != "nt":
+                # The unmodified script refuses another system, outside the install.
+                runs.append(("not Windows", ["-File", str(SETUP_PS1)]))
+            with ThreadPoolExecutor(max_workers=len(runs)) as pool:
+                outcomes = dict(zip((name for name, _ in runs),
+                                    pool.map(lambda item: run(item[0], item[1][1]), enumerate(runs))))
+
+            noexit_code, noexit_shown = outcomes.pop("noexit")
+            culture_match = re.search(r"^markitai-culture=(.*)$", noexit_shown, re.M)
+            self.assertIsNotNone(culture_match, noexit_shown)
+            if culture_match.group(1).strip().lower().startswith("zh"):
                 failed = "安装失败"
                 conflict = "此目录已有与 markitai 安装文件同名的文件"
             else:
                 failed = "Setup failed"
                 conflict = "already holds files of the names markitai installs"
-            runs = {
-                "file": ["-File", str(script)],
-                "irm | iex": ["-Command", f"{load} | Invoke-Expression"],
-                "script block": ["-Command", f"& ([scriptblock]::Create(({load})))"],
-            }
-            if os.name != "nt":
-                # The unmodified script refuses another system, outside the install.
-                runs["not Windows"] = ["-File", str(SETUP_PS1)]
-            for name, arguments in runs.items():
+
+            for name, (code, shown) in outcomes.items():
                 with self.subTest(name):
-                    code, shown = run(*arguments)
                     self.assertEqual(code, 1, shown)
                     self.assertTrue(shown.rstrip().endswith(failed), shown)
                     if name != "not Windows":
@@ -1111,11 +1129,9 @@ class SetupPs1Tests(unittest.TestCase):
             self.assertEqual((shared / "LICENSE").read_text(encoding="utf-8"), "mine")
             self.assertEqual(sorted(path.name for path in shared.iterdir()), ["LICENSE"])
             # Typed into the user's own window, it does not close the window.
-            code, shown = run("-NoExit", "-Command",
-                              f"{load} | Invoke-Expression; 'still open, exit code ' + $LASTEXITCODE; exit 0")
-            self.assertEqual(code, 0, shown)
-            self.assertIn(failed, shown)
-            self.assertIn("still open, exit code 1", shown)
+            self.assertEqual(noexit_code, 0, noexit_shown)
+            self.assertIn(failed, noexit_shown)
+            self.assertIn("still open, exit code 1", noexit_shown)
 
     def test_irm_iex_leaves_the_session_alone(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1146,16 +1162,21 @@ class UserPathKindTests(unittest.TestCase):
 
     def test_the_user_path_keeps_its_registry_kind(self):
         # On Windows against a scratch key under HKCU\Software, elsewhere against a stand-in.
-        for shell in POWERSHELLS:
-            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as directory:
+        def check_shell(shell):
+            with tempfile.TemporaryDirectory() as directory:
                 harness = Path(directory) / "path-kind.ps1"
                 harness.write_text(PS_PATH_KIND, encoding="utf-8")
                 arguments = ["-Script", str(SETUP_PS1)]
                 if sys.platform == "win32":
                     arguments += ["-TestKey", f"Software\\markitai-setup-test-{os.getpid()}-{shell}"]
-                result = bounded_run.run([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                          "-File", str(harness), *arguments], text=True, encoding="utf-8",
-                                         errors="replace", timeout=120)
+                return shell, bounded_run.run([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                               "-File", str(harness), *arguments], text=True, encoding="utf-8",
+                                              errors="replace", timeout=120)
+
+        with ThreadPoolExecutor(max_workers=len(POWERSHELLS)) as pool:
+            results = list(pool.map(check_shell, POWERSHELLS))
+        for shell, result in results:
+            with self.subTest(shell=shell):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout.strip().splitlines()[-1], "ok")
 

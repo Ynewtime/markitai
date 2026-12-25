@@ -69,6 +69,85 @@ fn reference_markup(element: ElementRef<'_>) -> bool {
         }
 }
 
+/// Return the current thread's accumulated CPU time (user + kernel), or `None`
+/// if the platform thread CPU clock is unavailable.
+#[cfg(all(test, unix))]
+fn thread_cpu_time() -> Option<std::time::Duration> {
+    // SAFETY: `libc::timespec` is a plain C struct; zero-initialization avoids
+    // referencing platform-specific padding fields, and `clock_gettime` fills
+    // `ts` on success (`rc == 0`).
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc != 0 {
+        return None;
+    }
+    let secs = u64::try_from(ts.tv_sec).ok()?;
+    let nanos = u32::try_from(ts.tv_nsec).ok()?;
+    Some(std::time::Duration::new(secs, nanos))
+}
+
+#[cfg(all(test, windows))]
+fn thread_cpu_time() -> Option<std::time::Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling
+    // thread and all four out-parameters point to initialized stack `FILETIME`
+    // values.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let to_100ns =
+        |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let total_100ns = to_100ns(kernel).checked_add(to_100ns(user))?;
+    let secs = total_100ns / 10_000_000;
+    let nanos = ((total_100ns % 10_000_000) * 100) as u32;
+    Some(std::time::Duration::new(secs, nanos))
+}
+
+#[cfg(all(test, not(any(unix, windows))))]
+fn thread_cpu_time() -> Option<std::time::Duration> {
+    None
+}
+
+/// Run `f` and assert it completes within both a per-thread CPU budget and a
+/// generous wall-clock bound so parallel CI runner contention cannot cause
+/// false failures while algorithmic regressions still fail deterministically.
+#[cfg(test)]
+fn assert_linear_budget<T>(
+    label: &str,
+    max_cpu: std::time::Duration,
+    max_wall: std::time::Duration,
+    f: impl FnOnce() -> T,
+) -> T {
+    let cpu_start = thread_cpu_time();
+    let wall_start = std::time::Instant::now();
+    let out = f();
+    let wall = wall_start.elapsed();
+    let cpu = match (cpu_start, thread_cpu_time()) {
+        (Some(start), Some(end)) => end.saturating_sub(start),
+        _ => wall,
+    };
+    assert!(
+        cpu < max_cpu && wall < max_wall,
+        "{label} exceeded budget: cpu={cpu:?} (limit {max_cpu:?}), wall={wall:?} (limit {max_wall:?})"
+    );
+    out
+}
+
 /// A `span` of one of these classes (`span.a, span.b`).
 fn span_of(element: ElementRef<'_>, classes: &[&str]) -> bool {
     element.value().name() == "span"

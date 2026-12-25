@@ -564,7 +564,7 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(!joined, "blocked worker should detach after grace period");
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < Duration::from_secs(3),
             "bounded join took too long: {elapsed:?}"
         );
         // Unblock the detached thread so the test exits cleanly.

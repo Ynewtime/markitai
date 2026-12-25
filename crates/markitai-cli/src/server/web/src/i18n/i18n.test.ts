@@ -123,7 +123,7 @@ test("the English phrases recognized here are still the ones the core and the se
       .filter((name) => name.endsWith(".rs"))
       .map((name) => read(`${relative}${name}`))
       .join("\n");
-  const rust = tree("../../../markitai-core/src/") + tree("./");
+  const rust = tree("../../../markitai-core/src/") + tree("../../../markitai-vision/src/") + tree("./");
   for (const phrase of [
     "No model configured",
     "Unsupported file format: ",
@@ -423,7 +423,7 @@ test("an image turned down as given and other conversion failures do not blame t
       assert.equal(result.detail, error, error);
     }
   }
-  const pixels = read("../../../markitai-core/src/ocr/pixels.rs");
+  const pixels = read("../../../markitai-core/src/ocr/pixels.rs") + read("../../../markitai-vision/src/pixels.rs");
   for (const [error] of generic) {
     if (!error.startsWith("Local OCR: ")) continue;
     const phrase = `"${error.replace("Local OCR: ", "")}"`;

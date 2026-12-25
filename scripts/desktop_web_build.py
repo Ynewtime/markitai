@@ -70,12 +70,15 @@ from release_build import TARGETS, archive_attribution, archive_name, extract_re
 
 ROOT = Path(__file__).resolve().parents[1]
 # What `release_build.py cli` makes an archive from: the Rust workspace with the crates it vendors and
-# the files outside it that it compiles in or its tests read, the attribution and the guides the
-# archive carries, and the scripts that build it. A directory ends in "/".
+# the files outside it that it compiles in, the attribution and the guides the archive carries, and the
+# scripts that build it. A directory ends in "/". Crate integration test trees and `tests/` are excluded
+# (keeping `crates/markitai-core/tests/fixtures/config_defaults.json` in scope) so test-only edits reuse
+# the cached CLI archive.
 ARCHIVE_SOURCES = (".gitattributes", "Cargo.lock", "Cargo.toml", "LICENSE", "NOTICE", "crates/", "docs/schema/",
-                   "licenses/", "scripts/", "tests/", "vendor/", *DOCUMENTATION_PATHS)
-# Scripts no archive is built with: the scripts' tests, the app's own, and the setup scripts the website serves.
-NOT_ARCHIVE_SOURCES = re.compile(r"scripts/(test_[^/]*\.py|desktop_web_[^/]*\.py|install/.*)")
+                   "licenses/", "scripts/", "vendor/", *DOCUMENTATION_PATHS)
+ARCHIVE_SOURCE_ALLOW = frozenset(("crates/markitai-core/tests/fixtures/config_defaults.json",))
+# Paths no archive is built with: script tests, desktop app scripts, setup scripts, and crate integration tests.
+NOT_ARCHIVE_SOURCES = re.compile(r"scripts/(test_[^/]*\.py|desktop_web_[^/]*\.py|install/.*)|crates/[^/]+/tests/.*")
 # Unified native C11/ObjC desktop shell across macOS, Linux, and Windows.
 APP_DIR = "desktop/native"
 APP_CONFIG = "app.json"
@@ -178,6 +181,8 @@ DEB_RECOMMENDS = "librsvg2-common"
 
 def archive_source(path):
     """Whether the tracked file `path` is one a CLI archive is built from."""
+    if path in ARCHIVE_SOURCE_ALLOW:
+        return True
     return (any(path.startswith(source) if source.endswith("/") else path == source for source in ARCHIVE_SOURCES)
             and not NOT_ARCHIVE_SOURCES.fullmatch(path))
 

@@ -3215,12 +3215,11 @@ mod tests {
             "<mjx-mfrac><mjx-num><mjx-den>".repeat(20),
             "</mjx-den></mjx-num></mjx-mfrac>".repeat(20),
         );
-        let start = std::time::Instant::now();
-        let doc_20 = extract_html(&nested_20, None).unwrap();
-        assert!(
-            start.elapsed().as_millis() < 200,
-            "took {:?}",
-            start.elapsed()
+        let doc_20 = super::super::assert_linear_budget(
+            "nested 20 mjx-mfrac",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || extract_html(&nested_20, None).unwrap(),
         );
         assert!(
             doc_20.markdown.len() < 1024,
@@ -3241,12 +3240,11 @@ mod tests {
             "<mjx-mfrac><mjx-num><mjx-den>".repeat(20),
             "</mjx-den></mjx-num><mjx-den><mjx-mi>y</mjx-mi></mjx-den></mjx-mfrac>".repeat(20),
         );
-        let start = std::time::Instant::now();
-        let doc_20_sib = extract_html(&nested_20_with_sibling, None).unwrap();
-        assert!(
-            start.elapsed().as_millis() < 200,
-            "took {:?}",
-            start.elapsed()
+        let doc_20_sib = super::super::assert_linear_budget(
+            "nested 20 mjx-mfrac with sibling",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || extract_html(&nested_20_with_sibling, None).unwrap(),
         );
         assert!(
             doc_20_sib.markdown.len() < 1024,
@@ -3294,12 +3292,11 @@ mod tests {
             "<mjx-munderover><mjx-base><mjx-under><mjx-over>".repeat(12),
             "</mjx-over></mjx-under></mjx-base></mjx-munderover>".repeat(12),
         );
-        let start = std::time::Instant::now();
-        let claude_single = extract_html(&format!("<main>{claude_eq}</main>"), None).unwrap();
-        assert!(
-            start.elapsed().as_millis() < 200,
-            "took {:?}",
-            start.elapsed()
+        let claude_single = super::super::assert_linear_budget(
+            "nested 12 mjx-munderover single",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || extract_html(&format!("<main>{claude_eq}</main>"), None).unwrap(),
         );
         assert!(
             claude_single.markdown.len() < 512,
@@ -3313,13 +3310,11 @@ mod tests {
             claude_single.markdown
         );
 
-        let start = std::time::Instant::now();
-        let claude_eight =
-            extract_html(&format!("<main>{}</main>", claude_eq.repeat(8)), None).unwrap();
-        assert!(
-            start.elapsed().as_millis() < 200,
-            "took {:?}",
-            start.elapsed()
+        let claude_eight = super::super::assert_linear_budget(
+            "nested 12 mjx-munderover x8",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || extract_html(&format!("<main>{}</main>", claude_eq.repeat(8)), None).unwrap(),
         );
         assert!(
             claude_eight.markdown.len() < 1024,
@@ -3506,13 +3501,13 @@ mod tests {
 
         // Adversarial repeated `!![` without closing delimiters runs in linear time.
         let adversarial = format!("{}end", "!![(".repeat(5_000));
-        let start = std::time::Instant::now();
-        assert_eq!(separate_bang_before_image(&adversarial), adversarial);
-        assert!(
-            start.elapsed().as_millis() < 200,
-            "took {:?}",
-            start.elapsed()
+        let separated = super::super::assert_linear_budget(
+            "adversarial repeated !!([",
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(3),
+            || separate_bang_before_image(&adversarial),
         );
+        assert_eq!(separated, adversarial);
     }
 
     #[test]

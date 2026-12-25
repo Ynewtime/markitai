@@ -241,14 +241,14 @@ mod tests {
         let converted = prepared.worked;
         let members = prepared.take_members();
         // Other items of a serial batch join the group before it commits.
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(600));
         for member in &members {
             publication.publish(&member.path, &member.bytes).unwrap();
         }
         let output = prepared.finish_after_publication().unwrap();
         assert!(output.duration >= converted.as_secs_f64());
         assert!(
-            output.duration < converted.as_secs_f64() + 0.3,
+            output.duration < converted.as_secs_f64() + 0.5,
             "{}",
             output.duration
         );

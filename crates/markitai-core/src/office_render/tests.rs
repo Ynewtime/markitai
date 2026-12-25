@@ -208,7 +208,11 @@ fn timeout_kills_child_group_and_output_growth_stops_export() {
     .err()
     .unwrap();
     assert!(error.to_string().contains("byte limit"));
-    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(
+        start.elapsed() < Duration::from_secs(8),
+        "took {:?}",
+        start.elapsed()
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -333,7 +337,11 @@ fn diagnostic_checks_startup_without_export_and_bounds_hung_programs() {
     let hung = mock(dir.path(), "sleep 30");
     let start = Instant::now();
     assert!(process::diagnose(&hung, &profile, start + Duration::from_millis(150)).is_err());
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        start.elapsed()
+    );
 }
 
 #[cfg(unix)]

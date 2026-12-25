@@ -213,16 +213,18 @@ class StageTests(unittest.TestCase):
 class ArchiveKeyTests(unittest.TestCase):
     """The cache key of the CLI archive: the files it is built from, and no others."""
     INSIDE = [".gitattributes", "Cargo.lock", "Cargo.toml", "LICENSE", "NOTICE", "README.md", "llms.txt",
-              "crates/markitai-core/src/lib.rs", "crates/markitai-cli/src/server/web/dist/app.js.gz",
+              "crates/markitai-core/src/lib.rs", "crates/markitai-core/tests/fixtures/config_defaults.json",
+              "crates/markitai-cli/src/server/web/dist/app.js.gz", "crates/markitai-vision/src/lib.rs",
               "docs/cli.md", "docs/schema/document-v1.schema.json", "licenses/pricing/provenance.json",
-              "scripts/release_build.py", "scripts/release_container.sh", "tests/support/bounded_read.rs",
-              "vendor/lopdf/src/lib.rs"]
+              "scripts/release_build.py", "scripts/release_container.sh", "vendor/lopdf/src/lib.rs"]
     OUTSIDE = [".github/workflows/release.yml", "AGENTS.md", "CHANGELOG.md", "Cargo.lock.orig",
-               "bindings/python/pyproject.toml", "desktop/icon.png", "desktop/native/app.json",
+               "bindings/python/pyproject.toml", "crates/markitai-core/tests/pdf_structural_gate.rs",
+               "crates/markitai-cli/tests/workflows.rs", "crates/markitai-vision/tests/vision.rs",
+               "desktop/icon.png", "desktop/native/app.json",
                "desktop/native/core/mw_lifecycle.c", "docs/ci.md",
                "docs/desktop-web.md", "docs/development.md", "docs/schema.md", "scripts/desktop_web_build.py",
                "scripts/desktop_web_install.py", "scripts/install/setup.sh", "scripts/test_release_build.py",
-               "docs/package.json"]
+               "tests/support/bounded_read.rs", "docs/package.json"]
 
     @staticmethod
     def listing(blobs):
@@ -256,9 +258,13 @@ class ArchiveKeyTests(unittest.TestCase):
         included = re.compile(r'include(?:_str|_bytes)?!\(\s*(concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*)?"([^"]+)"')
         outside = set()
         for source in sorted((ROOT / "crates").rglob("*.rs")):
-            if "node_modules" in source.parts:
+            relative_source = source.relative_to(ROOT).as_posix()
+            if ("node_modules" in source.parts or "/tests/" in relative_source
+                    or source.name == "tests.rs" or source.name.endswith("_tests.rs")):
                 continue
-            for from_manifest, target in included.findall(source.read_text(encoding="utf-8")):
+            # Release CLI builds never compile `#[cfg(test)]` blocks.
+            production = source.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+            for from_manifest, target in included.findall(production):
                 base = source.parent
                 if from_manifest:
                     base = next(parent for parent in source.parents if (parent / "Cargo.toml").is_file())
@@ -275,7 +281,11 @@ class ArchiveKeyTests(unittest.TestCase):
     def test_the_workflow_keeps_the_archive_under_that_key(self):
         workflow = (ROOT / ".github/workflows/desktop-web.yml").read_text(encoding="utf-8")
         self.assertIn("sources=$(python scripts/desktop_web_build.py archive-key)\n", workflow)
-        self.assertIn('echo "key=desktop-web-cli-$TARGET-$RUSTUP_TOOLCHAIN-$sources" >> "$GITHUB_OUTPUT"', workflow)
+        self.assertIn('echo "key=desktop-web-cli-fast-v1-$TARGET-$RUSTUP_TOOLCHAIN-$sources" >> "$GITHUB_OUTPUT"', workflow)
+        self.assertIn("CARGO_PROFILE_RELEASE_LTO: 'off'", workflow)
+        self.assertIn("CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'", workflow)
+        self.assertIn("-e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS", workflow)
+        self.assertIn('prefix="desktop-web-cargo-v1-$TARGET-rust$RUSTUP_TOOLCHAIN"', workflow)
         self.assertNotIn("ls-tree", workflow)
         self.assertNotIn("setup-go", workflow)
         self.assertRegex(archive_key(), "^[0-9a-f]{16}$")

@@ -39,6 +39,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -776,6 +777,12 @@ def smoke_sdist(sdist, python):
         environment = build_environment()
         # Built outside the checkout, so only what the sdist carries is used.
         environment["CARGO_TARGET_DIR"] = str(work / "target")
+        # This wheel is thrown away immediately after smoke_wheel; disable fat LTO so
+        # sdist self-containment verification stays fast without touching published builds.
+        environment["CARGO_PROFILE_RELEASE_LTO"] = "off"
+        environment["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
+        if sys.platform == "darwin" and platform.machine() == "arm64":
+            apply_target_flags(environment, "aarch64-apple-darwin")
         run([python, "-m", "pip", "wheel", "--no-deps", "--no-binary", "markitai", "--wheel-dir", work / "wheels",
              sdist], cwd=work, env=environment)
         built = list((work / "wheels").glob("markitai-*.whl"))

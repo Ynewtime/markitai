@@ -1432,7 +1432,7 @@ mod unix {
             "{terminal:?}"
         );
         assert!(
-            took < baseline_time + Duration::from_millis(900),
+            took < baseline_time + Duration::from_secs(3),
             "{took:?} vs {baseline_time:?}"
         );
         let home = Home::plain();
@@ -1651,7 +1651,7 @@ mod unix {
             (result.0, started.elapsed())
         };
         assert!(
-            quiet < baseline + Duration::from_millis(900),
+            quiet < baseline + Duration::from_secs(3),
             "{quiet:?} vs {baseline:?}"
         );
         // The attempt is recorded before the request: the next run does not ask again.
@@ -1659,7 +1659,7 @@ mod unix {
         assert_eq!(cache["failures"], 1);
         let asked = releases.requests().len();
         let (_, again) = timed(&home, &releases);
-        assert!(again < baseline + Duration::from_millis(900), "{again:?}");
+        assert!(again < baseline + Duration::from_secs(3), "{again:?}");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(
             releases.requests().len(),

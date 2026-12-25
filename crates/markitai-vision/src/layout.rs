@@ -3,16 +3,12 @@
 //! reading missed or garbled so that `vision` can read them again, mending
 //! zeros read as look-alike letters, keeping the indentation of code,
 //! closing up letter-spaced text and splitting table rows into cells.
-// Off macOS the portable engine uses the turned pages, zeros, code and
-// joining steps; the readings again of table cells serve Vision.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
-
 use super::{Line, cjk};
 
 /// Which way a page's text runs, from the corners the recognizer gives
 /// each line (its top-left to top-right edge).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Turn {
+pub enum Turn {
     /// Left to right.
     Upright,
     /// Top to bottom: the page was turned a quarter clockwise.
@@ -23,11 +19,10 @@ pub(super) enum Turn {
     Counter,
 }
 
-#[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
 impl Turn {
     /// The 180-degree opposite of this orientation (`Upright <-> Half`,
     /// `Clockwise <-> Counter`).
-    pub(super) fn opposite(self) -> Self {
+    pub fn opposite(self) -> Self {
         match self {
             Turn::Upright => Turn::Half,
             Turn::Half => Turn::Upright,
@@ -42,7 +37,7 @@ const MIN_VOTE: usize = 3;
 /// The share of the voting letters that must run one way to turn the page.
 const TURNED: usize = 3; // in four
 
-pub(super) fn turn_of([dx, dy]: [f32; 2]) -> Option<Turn> {
+pub fn turn_of([dx, dy]: [f32; 2]) -> Option<Turn> {
     if !dx.is_finite() || !dy.is_finite() || dx == 0.0 && dy == 0.0 {
         return None;
     }
@@ -58,7 +53,7 @@ pub(super) fn turn_of([dx, dy]: [f32; 2]) -> Option<Turn> {
 /// The way most of the text runs, by letters. A page is turned only when
 /// three quarters of its letters run the same other way: a sideways label
 /// on an upright page stays where it is.
-pub(super) fn orientation(lines: &[Line]) -> Turn {
+pub fn orientation<M>(lines: &[Line<M>]) -> Turn {
     let mut votes = [0usize; 4];
     for line in lines {
         let letters = line.text.chars().filter(|c| !c.is_whitespace()).count();
@@ -77,7 +72,7 @@ pub(super) fn orientation(lines: &[Line]) -> Turn {
 
 /// Turn the lines of a `width` by `height` page upright, rectangles
 /// included, and return the upright page's size.
-pub(super) fn upright(lines: &mut [Line], turn: Turn, width: u32, height: u32) -> (u32, u32) {
+pub fn upright<M>(lines: &mut [Line<M>], turn: Turn, width: u32, height: u32) -> (u32, u32) {
     if turn == Turn::Upright {
         return (width, height);
     }
@@ -147,7 +142,7 @@ fn token_end(character: char) -> bool {
 /// with at least two digits, a run of letters that look like a zero
 /// (`O`, `o`, `ø`) between two digits is read as zeros (`2ø26` is 2026).
 /// Letters in words, and at the ends of numbers, are kept.
-pub(super) fn digits(text: &str) -> Option<String> {
+pub fn digits(text: &str) -> Option<String> {
     let characters: Vec<char> = text.chars().collect();
     let mut mended = characters.clone();
     let mut changed = false;
@@ -189,7 +184,7 @@ pub(super) fn digits(text: &str) -> Option<String> {
 
 /// A region of the page to read again, enlarged, and what to do with it.
 #[derive(Debug, PartialEq)]
-pub(super) struct Reread {
+pub struct Reread {
     /// Pixel rectangle `[left, top, right, bottom]` of the original page.
     pub region: [f32; 4],
     /// The region's left edge with the row's previous cell included, whose
@@ -226,7 +221,7 @@ impl Reread {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Target {
+pub enum Target {
     /// A table cell the reading missed: what the region reads inside this
     /// column span and row band becomes a new line.
     Cell {
@@ -242,7 +237,7 @@ pub(super) enum Target {
 }
 
 /// Regions read again per image, at most; each is read at up to two sizes.
-pub(super) const MAX_REREADS: usize = 12;
+pub const MAX_REREADS: usize = 12;
 /// Cells of a table row are this many of their heights apart, at least.
 const GUTTER: f32 = 1.0;
 /// A column whose cells hold more characters than this (by median) is text,
@@ -291,7 +286,7 @@ fn median(mut values: Vec<f32>) -> f32 {
 
 /// What a reading's tables and numbers need.
 #[derive(Debug, Default)]
-pub(super) struct Found {
+pub struct Found {
     /// Regions to read again.
     pub rereads: Vec<Reread>,
     /// Lines that are a cell of a column of numbers holding only a Cyrillic
@@ -303,7 +298,7 @@ pub(super) struct Found {
 /// whose numbers hold letters of other alphabets (`1,200,00łł`), then cells
 /// missing from the rows of a table; at most [`MAX_REREADS`]. In a Latin
 /// reading, cells of numbers read as a Cyrillic look-alike are digits.
-pub(super) fn rereads(lines: &[Line], width: u32, height: u32, latin: bool) -> Found {
+pub fn rereads(lines: &[Line], width: u32, height: u32, latin: bool) -> Found {
     let mut mends = Vec::new();
     if latin {
         for (index, line) in lines.iter().enumerate() {
@@ -549,7 +544,7 @@ fn digit_like(text: &str) -> Option<char> {
 /// long for the column, hold no letter or digit (a rule read as `|`), or,
 /// in a reading of Latin script (`latin`), hold letters of other alphabets;
 /// a Cyrillic look-alike of a digit in a `numeric` column is that digit.
-pub(super) fn cell(
+pub fn cell(
     found: Vec<Line>,
     span: [f32; 2],
     band: [f32; 2],
@@ -613,7 +608,7 @@ pub(super) fn cell(
 /// The text of a garbled line as a second `reading` mends it: the same
 /// tokens, each garbled one replaced by digits and number marks that keep
 /// its clean beginning and end and are no longer than it.
-pub(super) fn mend(original: &str, reading: &str) -> Option<String> {
+pub fn mend(original: &str, reading: &str) -> Option<String> {
     let before: Vec<&str> = original.split_whitespace().collect();
     let after: Vec<&str> = reading.split_whitespace().collect();
     if before.len() != after.len() || before == after {
@@ -650,7 +645,7 @@ pub(super) fn mend(original: &str, reading: &str) -> Option<String> {
 
 /// Code drawn in a fixed-pitch font: its rows, their pitch and left edge.
 #[derive(Debug, PartialEq)]
-pub(super) struct Code {
+pub struct Code {
     /// The block's rows (as `rows` passes them) that are code: `start..end`.
     pub rows: std::ops::Range<usize>,
     /// Pixels per character.
@@ -682,7 +677,7 @@ fn codelike(text: &str) -> bool {
 /// rows holding code punctuation (brackets, `=`, `;`, or ending in `:`).
 /// Text in proportional fonts, receipts and tables, whose rows all start at
 /// the same edge, are not code.
-pub(super) fn code(lines: &[Line], rows: &[std::ops::Range<usize>]) -> Option<Code> {
+pub fn code<M>(lines: &[Line<M>], rows: &[std::ops::Range<usize>]) -> Option<Code> {
     let pitch_of = |row: &std::ops::Range<usize>| -> Option<f32> {
         if row.len() != 1 {
             return None;
@@ -748,7 +743,7 @@ pub(super) fn code(lines: &[Line], rows: &[std::ops::Range<usize>]) -> Option<Co
 }
 
 /// The indentation, in characters, of a code line starting at `left`.
-pub(super) fn indent(code: &Code, left: f32) -> usize {
+pub fn indent(code: &Code, left: f32) -> usize {
     const MAX_INDENT: f32 = 80.0;
     ((left - code.left) / code.pitch)
         .round()
@@ -759,12 +754,12 @@ pub(super) fn indent(code: &Code, left: f32) -> usize {
 /// Japanese letter and a Latin one is a space. Measured on 201 rendered
 /// Chinese images: such gaps are 0.02 to 0.12 line heights where the text has
 /// no space and 0.09 to 0.51 (a twentieth below 0.2) where it has one.
-pub(super) const SPACE: f32 = 0.22;
+pub const SPACE: f32 = 0.22;
 
 /// Positions `n` where `characters[n]` and `characters[n + 1]` are a Chinese
 /// or Japanese letter and a Latin letter or digit, in either order, with no
 /// space between them.
-pub(super) fn junctions(characters: &[char]) -> Vec<usize> {
+pub fn junctions(characters: &[char]) -> Vec<usize> {
     let wide = |c: char| cjk::han(c) || cjk::kana(c);
     let narrow = |c: char| c.is_ascii_alphanumeric();
     (0..characters.len().saturating_sub(1))
@@ -778,7 +773,7 @@ pub(super) fn junctions(characters: &[char]) -> Vec<usize> {
 /// Whether a line of `characters` may want a space the recognizer left out:
 /// a Chinese or Japanese letter meets a Latin letter or digit, or the line
 /// has two pairs of digits, or of Chinese letters, read together.
-pub(super) fn may_space(characters: &[char]) -> bool {
+pub fn may_space(characters: &[char]) -> bool {
     !junctions(characters).is_empty()
         || digit_pairs(characters).len() >= 2
         || han_pairs(characters).len() >= 2
@@ -786,7 +781,7 @@ pub(super) fn may_space(characters: &[char]) -> bool {
 
 /// Positions `n` where `characters[n]` and `characters[n + 1]` are digits
 /// with no space between them.
-pub(super) fn digit_pairs(characters: &[char]) -> Vec<usize> {
+pub fn digit_pairs(characters: &[char]) -> Vec<usize> {
     (0..characters.len().saturating_sub(1))
         .filter(|&n| characters[n].is_ascii_digit() && characters[n + 1].is_ascii_digit())
         .collect()
@@ -794,7 +789,7 @@ pub(super) fn digit_pairs(characters: &[char]) -> Vec<usize> {
 
 /// Positions `n` where `characters[n]` and `characters[n + 1]` are Chinese
 /// letters with no space between them.
-pub(super) fn han_pairs(characters: &[char]) -> Vec<usize> {
+pub fn han_pairs(characters: &[char]) -> Vec<usize> {
     (0..characters.len().saturating_sub(1))
         .filter(|&n| cjk::han(characters[n]) && cjk::han(characters[n + 1]))
         .collect()
@@ -825,7 +820,7 @@ fn pixel_area(image: &image::RgbImage, area: [f32; 4]) -> Option<[u32; 4]> {
 
 /// The background gray of a line's pixel rectangle `area`: its median gray,
 /// which on a page of text is the paper (or, in dark mode, the dark ground).
-pub(super) fn background(image: &image::RgbImage, area: [f32; 4]) -> Option<i16> {
+pub fn background(image: &image::RgbImage, area: [f32; 4]) -> Option<i16> {
     let [left, top, right, bottom] = pixel_area(image, area)?;
     let mut counts = [0usize; 256];
     for x in (left..right).step_by(3) {
@@ -847,12 +842,7 @@ pub(super) fn background(image: &image::RgbImage, area: [f32; 4]) -> Option<i16>
 /// and `x[1]` on a line spanning the pixel rows `band`, on a `background`
 /// gray: the widest run of columns between them without ink (a pixel whose
 /// gray is this far from the background) is at least [`SPACE`] line heights.
-pub(super) fn spaced(
-    image: &image::RgbImage,
-    band: [f32; 2],
-    x: [f32; 2],
-    background: i16,
-) -> bool {
+pub fn spaced(image: &image::RgbImage, band: [f32; 2], x: [f32; 2], background: i16) -> bool {
     const INK: i16 = 80;
     let Some([left, top, right, bottom]) = pixel_area(image, [x[0], band[0], x[1], band[1]]) else {
         return false;
@@ -904,7 +894,7 @@ const DIGIT_SPACE: f32 = 1.35;
 /// of ink that runs on (a space blurred over), or with ink between them (a
 /// point the recognizer dropped), and lines with fewer than two measured
 /// pairs of whole runs, stay as read.
-pub(super) fn digit_spaces(
+pub fn digit_spaces(
     image: &image::RgbImage,
     background: i16,
     characters: &[char],
@@ -1089,7 +1079,7 @@ const HAN_WIDE: f32 = 1.05;
 /// between the centres of the line's measured pairs' ink. Lines with fewer
 /// than two measured pairs, as a header of one-letter words, and lines under
 /// [`HAN_MIN_HEIGHT`], stay as read.
-pub(super) fn han_spaces(
+pub fn han_spaces(
     image: &image::RgbImage,
     background: i16,
     characters: &[char],
@@ -1250,7 +1240,7 @@ const LONE_DIGIT: f32 = 0.6;
 /// letters side by side to measure, and a pair without ink of its own, have
 /// a space where the widest ink-free run between them is [`SPACE`] line
 /// heights ([`spaced`]).
-pub(super) fn junction_spaces(
+pub fn junction_spaces(
     image: &image::RgbImage,
     background: i16,
     characters: &[char],
@@ -1324,7 +1314,7 @@ pub(super) fn junction_spaces(
 /// Whether two lines side by side on a row are written without a space: a
 /// Chinese or Japanese letter or full-width punctuation meets the other line
 /// with less than a sixth of a line height between their rectangles.
-pub(super) fn touching(left: &Line, right: &Line) -> bool {
+pub fn touching<M>(left: &Line<M>, right: &Line<M>) -> bool {
     const TOUCH: f32 = 0.15;
     let wide = |c: Option<char>| {
         c.is_some_and(|c| {
@@ -1350,7 +1340,7 @@ const MIN_SPACED: usize = 4;
 /// single space, between characters that are not Latin letters or digits;
 /// its single units hold a letter, or it is a decimal number (`3 . 5 0`).
 /// A row of digits alone (`1 2 3 4 5`, a scale) is kept.
-pub(super) fn closed_up(text: &str) -> Option<String> {
+pub fn closed_up(text: &str) -> Option<String> {
     let characters: Vec<char> = text.chars().collect();
     let alnum = |i: usize| characters.get(i).is_some_and(char::is_ascii_alphanumeric);
     let mut out = String::with_capacity(text.len());
@@ -1406,7 +1396,7 @@ fn rule(character: char) -> bool {
 /// A row's text as table cells: split at the vertical rules the recognizer
 /// read (`|`) and at wide gaps (two spaces or more), without the empty
 /// cells of rules at either end. Also whether a rule divided it.
-pub(super) fn table_cells(text: &str) -> (Vec<String>, bool) {
+pub fn table_cells(text: &str) -> (Vec<String>, bool) {
     let ruled = text.contains(rule);
     let mut cells: Vec<String> = text
         .split(rule)
@@ -1431,7 +1421,7 @@ pub(super) fn table_cells(text: &str) -> (Vec<String>, bool) {
 /// `3 . 5 0`) without them. Numbers a space apart, each of two characters
 /// or more from its first figure to its last (`6.20 6,273.11`, the cells of
 /// two columns read as one line), keep their spaces.
-pub(super) fn number_cell(cell: &str) -> Option<String> {
+pub fn number_cell(cell: &str) -> Option<String> {
     let squeezed: String = cell.split_whitespace().collect();
     let whole = |piece: &str| {
         let figures = piece.trim_start_matches(['-', '+', '$', '€', '£', '¥', '(']);
@@ -1540,7 +1530,7 @@ mod tests {
             Turn::Upright
         );
         assert_eq!(orientation(&[turned([0.0, 0.0])]), Turn::Upright);
-        assert_eq!(orientation(&[]), Turn::Upright);
+        assert_eq!(orientation::<()>(&[]), Turn::Upright);
     }
 
     #[test]

@@ -235,7 +235,7 @@ class CheckQuick(unittest.TestCase):
 
     def test_nextest_builds_the_tested_crates_and_runs_the_chosen_crates(self):
         skip = {"MARKITAI_CHECK_SKIP": "vision"}
-        tested = ["-p", "markitai-core", "-p", "markitai-cli", "-p", "markitai-ffi"]
+        tested = ["-p", "markitai-vision", "-p", "markitai-core", "-p", "markitai-cli", "-p", "markitai-ffi"]
         self.assertEqual(test_command(None, True, skip),
                          ["cargo", "nextest", "run", *tested, "--locked", "--no-fail-fast", "--", "--skip", "vision"])
         self.assertEqual(test_command(["markitai-cli", "markitai-ffi"], True, {}),

@@ -14,7 +14,7 @@ use std::time::Instant;
 /// The environment variable that turns the trace on.
 const VARIABLE: &str = "MARKITAI_OCR_TRACE";
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var(VARIABLE).is_ok_and(|value| {
@@ -31,23 +31,22 @@ thread_local! {
 /// Name the page this thread works on in its trace lines. The page number
 /// also orders the turns of the portable engine's detections (an earlier
 /// page goes first).
-pub(crate) fn set_page(number: usize) {
+pub fn set_page(number: usize) {
     PAGE.with(|page| page.set(Some(number)));
 }
 
 /// Forget the page this thread worked on: it goes on to other work.
-pub(crate) fn clear_page() {
+pub fn clear_page() {
     PAGE.with(|page| page.set(None));
 }
 
 /// The page this thread works on, if a PDF page.
-#[cfg_attr(not(feature = "portable-ocr"), allow(dead_code))]
-pub(crate) fn page() -> Option<usize> {
+pub fn page() -> Option<usize> {
     PAGE.with(Cell::get)
 }
 
 /// Write one trace line (when tracing), tagged with the thread's page.
-pub(crate) fn line(text: Arguments<'_>) {
+pub fn line(text: Arguments<'_>) {
     if enabled() {
         let page = PAGE
             .with(Cell::get)
@@ -59,15 +58,15 @@ pub(crate) fn line(text: Arguments<'_>) {
 }
 
 /// Milliseconds between calls to [`Lap::ms`]; inert (zero) when not tracing.
-pub(crate) struct Lap(Option<Instant>);
+pub struct Lap(Option<Instant>);
 
 impl Lap {
-    pub(crate) fn start() -> Lap {
+    pub fn start() -> Lap {
         Lap(enabled().then(Instant::now))
     }
 
     /// Milliseconds since the start or the previous call.
-    pub(crate) fn ms(&mut self) -> f64 {
+    pub fn ms(&mut self) -> f64 {
         let Some(last) = self.0.as_mut() else {
             return 0.0;
         };

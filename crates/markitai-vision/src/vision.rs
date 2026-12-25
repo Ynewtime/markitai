@@ -808,7 +808,9 @@ mod tests {
     /// goes on reading: the limit tells a slow request from one that is stuck.
     #[test]
     fn cancelling_a_running_vision_request_returns_and_vision_goes_on() {
-        let page = crate::ocr::tests::system_font_lines("Helvetica", &["Read this line"], 48);
+        let page = image::load_from_memory(include_bytes!("fixtures/english.png"))
+            .unwrap()
+            .into_rgb8();
         let image = pixels::prepare_rgb(page).unwrap();
         system_frameworks::open(Framework::Vision).unwrap();
         autoreleasepool(|_| {
@@ -837,7 +839,7 @@ mod tests {
             let reading = request(&languages);
             perform(&handler(&image), &reading).unwrap();
             let (lines, _) = observed(&reading, (image.width, image.height)).unwrap();
-            assert_eq!(lines[0].text, "Read this line");
+            assert_eq!(lines[0].text, "MARKITAI OCR");
         });
     }
 }
