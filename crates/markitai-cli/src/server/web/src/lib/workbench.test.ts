@@ -196,13 +196,53 @@ test("code is highlighted by language family without reparsing it as HTML", () =
     mdRuns.filter(([cls]) => cls === "t").map(([, text]) => text),
     ["[docs](https://example.test/Foo_(bar))", "[inner](https://x.test)"],
   );
-  const started = performance.now();
-  const brackets = tokenize("[".repeat(48_000), LANGS.markdown ?? []);
-  const unclosedLinks = tokenize("[a](".repeat(12_000), LANGS.markdown ?? []);
-  const elapsed = performance.now() - started;
-  assert.equal(brackets.map(([, text]) => text).join(""), "[".repeat(48_000));
-  assert.equal(unclosedLinks.map(([, text]) => text).join(""), "[a](".repeat(12_000));
-  assert.ok(elapsed < 100, `expected linear Markdown highlight (<100ms), took ${elapsed.toFixed(1)}ms`);
+  const mdRules = LANGS.markdown ?? [];
+  const bracketsN = "[".repeat(24_000);
+  const unclosedN = "[a](".repeat(6_000);
+  const brackets2N = "[".repeat(48_000);
+  const unclosed2N = "[a](".repeat(12_000);
+  const measureAdversarial = (brackets: string, unclosed: string) => {
+    const started = performance.now();
+    const bRuns = tokenize(brackets, mdRules);
+    const uRuns = tokenize(unclosed, mdRules);
+    return { elapsed: performance.now() - started, bRuns, uRuns };
+  };
+  // Warm up the JS JIT and regex engine before timing linear scaling.
+  measureAdversarial("[".repeat(4_000), "[a](".repeat(1_000));
+  measureAdversarial(bracketsN, unclosedN);
+  // Check 5 interleaved ABBA pairs so CI jitter cancels while O(N^2) backtracking (~4x) fails cleanly.
+  const floorMs = 10;
+  const pairedRatios: number[] = [];
+  const samples2N: number[] = [];
+  let last2N: { elapsed: number; bRuns: [string, string][]; uRuns: [string, string][] } | null = null;
+  for (let i = 0; i < 5; i++) {
+    let tn: number;
+    let res2N: { elapsed: number; bRuns: [string, string][]; uRuns: [string, string][] };
+    if (i % 2 === 0) {
+      tn = measureAdversarial(bracketsN, unclosedN).elapsed;
+      res2N = measureAdversarial(brackets2N, unclosed2N);
+    } else {
+      res2N = measureAdversarial(brackets2N, unclosed2N);
+      tn = measureAdversarial(bracketsN, unclosedN).elapsed;
+    }
+    last2N = res2N;
+    samples2N.push(res2N.elapsed);
+    pairedRatios.push(res2N.elapsed / Math.max(tn, floorMs));
+  }
+  assert.equal(last2N!.bRuns.map(([, text]) => text).join(""), brackets2N);
+  assert.equal(last2N!.uRuns.map(([, text]) => text).join(""), unclosed2N);
+  pairedRatios.sort((a, b) => a - b);
+  samples2N.sort((a, b) => a - b);
+  const medianRatio = pairedRatios[2] ?? 0;
+  const median2N = samples2N[2] ?? 0;
+  assert.ok(
+    medianRatio <= 3.3,
+    `expected linear Markdown highlight scaling (<=3.3x), got median ${medianRatio.toFixed(2)}x (2N median ${median2N.toFixed(1)}ms)`,
+  );
+  assert.ok(
+    median2N < 500,
+    `expected bounded Markdown highlight (<500ms median at 2N), took ${median2N.toFixed(1)}ms`,
+  );
 });
 
 test("views and the list selection are real addresses", () => {

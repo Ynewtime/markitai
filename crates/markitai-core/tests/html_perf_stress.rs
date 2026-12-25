@@ -170,43 +170,34 @@ fn extract_with_deadline(
     }
 }
 
-/// Measure median wall-clock duration across 3 bounded trials after 1 warmup,
-/// checking the output-byte cap on every run.
-fn measure_median_3(
+/// Run `extract_html` on a single input, verifying the output-byte cap and
+/// hard worker-thread deadline.
+fn run_bounded_trial(
     label: &str,
     html: &str,
     url: Option<&str>,
     max_output_bytes: usize,
     deadline: Duration,
 ) -> (Document, Duration) {
-    // Check output cap immediately on warmup before running repeated trials.
-    let (doc, _) = extract_with_deadline(label, html.to_owned(), url, deadline);
+    let (doc, elapsed) = extract_with_deadline(label, html.to_owned(), url, deadline);
     assert!(
         doc.markdown.len() <= max_output_bytes,
         "output byte cap exceeded on {label}: {} bytes > cap {max_output_bytes} bytes (input {} bytes)",
         doc.markdown.len(),
         html.len()
     );
-
-    let mut samples = Vec::with_capacity(3);
-    let mut last_doc = doc;
-    for _ in 0..3 {
-        let (trial_doc, elapsed) = extract_with_deadline(label, html.to_owned(), url, deadline);
-        assert!(
-            trial_doc.markdown.len() <= max_output_bytes,
-            "output byte cap exceeded on {label}: {} bytes > cap {max_output_bytes} bytes",
-            trial_doc.markdown.len()
-        );
-        samples.push(elapsed);
-        last_doc = trial_doc;
-    }
-    samples.sort();
-    (last_doc, samples[1])
+    (doc, elapsed)
 }
 
 /// Assert that doubling input size from `N` to `2N` stays within a linear
 /// growth ceiling, obeys explicit output-byte caps on both sizes, and finishes
 /// inside per-trial worker deadlines.
+///
+/// Uses a warmup `(N, 2N)` pair followed by 5 interleaved ABBA pairs
+/// `(N, 2N), (2N, N), (N, 2N), (2N, N), (N, 2N)` and checks the median of
+/// per-pair `t_2n / t_n` ratios. Interleaving cancels monotonic or stepped CPU
+/// contention under parallel `cargo nextest` runs while remaining sensitive to
+/// genuine `O(N^2)` (~4x) regressions on every pair.
 fn assert_linear_scaling(
     label: &str,
     html_n: &str,
@@ -215,29 +206,40 @@ fn assert_linear_scaling(
     max_output_bytes: usize,
     deadline: Duration,
 ) {
-    let (_, t_n) = measure_median_3(
-        &format!("{label}-N"),
-        html_n,
-        url,
-        max_output_bytes,
-        deadline,
-    );
-    let (_, t_2n) = measure_median_3(
-        &format!("{label}-2N"),
-        html_2n,
-        url,
-        max_output_bytes,
-        deadline,
-    );
+    let label_n = format!("{label}-N");
+    let label_2n = format!("{label}-2N");
+
+    // Warm up allocator/caches and enforce output caps before timed pairs.
+    let _ = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
+    let _ = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
 
     // A modest 8 ms denominator floor absorbs sub-millisecond OS scheduler
     // jitter when bounded O(1)/O(N) fast paths finish in <2 ms, while reliably
     // flagging O(N^2) (~4x) and exponential blowups.
     let floor = Duration::from_millis(8);
-    let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
+    let mut pairs = Vec::with_capacity(5);
+    let mut ratios = Vec::with_capacity(5);
+
+    for pair_idx in 0..5 {
+        let (t_n, t_2n) = if pair_idx % 2 == 0 {
+            let (_, t_n) = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
+            let (_, t_2n) = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
+            (t_n, t_2n)
+        } else {
+            let (_, t_2n) = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
+            let (_, t_n) = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
+            (t_n, t_2n)
+        };
+        let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
+        pairs.push((t_n, t_2n, ratio));
+        ratios.push(ratio);
+    }
+
+    ratios.sort_by(f64::total_cmp);
+    let median_ratio = ratios[ratios.len() / 2];
     assert!(
-        ratio <= 3.3,
-        "super-linear growth on {label}: N ({} B) took {t_n:?}, 2N ({} B) took {t_2n:?} (ratio {ratio:.2}x > 3.30x)",
+        median_ratio <= 3.3,
+        "super-linear growth on {label}: N ({} B), 2N ({} B), median paired ratio {median_ratio:.2}x > 3.30x (pairs: {pairs:?})",
         html_n.len(),
         html_2n.len()
     );
