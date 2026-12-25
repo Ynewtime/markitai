@@ -6,7 +6,7 @@
 //! Deterministic fixture payloads are locked by SHA-256 digests so silent test
 //! generator drift is caught immediately.
 
-use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
 use base64::Engine as _;
 use iwork::pb::{Field, Message, Value};
 use iwork::table::CellValue;
@@ -1070,9 +1070,8 @@ fn extract_with_deadline(
 }
 
 /// Mirror `html_perf_stress.rs`'s zero-flake ABBA protocol:
-/// warmup `(N, 2N)` + 5 interleaved ABBA pairs measured with per-thread CPU
-/// time, a platform-aware denominator floor, and median paired ratio ceiling
-/// `<= 3.3x`.
+/// warmup `(N, 2N)` + `SCALING_ABBA_PAIRS` (7) interleaved ABBA pairs measured
+/// with per-thread CPU time and validated via [`assert_linear_cpu_ratios`].
 fn assert_linear_scaling_abba(
     label: &str,
     ext: &str,
@@ -1094,8 +1093,8 @@ fn assert_linear_scaling_abba(
     let _ = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
     let _ = extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
 
-    let mut samples = Vec::with_capacity(5);
-    for pair_idx in 0..5 {
+    let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
+    for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
             let (_, t_n) =
                 extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);

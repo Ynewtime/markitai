@@ -132,10 +132,38 @@ fn numbered_table_caption(text: &str) -> bool {
         return false;
     };
     rest.split_whitespace().next().is_some_and(|token| {
-        token
+        if token
             .trim_matches(|c: char| !c.is_ascii_digit())
             .parse::<u32>()
             .is_ok()
+        {
+            return true;
+        }
+        // markitai: also recognize IEEE/academic Roman-numeral table captions
+        // (`TABLE I`, `TABLE II`, ...) so stacked tables split cleanly.
+        let roman = token.trim_matches(|c: char| !c.is_ascii_alphabetic());
+        matches!(
+            roman,
+            "i" | "ii"
+                | "iii"
+                | "iv"
+                | "v"
+                | "vi"
+                | "vii"
+                | "viii"
+                | "ix"
+                | "x"
+                | "xi"
+                | "xii"
+                | "xiii"
+                | "xiv"
+                | "xv"
+                | "xvi"
+                | "xvii"
+                | "xviii"
+                | "xix"
+                | "xx"
+        )
     })
 }
 
@@ -567,6 +595,859 @@ fn build_text_anchor_table(
     ))
 }
 
+/// markitai: collapse double horizontal rules (e.g. LaTeX `\hline\hline` or
+/// APA double top/bottom rules 2–4.5pt apart with no text baseline between
+/// them) into a single logical rule level so booktabs rule-count and spacing
+/// heuristics see the true structural rules.
+fn collapse_double_rules(
+    rules: &[HorizontalRule],
+    items: &[TextItem],
+    page: u32,
+) -> Vec<HorizontalRule> {
+    if rules.len() < 2 {
+        return rules.to_vec();
+    }
+    let mut collapsed: Vec<HorizontalRule> = Vec::with_capacity(rules.len());
+    let mut i = 0;
+    while i < rules.len() {
+        let current = rules[i];
+        if i + 1 < rules.len() {
+            let next = rules[i + 1];
+            let gap = (current.0 - next.0).abs();
+            let same_span = (current.1 - next.1).abs() <= RULE_SPAN_TOLERANCE
+                && (current.2 - next.2).abs() <= RULE_SPAN_TOLERANCE;
+            if gap <= 4.5 && same_span {
+                let y_lo = current.0.min(next.0);
+                let y_hi = current.0.max(next.0);
+                let x_lo = current.1.min(next.1) - RULE_JOIN_GAP;
+                let x_hi = current.2.max(next.2) + RULE_JOIN_GAP;
+                let has_text_between = items.iter().any(|item| {
+                    item.page == page
+                        && crate::extractor::is_text_layout_item(item)
+                        && !item.text.trim().is_empty()
+                        && item.y > y_lo + 0.5
+                        && item.y < y_hi - 0.5
+                        && item.x + item.width.max(0.0) >= x_lo
+                        && item.x <= x_hi
+                });
+                if !has_text_between {
+                    // Preserve outer boundary y for top/bottom pairs so no
+                    // table text near the rule is clipped.
+                    let chosen_y = if collapsed.is_empty() {
+                        y_hi
+                    } else if i + 2 == rules.len() {
+                        y_lo
+                    } else {
+                        (current.0 + next.0) * 0.5
+                    };
+                    collapsed.push((chosen_y, current.1.min(next.1), current.2.max(next.2)));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        collapsed.push(current);
+        i += 1;
+    }
+    collapsed
+}
+
+/// markitai: merge same-y horizontal segments that together span ≥ 75% of an
+/// existing full-width rule's [x_left, x_right] envelope (e.g. a segmented
+/// booktabs bottom rule with one un-underlined column gap).
+fn logical_rules_with_segmented_envelopes(logical_rules: &[HorizontalRule]) -> Vec<HorizontalRule> {
+    let mut by_y: Vec<Vec<HorizontalRule>> = Vec::new();
+    for &rule in logical_rules {
+        if by_y
+            .last()
+            .and_then(|g| g.first())
+            .is_some_and(|first| (first.0 - rule.0).abs() <= RULE_Y_TOLERANCE)
+        {
+            by_y.last_mut().unwrap().push(rule);
+        } else {
+            by_y.push(vec![rule]);
+        }
+    }
+    let single_spans: Vec<(f32, f32)> = by_y
+        .iter()
+        .filter(|g| g.len() == 1 && g[0].2 - g[0].1 >= 80.0)
+        .map(|g| (g[0].1, g[0].2))
+        .collect();
+    let mut out = Vec::with_capacity(logical_rules.len());
+    for group in by_y {
+        if group.len() >= 2 {
+            let y = group.iter().map(|r| r.0).sum::<f32>() / group.len() as f32;
+            let x_min = group.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+            let x_max = group.iter().map(|r| r.2).fold(f32::NEG_INFINITY, f32::max);
+            let env_w = x_max - x_min;
+            let covered: f32 = group.iter().map(|r| (r.2 - r.1).max(0.0)).sum();
+            let matches_full = env_w >= 80.0
+                && covered >= env_w * 0.72
+                && single_spans.iter().any(|&(sx0, sx1)| {
+                    (sx0 - x_min).abs() <= RULE_SPAN_TOLERANCE
+                        && (sx1 - x_max).abs() <= RULE_SPAN_TOLERANCE
+                });
+            if matches_full {
+                out.push((y, x_min, x_max));
+                continue;
+            }
+        }
+        out.extend(group);
+    }
+    crate::sort::stable(&mut out, &mut |a, b| b.0.total_cmp(&a.0));
+    out
+}
+
+/// markitai: check if an adjacent cell pair inside a column looks like a
+/// running prose sentence continuing across rows (unterminated line followed
+/// by a lowercase start).
+fn booktabs_prose_continuation(prev: &str, curr: &str) -> bool {
+    let prev = prev.trim().trim_end_matches(['"', '\'', '”', ')', ']']);
+    let curr = curr.trim();
+    if prev.is_empty() || curr.is_empty() {
+        return false;
+    }
+    let prev_open = prev
+        .chars()
+        .next_back()
+        .is_some_and(|c| !matches!(c, '.' | '!' | '?' | ':' | ';'));
+    let curr_lower = curr
+        .chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(|c| c.is_lowercase());
+    prev_open && curr_lower
+}
+
+/// markitai: Recover horizontal-rule-only (LaTeX `booktabs` / academic) tables
+/// whose columns are separated by whitespace rather than vertical rules.
+///
+/// Unlike `build_text_anchor_table` (which only reads first-row left edges and
+/// rejects >3 rules or 2-column booktabs tables), this projects cell fragments
+/// across body rows (plus the leaf header row) into a 1pt X-occupancy profile
+/// to infer clean column boundaries even under multi-level spanning headers,
+/// `\cmidrule` sub-rules, double rules, right-aligned numbers, or blank col-0
+/// headers. Strictly guards against 2-column ruled prose and header/footer
+/// frames.
+fn build_booktabs_table(
+    items: &[TextItem],
+    all_logical_rules: &[HorizontalRule],
+    raw_rules: &[HorizontalRule],
+    page: u32,
+) -> Option<Table> {
+    // Check if the body has repeated multi-segment horizontal rules (≥ 2 body
+    // Y-levels with segmented rules). Booktabs `\cmidrule` lives in the header;
+    // repeated segmented rules across body rows are a segmented-grid table that
+    // `derive_columns_from_horizontal_segments` should own instead.
+    let mut rules = collapse_double_rules(raw_rules, items, page);
+    if rules.len() < 2 || rules.len() > 14 || rules_are_uniform_grid(&rules) {
+        return None;
+    }
+
+    // If the very top pair of rules encloses only a numbered caption row
+    // ("Table 3. Continued."), trim the top rule so the table starts at the
+    // actual header rule.
+    if rules.len() >= 4 {
+        let top_band = [rules[0], rules[1]];
+        let top_rows = collect_anchored_rows(items, &top_band, page);
+        if top_rows.len() == 1 {
+            let text = top_rows[0]
+                .1
+                .iter()
+                .map(|(_, it)| it.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if numbered_table_caption(&text) {
+                rules.remove(0);
+            }
+        }
+    }
+
+    let x_left = rules.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+    let x_right = rules.iter().map(|r| r.2).fold(f32::NEG_INFINITY, f32::max);
+    let table_width = x_right - x_left;
+    if table_width < 80.0 {
+        return None;
+    }
+
+    let y_top_rule = rules[0].0;
+    let y_bottom_rule = rules.last()?.0;
+    if y_top_rule - y_bottom_rule < 20.0 {
+        return None;
+    }
+
+    // Determine header/body split and whether this is a 2-rule open-top
+    // booktabs table (header sitting immediately above top rule + mid/bottom
+    // rules, e.g. journal tables omitting `\toprule`).
+    let (open_top, effective_y_top, mid_rule_y): (bool, f32, f32) = if rules.len() == 2 {
+        // Require a compact header row sitting 2..24pt above `rules[0]`.
+        let probe_band = [
+            (y_top_rule + 24.0, x_left, x_right),
+            (y_top_rule + 1.0, x_left, x_right),
+        ];
+        let above_rows = collect_anchored_rows(items, &probe_band, page);
+        // Take at most the bottom 2 rows directly above the rule, stopping at
+        // any gap > 14pt or numbered caption.
+        let mut header_above: Vec<AnchoredRow<'_>> = Vec::new();
+        let mut prev_y = y_top_rule;
+        for row in above_rows.into_iter().rev() {
+            if row.0 - prev_y > 16.0 || header_above.len() >= 2 {
+                break;
+            }
+            let row_text = row
+                .1
+                .iter()
+                .map(|(_, it)| it.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if numbered_table_caption(&row_text) || row_text.split_whitespace().count() > 14 {
+                break;
+            }
+            prev_y = row.0;
+            header_above.push(row);
+        }
+        if header_above.is_empty() {
+            return None;
+        }
+        let top_y = header_above.last()?.0 + 2.0;
+        (true, top_y, y_top_rule)
+    } else {
+        // 3+ full-width rules: find the header separator rule (the interior
+        // rule below `rules[0]` with 1..=5 rows above it and >= 2 rows below).
+        let band_rows = collect_anchored_rows(items, &rules, page);
+        if band_rows.len() < 3 || band_rows.len() > 80 {
+            return None;
+        }
+        // Booktabs tables have unruled body rows (multiple text rows between
+        // rules). A fully row-ruled grid (every rule interval holds at most
+        // one row) should defer to the other line/heuristic table detectors.
+        let has_unruled_multi_row_band = rules.windows(2).any(|pair| {
+            let hi = pair[0].0.max(pair[1].0);
+            let lo = pair[0].0.min(pair[1].0);
+            band_rows
+                .iter()
+                .filter(|(y, _)| *y < hi - 0.5 && *y > lo + 0.5)
+                .count()
+                >= 2
+        });
+        if !has_unruled_multi_row_band {
+            return None;
+        }
+        let mut chosen_mid = None;
+        for rule in &rules[1..rules.len() - 1] {
+            let above_cnt = band_rows.iter().filter(|(y, _)| *y > rule.0).count();
+            let below_cnt = band_rows.iter().filter(|(y, _)| *y < rule.0).count();
+            if (1..=5).contains(&above_cnt)
+                && below_cnt >= 2
+                && (y_top_rule - rule.0) <= 115.0
+            {
+                chosen_mid = Some(rule.0);
+                break;
+            }
+        }
+        let mid_y = chosen_mid?;
+        (false, y_top_rule, mid_y)
+    };
+
+    let full_band = [
+        (effective_y_top, x_left, x_right),
+        (y_bottom_rule, x_left, x_right),
+    ];
+    // Fold script-only rows (lone raised superscripts / lowered subscripts
+    // whose `line_y()` anchors to an adjacent row) back into their anchor row
+    // so footnote markers like `1^c` or `Yield^a` do not open empty phantom rows.
+    let raw_all_rows = collect_anchored_rows(items, &full_band, page);
+    let mut all_rows: Vec<AnchoredRow<'_>> = Vec::with_capacity(raw_all_rows.len());
+    let mut deferred_scripts: Vec<(usize, &TextItem)> = Vec::new();
+    for (y, row_items) in raw_all_rows {
+        if row_items.iter().all(|(_, it)| it.is_script()) {
+            deferred_scripts.extend(row_items);
+        } else {
+            all_rows.push((y, row_items));
+        }
+    }
+    for (idx, item) in deferred_scripts {
+        let anchor_y = item.line_y();
+        let target = all_rows
+            .iter_mut()
+            .filter(|(ry, _)| (*ry - anchor_y).abs() <= item.font_size.max(8.0) * 1.4)
+            .min_by(|a, b| (a.0 - anchor_y).abs().total_cmp(&(b.0 - anchor_y).abs()));
+        if let Some((_, row_items)) = target {
+            row_items.push((idx, item));
+            crate::sort::stable(row_items, &mut |a, b| a.1.x.total_cmp(&b.1.x));
+        } else {
+            all_rows.push((item.y, vec![(idx, item)]));
+        }
+    }
+    crate::sort::stable(&mut all_rows, &mut |a, b| b.0.total_cmp(&a.0));
+    if all_rows.len() < 3 || all_rows.len() > 80 {
+        return None;
+    }
+
+    let header_rows: Vec<&AnchoredRow<'_>> = all_rows
+        .iter()
+        .filter(|(y, _)| *y > mid_rule_y)
+        .collect();
+    let body_rows: Vec<&AnchoredRow<'_>> = all_rows
+        .iter()
+        .filter(|(y, _)| *y < mid_rule_y)
+        .collect();
+    if header_rows.is_empty() || header_rows.len() > 5 || body_rows.len() < 2 {
+        return None;
+    }
+
+    // Reject tables whose body has repeated multi-segment horizontal rules
+    // (e.g. a per-row segmented grid like 3 separate column underlines on every
+    // body row). Booktabs `\cmidrule` appears in the header; per-row segmented
+    // grids should defer to `derive_columns_from_horizontal_segments`.
+    {
+        let mut body_seg_ys: Vec<f32> = all_logical_rules
+            .iter()
+            .filter(|&&(y, rx0, rx1)| {
+                y < mid_rule_y - RULE_Y_TOLERANCE
+                    && y > y_bottom_rule + RULE_Y_TOLERANCE
+                    && rx1 >= x_left - RULE_JOIN_GAP
+                    && rx0 <= x_right + RULE_JOIN_GAP
+            })
+            .map(|r| r.0)
+            .collect();
+        crate::sort::f32_descending(&mut body_seg_ys);
+        let mut segmented_levels = 0usize;
+        let mut idx = 0;
+        while idx < body_seg_ys.len() {
+            let y0 = body_seg_ys[idx];
+            let mut count = 1usize;
+            idx += 1;
+            while idx < body_seg_ys.len() && (y0 - body_seg_ys[idx]).abs() <= RULE_Y_TOLERANCE {
+                count += 1;
+                idx += 1;
+            }
+            if count >= 2 {
+                segmented_levels += 1;
+            }
+        }
+        if rules.len() >= 6 && segmented_levels >= 3 {
+            return None;
+        }
+    }
+
+    // Collect any interior horizontal rules (including `\cmidrule` sub-rules)
+    // inside the header so super-headers above a `\cmidrule` stay separate from
+    // sub-headers below it.
+    let mut header_sub_rules: Vec<f32> = all_logical_rules
+        .iter()
+        .filter(|&&(y, rx0, rx1)| {
+            y < effective_y_top - RULE_Y_TOLERANCE
+                && y > mid_rule_y + RULE_Y_TOLERANCE
+                && rx1 >= x_left - RULE_JOIN_GAP
+                && rx0 <= x_right + RULE_JOIN_GAP
+        })
+        .map(|r| r.0)
+        .collect();
+    crate::sort::f32_descending(&mut header_sub_rules);
+    header_sub_rules.dedup_by(|a, b| (*a - *b).abs() <= RULE_Y_TOLERANCE);
+
+    // Helper: merge touching/overlapping style-split items within a row into
+    // cell fragments (x0, x1). `extractor::merge_text_items` already merges
+    // word-spaced text into single `TextItem`s, so a tight 1.5pt join keeps
+    // style/script splits together without fusing compact adjacent columns.
+    let row_fragments = |row: &[(usize, &TextItem)]| -> Vec<(f32, f32)> {
+        let mut frags: Vec<(f32, f32)> = Vec::new();
+        for &(_, item) in row {
+            if item.is_script() {
+                continue;
+            }
+            let x0 = item.x.max(x_left);
+            let x1 = (item.x + item.width.max(1.0)).min(x_right);
+            if x1 <= x0 {
+                continue;
+            }
+            if let Some(last) = frags.last_mut() {
+                if x0 - last.1 <= 1.5 {
+                    last.1 = last.1.max(x1);
+                    continue;
+                }
+            }
+            frags.push((x0, x1));
+        }
+        frags
+    };
+
+    // Build 1pt X-occupancy histograms over [x_left, x_right]:
+    // - `body_hist`: multi-fragment body rows only (`frags.len() >= 2`,
+    //   skipping fragments wider than 65% of table width). Ignoring lone
+    //   single-fragment rows (panel subheadings like "BLOCK-RELATED") keeps
+    //   them from bridging col 0 and col 1.
+    // - `header_hist`: leaf header row fragments (`<= 50%` of table width) so
+    //   columns that are empty in the body (e.g. presence/absence matrices)
+    //   remain visible without letting a merged header run bridge populated
+    //   body columns.
+    let n_bins = ((table_width.ceil() as usize).max(1)).min(4096);
+    let bin_w = table_width / n_bins as f32;
+    let mut body_hist = vec![0u32; n_bins];
+    let mut header_hist = vec![0u32; n_bins];
+    let mut projected_body_rows = 0usize;
+
+    let project_into = |target: &mut [u32], frags: &[(f32, f32)], max_frac: f32| -> bool {
+        if frags.len() == 1 && (frags[0].1 - frags[0].0) > table_width * max_frac {
+            return false;
+        }
+        let mut any = false;
+        for &(x0, x1) in frags {
+            if x1 - x0 > table_width * max_frac {
+                continue;
+            }
+            let lo = (((x0 - x_left) / bin_w).floor() as isize).clamp(0, n_bins as isize) as usize;
+            let hi = (((x1 - x_left) / bin_w).ceil() as isize).clamp(0, n_bins as isize) as usize;
+            for count in target.iter_mut().take(hi).skip(lo) {
+                *count += 1;
+                any = true;
+            }
+        }
+        any
+    };
+
+    for row in &body_rows {
+        let frags = row_fragments(&row.1);
+        if frags.len() < 2 {
+            continue;
+        }
+        if project_into(&mut body_hist, &frags, 0.65) {
+            projected_body_rows += 1;
+        }
+    }
+    if let Some(leaf_header) = header_rows.last() {
+        let frags = row_fragments(&leaf_header.1);
+        project_into(&mut header_hist, &frags, 0.50);
+    }
+    if projected_body_rows < 2 {
+        return None;
+    }
+
+    // Extract occupied peaks from a histogram given a noise cap, minimum
+    // valley width (in 1pt bins), and minimum peak contrast above `noise_cap`.
+    let extract_peaks =
+        |hist: &[u32], noise_cap: u32, min_valley_bins: usize, min_peak: u32| -> Vec<(usize, usize, u32)> {
+            let mut peaks: Vec<(usize, usize, u32)> = Vec::new();
+            let mut i = 0;
+            while i < n_bins {
+                if hist[i] > noise_cap {
+                    let start = i;
+                    let mut peak_max = hist[i];
+                    while i < n_bins && hist[i] > noise_cap {
+                        peak_max = peak_max.max(hist[i]);
+                        i += 1;
+                    }
+                    peaks.push((start, i, peak_max));
+                } else {
+                    i += 1;
+                }
+            }
+            if peaks.len() < 2 {
+                return peaks;
+            }
+            let mut merged: Vec<(usize, usize, u32)> = vec![peaks[0]];
+            for p in peaks.into_iter().skip(1) {
+                let last = merged.last_mut().unwrap();
+                let valley_bins = p.0.saturating_sub(last.1);
+                let enough_contrast = last.2.min(p.2) >= min_peak;
+                if valley_bins < min_valley_bins || !enough_contrast {
+                    last.1 = p.1;
+                    last.2 = last.2.max(p.2);
+                } else {
+                    merged.push(p);
+                }
+            }
+            merged
+        };
+
+    // Start from zero-occupancy valleys in `body_hist` alone so a merged
+    // spanning header run cannot bridge cleanly separated body columns.
+    let mut peaks = extract_peaks(&body_hist, 0, 2, 1);
+    log::trace!(
+        "detect_lines p{}: booktabs initial body peaks={} (projected_body_rows={}, rules={})",
+        page,
+        peaks.len(),
+        projected_body_rows,
+        rules.len()
+    );
+
+    // Refine any wide peak bridged by 1–2 spanning outlier rows (e.g. an
+    // inline equation row carpeting across columns) using deep valleys (>=5pt
+    // wide, peak height >= max(3, cap * 3)) so word spaces never split cells.
+    if projected_body_rows >= 4 {
+        let max_cap = if projected_body_rows >= 6 { 2 } else { 1 };
+        let mut refined: Vec<(usize, usize, u32)> = Vec::with_capacity(peaks.len());
+        for peak in peaks {
+            let mut sub_peaks = vec![peak];
+            for cap in 1..=max_cap {
+                let min_peak = (cap * 3).max(3);
+                let slice = &body_hist[peak.0..peak.1];
+                let mut local: Vec<(usize, usize, u32)> = Vec::new();
+                let mut i = 0;
+                while i < slice.len() {
+                    if slice[i] > cap {
+                        let s = i;
+                        let mut pm = slice[i];
+                        while i < slice.len() && slice[i] > cap {
+                            pm = pm.max(slice[i]);
+                            i += 1;
+                        }
+                        local.push((peak.0 + s, peak.0 + i, pm));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if local.len() >= 2 {
+                    let mut merged: Vec<(usize, usize, u32)> = vec![local[0]];
+                    for p in local.into_iter().skip(1) {
+                        let last = merged.last_mut().unwrap();
+                        if p.0.saturating_sub(last.1) < 5 || last.2.min(p.2) < min_peak {
+                            last.1 = p.1;
+                            last.2 = last.2.max(p.2);
+                        } else {
+                            merged.push(p);
+                        }
+                    }
+                    if merged.len() > sub_peaks.len() {
+                        sub_peaks = merged;
+                        break;
+                    }
+                }
+            }
+            refined.extend(sub_peaks);
+        }
+        peaks = refined;
+    }
+
+    // Re-insert any header-only columns (e.g. empty matrix columns) that sit
+    // strictly inside a body gap with >= 2pt clearance on both sides.
+    {
+        let mut h_idx = 0;
+        let mut extra_header_peaks: Vec<(usize, usize, u32)> = Vec::new();
+        while h_idx < n_bins {
+            if header_hist[h_idx] > 0 {
+                let s = h_idx;
+                while h_idx < n_bins && header_hist[h_idx] > 0 {
+                    h_idx += 1;
+                }
+                let e = h_idx;
+                let clear_of_body = peaks.iter().all(|&(ps, pe, _)| e + 2 <= ps || s >= pe + 2);
+                if clear_of_body && (e - s) >= 2 {
+                    extra_header_peaks.push((s, e, 1));
+                }
+            } else {
+                h_idx += 1;
+            }
+        }
+        if !extra_header_peaks.is_empty() {
+            peaks.extend(extra_header_peaks);
+            peaks.sort_by_key(|p| p.0);
+        }
+    }
+
+    if !(2..=22).contains(&peaks.len()) {
+        return None;
+    }
+    let mut col_edges = Vec::with_capacity(peaks.len() + 1);
+    col_edges.push(x_left);
+    for pair in peaks.windows(2) {
+        let mid_bin = (pair[0].1 + pair[1].0) as f32 * 0.5;
+        col_edges.push(x_left + mid_bin * bin_w);
+    }
+    col_edges.push(x_right);
+    let num_cols = col_edges.len() - 1;
+
+    // Group header rows into logical header bands separated by any `\cmidrule`
+    // sub-rules (or a lone spanning banner title row above a multi-column
+    // header row) so wrapped multi-line column headers merge into one cell
+    // while multi-level super-headers stay on their own row. Store each item's
+    // logical row baseline alongside it so folded superscripts keep their
+    // anchor row ordering (e.g. `SE<sup>a</sup>`, never `<sup>a</sup> SE`).
+    let mut logical_rows: Vec<(f32, Vec<(f32, usize, &TextItem)>)> = Vec::new();
+    let mut current_band: Vec<(f32, usize, &TextItem)> = Vec::new();
+    let mut current_band_y: Option<f32> = None;
+    let mut prev_header_y: Option<f32> = None;
+    let mut prev_header_len: usize = 0;
+    for row in &header_rows {
+        let rule_separated = prev_header_y.is_some_and(|py| {
+            header_sub_rules.iter().any(|&ry| ry < py && ry > row.0)
+        });
+        let banner_separated = prev_header_len == 1 && row.1.len() >= 2;
+        if (rule_separated || banner_separated) && !current_band.is_empty() {
+            let y = current_band_y.unwrap_or(row.0);
+            logical_rows.push((y, std::mem::take(&mut current_band)));
+            current_band_y = None;
+        }
+        if current_band_y.is_none() {
+            current_band_y = Some(row.0);
+        }
+        current_band.extend(row.1.iter().map(|&(idx, it)| (row.0, idx, it)));
+        prev_header_y = Some(row.0);
+        prev_header_len = row.1.len();
+    }
+    if !current_band.is_empty() {
+        let y = current_band_y.unwrap_or(mid_rule_y);
+        logical_rows.push((y, current_band));
+    }
+    let num_header_rows = logical_rows.len();
+    for row in &body_rows {
+        logical_rows.push((
+            row.0,
+            row.1.iter().map(|&(idx, it)| (row.0, idx, it)).collect(),
+        ));
+    }
+
+    let assign_column = |item: &TextItem| -> usize {
+        let ix0 = item.x;
+        let ix1 = item.x + item.width.max(1.0);
+        let mut best_col = 0usize;
+        let mut best_overlap = -1.0_f32;
+        for c in 0..num_cols {
+            let ov = (ix1.min(col_edges[c + 1]) - ix0.max(col_edges[c])).max(0.0);
+            if ov > best_overlap {
+                best_overlap = ov;
+                best_col = c;
+            }
+        }
+        if best_overlap > 0.0 {
+            return best_col;
+        }
+        let cx = (ix0 + ix1) * 0.5;
+        (0..num_cols)
+            .min_by(|&a, &b| {
+                let ca = (col_edges[a] + col_edges[a + 1]) * 0.5;
+                let cb = (col_edges[b] + col_edges[b + 1]) * 0.5;
+                (ca - cx).abs().total_cmp(&(cb - cx).abs())
+            })
+            .unwrap_or(0)
+    };
+
+    let row_baselines: Vec<f32> = logical_rows.iter().map(|(y, _)| *y).collect();
+    let mut cells = vec![vec![String::new(); num_cols]; logical_rows.len()];
+    let mut last_items: Vec<Vec<Option<&TextItem>>> = vec![vec![None; num_cols]; logical_rows.len()];
+    let mut item_indices = Vec::new();
+    for (row_idx, (_, row_items)) in logical_rows.iter().enumerate() {
+        let mut sorted_items = row_items.clone();
+        if row_idx < num_header_rows {
+            // Within a merged multi-line header band, sort by logical row
+            // baseline top-to-bottom then left-to-right.
+            crate::sort::stable(&mut sorted_items, &mut |a, b| {
+                b.0.total_cmp(&a.0).then_with(|| a.2.x.total_cmp(&b.2.x))
+            });
+        }
+        for (_, item_idx, item) in sorted_items {
+            if super::crosses_other_rows(item, &row_baselines, Some(row_idx)) {
+                continue;
+            }
+            let col = assign_column(item);
+            push_cell_item(
+                &mut cells[row_idx][col],
+                &mut last_items[row_idx][col],
+                item,
+                item.text.trim(),
+            );
+            item_indices.push(item_idx);
+        }
+    }
+    item_indices.sort_unstable();
+    item_indices.dedup();
+
+    // Drop completely empty columns (e.g. rotated vertical row-group margin
+    // labels skipped by `crosses_other_rows`) so an empty col 0 never causes
+    // downstream continuation-row merging to collapse all body rows into one.
+    let kept_cols: Vec<usize> = (0..num_cols)
+        .filter(|&c| cells.iter().any(|row| !row[c].is_empty()))
+        .collect();
+    if kept_cols.len() < 2 {
+        return None;
+    }
+    let (col_edges, cells, num_cols) = if kept_cols.len() < num_cols {
+        let mut new_edges = Vec::with_capacity(kept_cols.len() + 1);
+        new_edges.push(col_edges[kept_cols[0]]);
+        for pair in kept_cols.windows(2) {
+            new_edges.push((col_edges[pair[0] + 1] + col_edges[pair[1]]) * 0.5);
+        }
+        new_edges.push(col_edges[*kept_cols.last().unwrap() + 1]);
+        let new_cells: Vec<Vec<String>> = cells
+            .into_iter()
+            .map(|row| kept_cols.iter().map(|&c| row[c].clone()).collect())
+            .collect();
+        (new_edges, new_cells, kept_cols.len())
+    } else {
+        (col_edges, cells, num_cols)
+    };
+
+    // --- Strict anti-false-positive validation ---
+    let occupied_rows = cells
+        .iter()
+        .filter(|row| row.iter().any(|c| !c.is_empty()))
+        .count();
+    let occupied_cols = (0..num_cols)
+        .filter(|&c| cells.iter().any(|row| !row[c].is_empty()))
+        .count();
+    if occupied_rows < 3 || occupied_cols < 2 {
+        return None;
+    }
+
+    // Header sanity: reject long prose sentences masquerading as headers.
+    let header_slice = &cells[..num_header_rows];
+    if header_slice
+        .iter()
+        .flatten()
+        .any(|c| c.split_whitespace().count() > 12 || c.chars().count() > 90)
+    {
+        return None;
+    }
+    let leaf_header_filled = header_slice
+        .last()
+        .map_or(0, |r| r.iter().filter(|c| !c.is_empty()).count());
+    if leaf_header_filled < 2 {
+        log::trace!("detect_lines p{}: booktabs reject leaf_header_filled={}", page, leaf_header_filled);
+        return None;
+    }
+
+    let body_slice = &cells[num_header_rows..];
+    let min_body_cols_per_row = if num_cols >= 4 {
+        (num_cols / 2).max(2)
+    } else {
+        2
+    };
+    let multi_col_body_rows = body_slice
+        .iter()
+        .filter(|r| r.iter().filter(|c| !c.is_empty()).count() >= 2)
+        .count();
+    let dense_body_rows = body_slice
+        .iter()
+        .filter(|r| r.iter().filter(|c| !c.is_empty()).count() >= min_body_cols_per_row)
+        .count();
+    if multi_col_body_rows < 2 {
+        return None;
+    }
+
+    let body_cells: Vec<&str> = body_slice
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|c| !c.is_empty())
+        .collect();
+    if body_cells.is_empty() {
+        return None;
+    }
+    let numeric_body_cells = body_cells
+        .iter()
+        .filter(|c| c.chars().any(|ch| ch.is_ascii_digit()))
+        .count();
+
+    // Open-top 2-rule tables (missing `\toprule`) require stronger structural
+    // and numeric confirmation so decorative divider lines never misfire.
+    if open_top && (num_cols < 3 || dense_body_rows < 2 || numeric_body_cells * 10 < body_cells.len() * 3) {
+        return None;
+    }
+
+    // Minimum cell fill density (slightly looser for wide presence/absence
+    // matrices with ≥ 6 columns, stricter for narrow tables).
+    let total_cells = cells.len() * num_cols;
+    let filled_cells = cells.iter().flatten().filter(|c| !c.is_empty()).count();
+    let min_density = if num_cols >= 6 { 0.18 } else { 0.28 };
+    if (filled_cells as f32 / total_cells.max(1) as f32) < min_density {
+        log::trace!("detect_lines p{}: booktabs reject density {}/{} < {}", page, filled_cells, total_cells, min_density);
+        return None;
+    }
+
+    // Extreme cell length / paragraph guard.
+    let nonempty_cells: Vec<&str> = cells
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|c| !c.is_empty())
+        .collect();
+    let long_cells = nonempty_cells
+        .iter()
+        .filter(|c| c.chars().count() > 110)
+        .count();
+    if nonempty_cells.iter().any(|c| c.chars().count() > 240)
+        || (long_cells >= 2 && long_cells * 4 >= nonempty_cells.len())
+    {
+        return None;
+    }
+
+    // Count cross-row prose continuations per column inside the body.
+    let mut col_continuations = vec![0usize; num_cols];
+    let mut col_avg_chars = vec![0.0_f32; num_cols];
+    for c in 0..num_cols {
+        let mut prev: Option<&str> = None;
+        let mut chars_sum = 0usize;
+        let mut cnt = 0usize;
+        for row in body_slice {
+            let cur = row[c].trim();
+            if cur.is_empty() {
+                continue;
+            }
+            chars_sum += cur.chars().count();
+            cnt += 1;
+            if let Some(p) = prev {
+                if booktabs_prose_continuation(p, cur) {
+                    col_continuations[c] += 1;
+                }
+            }
+            prev = Some(cur);
+        }
+        if cnt > 0 {
+            col_avg_chars[c] = chars_sum as f32 / cnt as f32;
+        }
+    }
+
+    // Strict 2-column anti-prose guard: two-column paragraphs bracketed by
+    // horizontal rules have running prose in BOTH columns. Real 2-column
+    // booktabs tables have compact headers and at least one compact/categorical
+    // or numeric column.
+    if num_cols == 2 {
+        let compact_header = header_slice.last().is_some_and(|r| {
+            r.iter().all(|c| {
+                !c.is_empty() && c.split_whitespace().count() <= 6 && c.chars().count() <= 45
+            })
+        });
+        let has_numeric = numeric_body_cells * 5 >= body_cells.len();
+        if !compact_header && !has_numeric {
+            return None;
+        }
+        if col_continuations[0] >= 2 && col_continuations[1] >= 2 {
+            return None;
+        }
+        if col_avg_chars[0] > 28.0 && col_avg_chars[1] > 28.0 && !has_numeric {
+            return None;
+        }
+    } else {
+        let prose_like_body = body_cells
+            .iter()
+            .filter(|c| {
+                let words = c
+                    .split_whitespace()
+                    .filter(|w| w.chars().any(char::is_alphabetic))
+                    .count();
+                words >= 4 && c.chars().count() >= 20
+            })
+            .count();
+        let continuing_cols = col_continuations.iter().filter(|&&n| n >= 3).count();
+        if continuing_cols >= 2
+            && prose_like_body * 2 >= body_cells.len()
+            && numeric_body_cells * 6 < body_cells.len()
+        {
+            return None;
+        }
+    }
+
+    log::debug!(
+        "detect_lines p{}: accepted booktabs table {}x{} from {} rules (open_top={})",
+        page,
+        cells.len(),
+        num_cols,
+        rules.len(),
+        open_top
+    );
+    Some(Table::new(col_edges, row_baselines, cells, item_indices))
+}
+
 fn detect_text_anchor_rule_tables(
     items: &[TextItem],
     horizontals: &[HorizontalRule],
@@ -574,7 +1455,8 @@ fn detect_text_anchor_rule_tables(
     path_lines: &[PdfLine],
     page: u32,
 ) -> Vec<TextAnchorTable> {
-    let logical_rules = merge_horizontal_segments(horizontals);
+    let raw_logical_rules = merge_horizontal_segments(horizontals);
+    let logical_rules = logical_rules_with_segmented_envelopes(&raw_logical_rules);
     log::trace!(
         "detect_lines p{}: logical horizontal rules: {:?}",
         page,
@@ -640,12 +1522,26 @@ fn detect_text_anchor_rule_tables(
             // one interior divider spanning the candidate as well. Conversely,
             // many short coordinates are strong diagram/chart evidence even
             // though no single mark proves a cell grid.
-            if snap_edges(&spanning_xs, 3.0).len() >= 3 || snap_edges(&band_xs, 3.0).len() >= 6 {
+            let band_x_count = snap_edges(&band_xs, 3.0).len();
+            if snap_edges(&spanning_xs, 3.0).len() >= 3 || band_x_count >= 6 {
                 continue;
             }
-            if let Some(table) = build_text_anchor_table(items, &rules, page) {
+            // Horizontal-rule-only (booktabs) tables have no interior vertical
+            // dividers (0 verticals, or at most 2 outer frame borders). Bands
+            // with >= 3 vertical coordinates are physical grids and must defer
+            // to the geometry grid detector.
+            if let Some(table) = build_text_anchor_table(items, &rules, page).or_else(|| {
+                (band_x_count < 3)
+                    .then(|| build_booktabs_table(items, &raw_logical_rules, &rules, page))
+                    .flatten()
+            }) {
+                let eff_y_top = table
+                    .rows
+                    .first()
+                    .copied()
+                    .map_or(y_top, |r| r.max(y_top));
                 log::debug!(
-                    "detect_lines p{}: accepted text-anchor rule table {}x{} from {} rules",
+                    "detect_lines p{}: accepted text-anchor/booktabs rule table {}x{} from {} rules",
                     page,
                     table.cells.len(),
                     table.cells.first().map_or(0, Vec::len),
@@ -656,7 +1552,7 @@ fn detect_text_anchor_rule_tables(
                     x_left,
                     x_right,
                     y_bottom,
-                    y_top,
+                    y_top: eff_y_top,
                 });
             }
         }
@@ -1756,6 +2652,69 @@ fn wrapped_cell_text(cell: &[(f32, &TextItem)]) -> String {
 /// and validated before assigning text items to the resulting grid.
 pub fn detect_tables_from_lines(items: &[TextItem], lines: &[PdfLine], page: u32) -> Vec<Table> {
     detect_tables_from_lines_inner(items, lines, page, true, true)
+}
+
+/// markitai: Detect horizontal-rule-only (booktabs / segmented-header) tables
+/// from synthesized thin-rect rules without triggering the implicit
+/// horizontal-segment grid fallback (`derive_columns_from_horizontal_segments`).
+pub(crate) fn detect_booktabs_tables_from_lines(
+    items: &[TextItem],
+    lines: &[PdfLine],
+    page: u32,
+) -> Vec<Table> {
+    let page_lines: Vec<&PdfLine> = lines.iter().filter(|l| l.page == page).collect();
+    if page_lines.is_empty() {
+        return Vec::new();
+    }
+    let angle_tolerance = 2.0_f32.to_radians().tan();
+    let mut horizontals: Vec<(f32, f32, f32)> = Vec::new();
+    let mut verticals: Vec<(f32, f32, f32)> = Vec::new();
+    for line in &page_lines {
+        let dx = (line.x2 - line.x1).abs();
+        let dy = (line.y2 - line.y1).abs();
+        let length = (dx * dx + dy * dy).sqrt();
+        if length < 20.0 {
+            continue;
+        }
+        if dx > 0.01 && dy / dx <= angle_tolerance {
+            horizontals.push((
+                (line.y1 + line.y2) / 2.0,
+                line.x1.min(line.x2),
+                line.x1.max(line.x2),
+            ));
+        } else if dy > 0.01 && dx / dy <= angle_tolerance {
+            verticals.push((
+                (line.x1 + line.x2) / 2.0,
+                line.y1.min(line.y2),
+                line.y1.max(line.y2),
+            ));
+        }
+    }
+    if horizontals.len() < 2 {
+        return Vec::new();
+    }
+    let mut tables: Vec<Table> = Vec::new();
+    let mut remaining_horizontals = horizontals;
+    if verticals.len() < 2 {
+        let segmented = build_segmented_header_tables(items, &remaining_horizontals, page);
+        if !segmented.is_empty() {
+            remaining_horizontals.retain(|&(y, x0, x1)| {
+                !segmented.iter().any(|(_, (left, bottom, right, top))| {
+                    x1 >= left - RULE_JOIN_GAP
+                        && x0 <= right + RULE_JOIN_GAP
+                        && y >= bottom - RULE_Y_TOLERANCE
+                        && y <= top + RULE_Y_TOLERANCE
+                })
+            });
+            tables.extend(segmented.into_iter().map(|(t, _)| t));
+        }
+    }
+    let anchor_tables: Vec<Table> =
+        detect_text_anchor_rule_tables(items, &remaining_horizontals, &verticals, lines, page)
+            .into_iter()
+            .map(|c| c.table)
+            .collect();
+    combine_non_overlapping_tables(tables, anchor_tables)
 }
 
 /// Bounding boxes of chart panels backed by a very dense vector grid.
@@ -4074,5 +5033,170 @@ mod tests {
             tables.is_empty(),
             "Single-column grid should not be a table"
         );
+    }
+
+    #[test]
+    fn test_booktabs_cmidrule_header_and_superscript_folding() {
+        // 3-rule LaTeX booktabs table with a `\cmidrule` sub-rule inside the
+        // header and raised superscript footnote markers (`SE^a`, `p-Value^b`).
+        let lines = vec![
+            make_hline(700.0, 50.0, 450.0, 1), // \toprule
+            make_hline(682.0, 210.0, 445.0, 1), // \cmidrule
+            make_hline(660.0, 50.0, 450.0, 1), // \midrule
+            make_hline(590.0, 50.0, 450.0, 1), // \bottomrule
+        ];
+        let mut sup_a = make_item("a", 232.0, 672.0, 1);
+        sup_a.font_size = 6.0;
+        sup_a.width = 5.0;
+        sup_a.baseline_shift = 4.0;
+        let mut sup_b = make_item("b", 399.0, 672.0, 1);
+        sup_b.font_size = 6.0;
+        sup_b.width = 5.0;
+        sup_b.baseline_shift = 4.0;
+
+        let items = vec![
+            make_item("Model", 60.0, 688.0, 1),
+            make_item("Test Metrics", 290.0, 688.0, 1),
+            make_item("SE", 215.0, 668.0, 1),
+            sup_a,
+            make_item("t-ratio", 300.0, 668.0, 1),
+            make_item("p-Value", 380.0, 668.0, 1),
+            sup_b,
+            make_item("Baseline", 60.0, 645.0, 1),
+            make_item("0.18", 215.0, 645.0, 1),
+            make_item("-13.7", 300.0, 645.0, 1),
+            make_item("0.001", 380.0, 645.0, 1),
+            make_item("Proposed", 60.0, 628.0, 1),
+            make_item("0.11", 215.0, 628.0, 1),
+            make_item("17.4", 300.0, 628.0, 1),
+            make_item("0.000", 380.0, 628.0, 1),
+            make_item("Ablation", 60.0, 611.0, 1),
+            make_item("0.24", 215.0, 611.0, 1),
+            make_item("8.5", 300.0, 611.0, 1),
+            make_item("0.002", 380.0, 611.0, 1),
+        ];
+
+        let tables = detect_booktabs_tables_from_lines(&items, &lines, 1);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].cells[0].len(), 4);
+        assert_eq!(tables[0].cells[1][1], "SE<sup>a</sup>");
+        assert_eq!(tables[0].cells[1][3], "p-Value<sup>b</sup>");
+        assert_eq!(tables[0].cells[2], vec!["Baseline", "0.18", "-13.7", "0.001"]);
+    }
+
+    #[test]
+    fn test_booktabs_preserves_columns_across_spanning_subheading_and_equation() {
+        let lines = vec![
+            make_hline(700.0, 45.0, 450.0, 1),
+            make_hline(680.0, 45.0, 450.0, 1),
+            make_hline(560.0, 45.0, 450.0, 1),
+        ];
+        let mut eq = make_item("E(x) = -2.5(pH) + 0.2(t) + 41.8", 55.0, 666.0, 1);
+        eq.width = 290.0;
+        let mut eq_rhs = make_item("+ e", 355.0, 666.0, 1);
+        eq_rhs.width = 25.0;
+        let mut sub = make_item("BLOCK-RELATED", 48.0, 652.0, 1);
+        sub.width = 85.0;
+        let mut items = vec![
+            make_item("Contrast", 48.0, 688.0, 1),
+            make_item("Area", 120.0, 688.0, 1),
+            make_item("SE", 260.0, 688.0, 1),
+            make_item("p-Value", 360.0, 688.0, 1),
+            eq,
+            eq_rhs,
+            sub,
+        ];
+        for (i, (c, a, s, p)) in [
+            ("L-R", "Cuneus", "0.18", "0.001"),
+            ("R-L", "Lingual", "0.23", "0.002"),
+            ("L-R", "Fusiform", "0.12", "0.000"),
+            ("R-L", "Calcarine", "0.15", "0.004"),
+            ("L-R", "Precuneus", "0.19", "0.003"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 636.0 - i as f32 * 14.0;
+            items.push(make_item(c, 48.0, y, 1));
+            items.push(make_item(a, 120.0, y, 1));
+            items.push(make_item(s, 260.0, y, 1));
+            items.push(make_item(p, 360.0, y, 1));
+        }
+
+        let tables = detect_booktabs_tables_from_lines(&items, &lines, 1);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].cells[0], vec!["Contrast", "Area", "SE", "p-Value"]);
+        assert_eq!(
+            tables[0].cells.last().unwrap(),
+            &vec!["L-R", "Precuneus", "0.19", "0.003"]
+        );
+    }
+
+    #[test]
+    fn test_booktabs_splits_roman_numeral_table_captions() {
+        assert!(numbered_table_caption("TABLE I"));
+        assert!(numbered_table_caption("TABLE II AVERAGE PERFORMANCE"));
+        assert!(numbered_table_caption("Table 3. Continued."));
+        assert!(!numbered_table_caption("Table of contents"));
+    }
+
+    #[test]
+    fn test_booktabs_rejects_two_column_ruled_prose_and_vertical_grids() {
+        // Two-column running prose bracketed by 3 horizontal rules must be rejected.
+        let lines = vec![
+            make_hline(700.0, 40.0, 540.0, 1),
+            make_hline(680.0, 40.0, 540.0, 1),
+            make_hline(560.0, 40.0, 540.0, 1),
+        ];
+        let mut items = vec![
+            make_item("Introduction and background notes", 45.0, 688.0, 1),
+            make_item("Related work and discussion notes", 300.0, 688.0, 1),
+        ];
+        let left_lines = [
+            "The experimental apparatus was assembled in",
+            "the laboratory during the spring season and",
+            "calibrated carefully against reference gauges",
+            "before any final measurements were collected",
+        ];
+        let right_lines = [
+            "Previous investigations reported comparable",
+            "trends across multiple geographic basins yet",
+            "left open the question of long-term drift in",
+            "the primary calibration sensors used below",
+        ];
+        for (i, (l, r)) in left_lines.iter().zip(right_lines.iter()).enumerate() {
+            let y = 664.0 - i as f32 * 14.0;
+            let mut li = make_item(l, 45.0, y, 1);
+            li.width = 220.0;
+            let mut ri = make_item(r, 300.0, y, 1);
+            ri.width = 220.0;
+            items.push(li);
+            items.push(ri);
+        }
+        assert!(detect_booktabs_tables_from_lines(&items, &lines, 1).is_empty());
+
+        // A table with >= 3 vertical dividers is a physical grid, not booktabs.
+        let grid_lines = vec![
+            make_hline(700.0, 50.0, 350.0, 1),
+            make_hline(680.0, 50.0, 350.0, 1),
+            make_hline(620.0, 50.0, 350.0, 1),
+            make_vline(50.0, 620.0, 700.0, 1),
+            make_vline(200.0, 620.0, 700.0, 1),
+            make_vline(350.0, 620.0, 700.0, 1),
+        ];
+        let grid_items = vec![
+            make_item("Reagents", 60.0, 688.0, 1),
+            make_item("Equipment", 210.0, 688.0, 1),
+            make_item("DNA tube", 60.0, 662.0, 1),
+            make_item("Rack", 210.0, 662.0, 1),
+            make_item("Buffer", 60.0, 646.0, 1),
+            make_item("Pipet", 210.0, 646.0, 1),
+        ];
+        // Booktabs-only path defers because band_x_count == 3.
+        assert!(detect_booktabs_tables_from_lines(&grid_items, &grid_lines, 1).is_empty());
+        // Full line detector recovers the physical 2x2 boxed grid cleanly.
+        let full = detect_tables_from_lines(&grid_items, &grid_lines, 1);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].cells.len(), 2);
     }
 }

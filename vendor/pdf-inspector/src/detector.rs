@@ -2344,6 +2344,7 @@ pub(crate) fn page_ocr_signals_from(
 
     PageOcrSignals {
         template_image_needs_ocr: needs_ocr_for_template_image,
+        has_covering_image: analysis.has_covering_image,
         has_vector_text: analysis.has_vector_text,
         has_invisible_text_layer: analysis.has_invisible_text_layer,
         ocr_layer: analysis.ocr_layer,
@@ -2357,6 +2358,9 @@ pub(crate) struct PageOcrSignals {
     /// The page's template image is a scan needing OCR rather than a
     /// watermark, letterhead or figure under a text page.
     pub(crate) template_image_needs_ocr: bool,
+    /// markitai: An image is actually drawn covering the page area (true scan
+    /// background, as opposed to an inline high-resolution figure/screenshot).
+    pub(crate) has_covering_image: bool,
     /// The page's text is drawn as vector outlines.
     pub(crate) has_vector_text: bool,
     /// Every text-showing operator on the page is invisible while an image
@@ -3759,6 +3763,93 @@ mod tests {
             !needs_ocr,
             "a text page with a background image must stay native"
         );
+    }
+
+    #[test]
+    fn test_inline_non_covering_high_res_figure_with_prose_stays_native() {
+        // Digital document page with a high-resolution inline figure (exceeds
+        // pixel template threshold, but drawn at small non-covering scale) and
+        // 6 long text-line operators (>150 readable chars). `extract_pages_markdown_mem`
+        // must keep the native text instead of flagging the page as scanned.
+        use lopdf::{dictionary, Stream};
+
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let catalog_id = doc.new_object_id();
+        let font_id = doc.add_object(Object::Dictionary(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        }));
+        let img_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1200,
+                "Height" => 700,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8; 16],
+        )));
+        // Draw the high-res image at 200x120pt on a 612x792pt page (< 5% area,
+        // so `has_covering_image == false`) alongside 6 long prose lines.
+        let mut content = b"q 200 0 0 120 72 480 cm /Im0 Do Q BT /F1 11 Tf ".to_vec();
+        let prose = [
+            "Although legacy software releases no longer receive routine security patches,",
+            "many archival workflows still depend on reproducible documentation and clear",
+            "reference manuals to inspect historical configurations accurately across teams.",
+            "This page embeds a compact illustrative banner figure above two paragraphs of",
+            "clean digital text encoded in six line-level operators that must never be lost",
+            "to false scan detection when extracting native Markdown pages from the file.",
+        ];
+        for (i, line) in prose.iter().enumerate() {
+            let y = 440 - i as i32 * 14;
+            content.extend_from_slice(format!("1 0 0 1 72 {y} Tm ({line}) Tj ").as_bytes());
+        }
+        content.extend_from_slice(b"ET");
+        let content_id = doc.add_object(Object::Stream(Stream::new(dictionary! {}, content)));
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                    "XObject" => dictionary! { "Im0" => Object::Reference(img_id) },
+                },
+                "Contents" => Object::Reference(content_id),
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        doc.objects.insert(
+            catalog_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => Object::Reference(pages_id),
+            }),
+        );
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let sig = page_ocr_signals(&doc, page_id);
+        assert!(sig.template_image_needs_ocr);
+        assert!(!sig.has_covering_image);
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save synthetic pdf");
+        let extracted = crate::extract_pages_markdown_mem(&bytes, None).expect("extract pages");
+        assert_eq!(extracted.pages.len(), 1);
+        assert!(!extracted.pages[0].needs_ocr, "digital prose page with inline figure must stay native");
+        assert!(extracted.pages[0].markdown.contains("reproducible documentation"));
     }
 
     // ---------- P2 tests: Form XObject font traversal ----------

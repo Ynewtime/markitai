@@ -2189,28 +2189,51 @@ fn extract_pages_markdown_from_doc(
                     },
                 )
             };
-            let original = render(page_items, &page_number_removal_mask, false);
-            if let Some(groups) = columns.filter(|_| !original.contains('|')) {
-                let ordered = groups
-                    .parts
-                    .into_iter()
-                    .filter(|(items, _)| !items.is_empty())
-                    .map(|(items, mask)| render(items, &mask, true))
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                if transcript_columns::same_text(
-                    &original,
-                    &ordered,
-                    &groups.removed,
-                    groups.hyphens,
-                ) {
-                    source_lines = groups.labels;
-                    ordered
+            // markitai: when a scan's invisible OCR layer has no vector/struct
+            // table geometry and `transcript_columns::partition` already proved
+            // dense two-column prose, skip heuristic table detection on the
+            // conservation baseline too — otherwise the heuristic table detector
+            // hallucinates a multi-column pipe table across the two prose
+            // columns and `original.contains('|')` discards the clean column
+            // split.
+            let no_vector_tables =
+                page_rects.is_empty() && page_lines.is_empty() && struct_tables.is_empty();
+            if let Some(groups) = columns {
+                let original = render(page_items, &page_number_removal_mask, no_vector_tables);
+                if no_vector_tables || !original.contains('|') {
+                    let ordered = groups
+                        .parts
+                        .into_iter()
+                        .filter(|(items, _)| !items.is_empty())
+                        .map(|(items, mask)| render(items, &mask, true))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let conserved = if no_vector_tables {
+                        transcript_columns::same_text_prose(
+                            &original,
+                            &ordered,
+                            &groups.removed,
+                            groups.hyphens,
+                        )
+                    } else {
+                        transcript_columns::same_text(
+                            &original,
+                            &ordered,
+                            &groups.removed,
+                            groups.hyphens,
+                        )
+                    };
+                    if conserved {
+                        source_lines = groups.labels;
+                        ordered
+                    } else {
+                        original
+                    }
                 } else {
                     original
                 }
             } else {
-                original
+                render(page_items, &page_number_removal_mask, false)
             }
         };
 
@@ -2290,7 +2313,17 @@ fn extract_pages_markdown_from_doc(
         let has_gid = gid_pages.contains(&page_1idx);
         let gid_dominates = has_gid && tally.readable < MIN_READABLE_CHARS;
         let signals = page_signals.get(&page_1idx).copied().unwrap_or_default();
-        let has_template_image = signals.template_image_needs_ocr && layer.is_none();
+        // markitai: a digital text page carrying an inline high-resolution
+        // figure/screenshot (`!has_covering_image`) whose few `TJ` operators
+        // packed long lines below the 10-op scan floor already yielded
+        // substantial clean decoded text (`tally.readable >= 150`); do not
+        // misclassify it as a scanned image page.
+        let has_template_image = signals.template_image_needs_ocr
+            && layer.is_none()
+            && !(!signals.has_covering_image
+                && !has_decoding_issue
+                && tally.readable >= 150
+                && !is_garbage_text(&md));
         let has_vector_text = signals.has_vector_text;
         let has_invisible_text_layer = signals.has_invisible_text_layer && layer.is_none();
         // First among a page's reasons, as classification's

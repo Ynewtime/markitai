@@ -646,6 +646,72 @@ pub(crate) fn parse_simple_font_widths(
         0.001 // Standard 1000-unit system
     };
 
+    // markitai: TeX/custom Type1 subsets often set `/Encoding` with `/Differences`
+    // and no `/BaseEncoding`, using codes < 32 for ligatures/quotes while leaving
+    // slot 32 unmapped (with a 500-unit default/visiblespace width) or remapping
+    // slot 32 to a visible glyph. In a proportional 1000-unit font, that bogus
+    // width raises `word_gap_threshold` above tight justified `TJ` word gaps
+    // (e.g. -195). Adjust only `space_width`, never the glyph's advance in `widths`.
+    if space_width > 250 && (units_scale - 0.001).abs() <= 0.0005 {
+        let mut min_w = u16::MAX;
+        let mut max_w = 0u16;
+        for &w in widths.values() {
+            if w > 0 {
+                min_w = min_w.min(w);
+                max_w = max_w.max(w);
+            }
+        }
+        let proportional = min_w < max_w;
+        if proportional {
+            if let Some(enc_dict) = font_dict
+                .get(b"Encoding")
+                .ok()
+                .and_then(|o| resolve_dict(doc, o))
+            {
+                let has_base_encoding = enc_dict.get(b"BaseEncoding").is_ok();
+                if let Some(diffs) = enc_dict
+                    .get(b"Differences")
+                    .ok()
+                    .and_then(|o| resolve_array(doc, o))
+                {
+                    let mut code: u16 = 0;
+                    let mut code32_name: Option<&[u8]> = None;
+                    let mut mapped_space_width: Option<u16> = None;
+                    for item in diffs {
+                        match item {
+                            Object::Integer(n) if (0..=255).contains(n) => {
+                                code = *n as u16;
+                            }
+                            Object::Name(name) => {
+                                if code == 32 {
+                                    code32_name = Some(name.as_slice());
+                                }
+                                if name.as_slice() == b"space" {
+                                    if let Some(&w) = widths.get(&code) {
+                                        if w > 0 {
+                                            mapped_space_width = Some(
+                                                mapped_space_width.map_or(w, |cur| cur.min(w)),
+                                            );
+                                        }
+                                    }
+                                }
+                                code = code.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                    let code32_is_non_space =
+                        code32_name.is_some_and(|n| n != b"space" && n != b"nbspace");
+                    let unmapped_custom_tex_slot =
+                        !has_base_encoding && first_char < 32 && code32_name.is_none() && space_width >= 400;
+                    if code32_is_non_space || unmapped_custom_tex_slot {
+                        space_width = mapped_space_width.unwrap_or(250);
+                    }
+                }
+            }
+        }
+    }
+
     // If space width wasn't found in the table, estimate from font metrics.
     // The default of 250 is calibrated for standard 1000-unit fonts (units_scale=0.001).
     // For Type3 fonts with different coordinate systems, use average glyph width instead.
@@ -8014,6 +8080,55 @@ end",
             make_font_info(&[], 1000, true).fixed_pitch_by_advance(),
             None
         );
+    }
+
+    #[test]
+    fn parse_simple_font_widths_resets_unmapped_custom_tex_space_width() {
+        use lopdf::dictionary;
+
+        // Custom TeX Type1 subset: FirstChar=16, /Encoding with /Differences
+        // and no /BaseEncoding, slot 32 unmapped with bogus 500-unit width.
+        let doc = Document::with_version("1.4");
+        let mut widths: Vec<Object> = (16..=90)
+            .map(|c| Object::Integer(if c == 32 { 500 } else if c % 2 == 0 { 444 } else { 722 }))
+            .collect();
+        let enc_dict = dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                Object::Integer(16),
+                Object::Name(b"dotlessi".to_vec()),
+                Object::Integer(65),
+                Object::Name(b"A".to_vec()),
+            ],
+        };
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "FirstChar" => 16,
+            "LastChar" => 90,
+            "Widths" => widths.clone(),
+            "Encoding" => Object::Dictionary(enc_dict),
+        };
+        let info = parse_simple_font_widths(&doc, &font_dict).expect("widths parsed");
+        assert_eq!(info.space_width, 250);
+        // Actual glyph advance in `widths` stays untouched.
+        assert_eq!(info.widths.get(&32).copied(), Some(500));
+
+        // Monospace font (uniform widths) must keep its uniform space width.
+        widths.fill(Object::Integer(600));
+        let mono_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "FirstChar" => 16,
+            "LastChar" => 90,
+            "Widths" => widths,
+            "Encoding" => Object::Dictionary(dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![Object::Integer(16), Object::Name(b"dotlessi".to_vec())],
+            }),
+        };
+        let mono = parse_simple_font_widths(&doc, &mono_dict).expect("mono widths parsed");
+        assert_eq!(mono.space_width, 600);
     }
 }
 

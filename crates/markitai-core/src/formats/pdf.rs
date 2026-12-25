@@ -319,6 +319,10 @@ fn image_bytes(
 struct GraphicsState {
     render_mode: i64,
     font_size: f32,
+    /// Per-axis Type 3 font em-scale derived from `/FontMatrix` and `/FontBBox`
+    /// (`1.0` for standard fonts whose implicit glyph space is 1/1000 em).
+    font_scale_x: f32,
+    font_scale_y: f32,
     /// Horizontal text scaling (`Tz`, percent; PDF default 100.0).
     horiz_scale: f32,
     /// Area scale (square root of the determinant) of the transformation
@@ -343,6 +347,8 @@ impl Default for GraphicsState {
         Self {
             render_mode: 0,
             font_size: 12.0,
+            font_scale_x: 1.0,
+            font_scale_y: 1.0,
             horiz_scale: 100.0,
             ctm_scale: 1.0,
             text_scale: 1.0,
@@ -366,15 +372,23 @@ impl GraphicsState {
         if combined.iter().take(4).all(|v| v.is_finite()) {
             let x_axis = combined[0].hypot(combined[1]);
             let y_axis = combined[2].hypot(combined[3]);
-            let x_size = (self.font_size * x_axis * (self.horiz_scale / 100.0)).abs();
-            let y_size = (self.font_size * y_axis).abs();
+            let x_size =
+                (self.font_size * self.font_scale_x * x_axis * (self.horiz_scale / 100.0)).abs();
+            let y_size = (self.font_size * self.font_scale_y * y_axis).abs();
             x_size.min(y_size)
         } else {
-            (self.font_size * self.ctm_scale * self.text_scale * (self.horiz_scale / 100.0)).abs()
+            let font_scale = self.font_scale_x.min(self.font_scale_y);
+            (self.font_size
+                * font_scale
+                * self.ctm_scale
+                * self.text_scale
+                * (self.horiz_scale / 100.0))
+                .abs()
         }
     }
 
     fn suspicious(self) -> Option<&'static str> {
+        let font_scale = self.font_scale_x.min(self.font_scale_y);
         if matches!(self.render_mode, 3 | 7) {
             Some(INVISIBLE_RENDERING)
         } else if (matches!(self.render_mode, 0 | 4) && self.fill_alpha <= 0.01)
@@ -384,7 +398,7 @@ impl GraphicsState {
                 && self.stroke_alpha <= 0.01)
         {
             Some("transparent text graphics state")
-        } else if (self.font_size * self.ctm_scale * self.text_scale).abs() <= 1.0
+        } else if (self.font_size * font_scale * self.ctm_scale * self.text_scale).abs() <= 1.0
             || self.effective_min_axis_size() <= 1.0
         {
             Some("text at one point or smaller")
@@ -2551,9 +2565,134 @@ fn readable_fallback(text: &str) -> bool {
     {
         return false;
     }
-    let visible = text.chars().filter(|ch| !ch.is_whitespace()).count();
-    let alphanumeric = text.chars().filter(|ch| ch.is_alphanumeric()).count();
+    let (cleaned, _) = text_trust::strip_dot_leaders(text);
+    let visible = cleaned.chars().filter(|ch| !ch.is_whitespace()).count();
+    let alphanumeric = cleaned.chars().filter(|ch| ch.is_alphanumeric()).count();
     alphanumeric >= 20 && alphanumeric * 100 >= visible * 55
+}
+
+/// Rescue clean Table-of-Contents / index pages whose repeated dot-leaders
+/// (including spaced `. . . .` leaders) tripped the page reader's
+/// non-alphanumeric garbage heuristic.
+/// Returns `true` when rescued via raw `lopdf` text (meaning positioned
+/// `pdf_inspector` items were dropped and `layout.rs` must not overwrite it).
+fn recover_dot_leader_page(
+    pdf: &lopdf::Document,
+    loaded: Option<&pdf_inspector::LoadedPdf>,
+    number: u32,
+    page: &mut pdf_inspector::PageMarkdown,
+    inspection: &PageInspection,
+) -> bool {
+    if !page.needs_ocr
+        || page.ocr_reason.as_deref() != Some(pdf_inspector::OCR_REASON_SUSPECTED_GARBLED_TEXT)
+        || !inspection.signals.is_empty()
+        || !inspection.warnings.is_empty()
+        || !inspection.images.is_empty()
+    {
+        return false;
+    }
+    let alnum_after_leaders = |s: &str| {
+        let (cleaned, _) = text_trust::strip_dot_leaders(s);
+        cleaned.chars().filter(|ch| ch.is_alphanumeric()).count()
+    };
+    let mut joined_opt: Option<String> = None;
+    let mut top_heading: Option<String> = None;
+    if let Some(loaded_pdf) = loaded
+        && let Ok((items, _)) = loaded_pdf.text_with_positions_and_rotations(
+            Some(&HashSet::from([number])),
+            pdf_inspector::PositionOptions::new(),
+        )
+    {
+        let mut text_items: Vec<&pdf_inspector::TextItem> = items
+            .iter()
+            .filter(|i| {
+                matches!(i.item_type, pdf_inspector::types::ItemType::Text)
+                    && !i.text.trim().is_empty()
+            })
+            .collect();
+        if !text_items.is_empty() {
+            text_items.sort_by(|a, b| {
+                let dy = b.y - a.y;
+                if dy.abs() <= a.font_size.max(b.font_size).max(1.0) * 0.35 {
+                    a.x.total_cmp(&b.x)
+                } else {
+                    b.y.total_cmp(&a.y)
+                }
+            });
+            let mut sizes: Vec<f32> = text_items.iter().map(|i| i.font_size).collect();
+            sizes.sort_by(f32::total_cmp);
+            let median_fs = sizes[sizes.len() / 2];
+            if text_items[0].font_size >= median_fs * 1.2 {
+                let first_y = text_items[0].y;
+                let heading_line: String = text_items
+                    .iter()
+                    .take_while(|i| (first_y - i.y).abs() <= i.font_size.max(1.0) * 0.35)
+                    .map(|i| i.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !heading_line.is_empty() && heading_line.len() <= 80 {
+                    top_heading = Some(heading_line);
+                }
+            }
+            let mut joined = String::new();
+            let mut prev_y: Option<f32> = None;
+            let mut prev_fs = 10.0f32;
+            for item in text_items {
+                if let Some(py) = prev_y {
+                    if (py - item.y).abs() > prev_fs.max(item.font_size).max(1.0) * 0.35 {
+                        joined.push('\n');
+                    } else if !joined.ends_with(' ') && !item.text.starts_with(' ') {
+                        joined.push(' ');
+                    }
+                }
+                joined.push_str(&item.text);
+                prev_y = Some(item.y);
+                prev_fs = item.font_size;
+            }
+            joined_opt = Some(joined);
+        }
+    }
+    let raw_opt = pdf
+        .extract_text_with_limit(&[number], MAX_STREAM_BYTES)
+        .ok()
+        .filter(|text| text_trust::is_clean_dot_leader_page(text));
+    let joined_alnum = joined_opt.as_deref().map_or(0, alnum_after_leaders);
+    let raw_alnum = raw_opt.as_deref().map_or(0, alnum_after_leaders);
+    // Prefer positioned extraction only when `drop_undecodable_runs` did not
+    // strip a substantial share of the page's spaced-dot TOC entries.
+    if let Some(joined) = joined_opt
+        && text_trust::is_clean_dot_leader_page(&joined)
+        && raw_alnum <= joined_alnum.saturating_add(20)
+    {
+        page.markdown = joined;
+        page.needs_ocr = false;
+        page.ocr_reason = None;
+        return false;
+    }
+    if let Some(raw) = raw_opt {
+        let mut lines_out = Vec::new();
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let escaped = super::escape(trimmed);
+            if idx == 0
+                && top_heading
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(trimmed))
+            {
+                lines_out.push(format!("# {escaped}\n"));
+            } else {
+                lines_out.push(escaped);
+            }
+        }
+        page.markdown = lines_out.join("\n");
+        page.needs_ocr = false;
+        page.ocr_reason = None;
+        return true;
+    }
+    false
 }
 
 fn recover_plain_text(
@@ -3312,13 +3451,16 @@ fn extract_pages_inner(
                 }
             }
             let inspection = &inspections[&number];
+            let raw_dot_leader_rescue =
+                recover_dot_leader_page(pdf, loaded.as_ref().ok(), number, page, inspection);
             recover_plain_text(pdf, number, id, page, inspection, &mut document.warnings);
             // A text layer that is there but wrong goes to OCR like a scan,
             // before layout reads it.
             if let Some(verdict) = trust.judge(page) {
                 layer_verdicts.insert(number, verdict);
             }
-            if !page.needs_ocr
+            if !raw_dot_leader_rescue
+                && !page.needs_ocr
                 && !page.markdown.trim().is_empty()
                 && let Some(geometry) = shapes.remove(&number)
             {

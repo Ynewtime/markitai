@@ -2341,6 +2341,197 @@ fn short_prose_columns(per_column_lines: &[Vec<TextLine>], columns: &[ColumnRegi
     })
 }
 
+/// markitai: Independent visual panels / slide cards (e.g. 3-column charts or
+/// product-comparison cards) whose line count falls below `is_newspaper_layout`'s
+/// 15-line floor and whose chart/label text doesn't meet `short_prose_columns`'s
+/// 60%-fill prose gate. Distinguished from borderless tables by wide columns
+/// (≥ 180pt), wide physical gutters (≥ 40pt), substantial vertical overlap,
+/// and low cross-column Y-alignment in the body (real tables share row baselines
+/// across columns; independent chart/card panels do not).
+fn independent_panel_columns(per_column_lines: &[Vec<TextLine>], columns: &[ColumnRegion]) -> bool {
+    if per_column_lines.len() != columns.len() || columns.len() < 2 {
+        return false;
+    }
+    let min_lines = per_column_lines.iter().map(|c| c.len()).min().unwrap_or(0);
+    if !(8..15).contains(&min_lines) {
+        return false;
+    }
+    if columns.iter().any(|c| c.x_max - c.x_min < 180.0) {
+        return false;
+    }
+    // Check actual physical gutters between adjacent columns' content bounds.
+    // Ignore isolated top-of-column stragglers (> 40pt above the next line)
+    // when computing the column Y overlap so a page title sitting in column 0
+    // does not skew the header/body boundary.
+    let mut col_x_bounds: Vec<(f32, f32)> = Vec::with_capacity(per_column_lines.len());
+    let mut col_y_bounds: Vec<(f32, f32)> = Vec::with_capacity(per_column_lines.len());
+    for lines in per_column_lines {
+        let core_start = if lines.len() >= 3 && lines[0].y - lines[1].y > 40.0 {
+            1
+        } else {
+            0
+        };
+        let mut x_lo = f32::INFINITY;
+        let mut x_hi = f32::NEG_INFINITY;
+        let mut y_lo = f32::INFINITY;
+        let mut y_hi = f32::NEG_INFINITY;
+        for line in &lines[core_start..] {
+            y_lo = y_lo.min(line.y);
+            y_hi = y_hi.max(line.y);
+            for item in &line.items {
+                x_lo = x_lo.min(item.x);
+                x_hi = x_hi.max(item.x + effective_width(item));
+            }
+        }
+        col_x_bounds.push((x_lo, x_hi));
+        col_y_bounds.push((y_lo, y_hi));
+    }
+    if col_x_bounds.windows(2).any(|w| w[1].0 - w[0].1 < 40.0) {
+        return false;
+    }
+    let overall_y_min = col_y_bounds
+        .iter()
+        .map(|b| b.0)
+        .fold(f32::INFINITY, f32::min);
+    let overall_y_max = col_y_bounds
+        .iter()
+        .map(|b| b.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let total_span = overall_y_max - overall_y_min;
+    if total_span <= 1.0 {
+        return false;
+    }
+    let overlap_min = col_y_bounds
+        .iter()
+        .map(|b| b.0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let overlap_max = col_y_bounds
+        .iter()
+        .map(|b| b.1)
+        .fold(f32::INFINITY, f32::min);
+    let overlap_span = (overlap_max - overlap_min).max(0.0);
+    if overlap_span < total_span * 0.50 {
+        return false;
+    }
+    // Below the top 15% header band of the shared overlap region, check
+    // cross-column Y-alignment of the shortest column's body lines. A real
+    // borderless table aligns rows across every column (all N-1 other columns
+    // for 3+ columns, or the other column for 2 columns); independent chart
+    // or card panels do not share full-row baselines in their body.
+    let body_ceiling = overlap_max - overlap_span * 0.15;
+    let (smallest_idx, _) = per_column_lines
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, c)| c.len())
+        .unwrap();
+    let body_lines: Vec<&TextLine> = per_column_lines[smallest_idx]
+        .iter()
+        .filter(|l| l.y <= body_ceiling)
+        .collect();
+    if body_lines.len() < 5 {
+        return false;
+    }
+    let required_other_cols = if columns.len() >= 3 {
+        columns.len() - 1
+    } else {
+        1
+    };
+    let mut aligned = 0usize;
+    for line in &body_lines {
+        let matches = per_column_lines
+            .iter()
+            .enumerate()
+            .filter(|&(ci, col)| {
+                ci != smallest_idx && col.iter().any(|ol| (ol.y - line.y).abs() <= 3.5)
+            })
+            .count();
+        if matches >= required_other_cols {
+            aligned += 1;
+        }
+    }
+    (aligned as f32 / body_lines.len() as f32) < 0.35
+}
+
+/// markitai: Split a synchronized smaller-font bottom footnote band out of
+/// two-column newspaper prose so body columns read together before footnote
+/// columns (`[body_left, body_right, foot_left, foot_right]`).
+fn split_synchronized_footnote_band(
+    core_columns: &mut [Vec<TextLine>],
+) -> Option<Vec<Vec<TextLine>>> {
+    if core_columns.len() != 2 || core_columns.iter().any(|c| c.len() < 6) {
+        return None;
+    }
+    let line_fs = |line: &TextLine| -> f32 {
+        line.items
+            .iter()
+            .map(|i| i.font_size)
+            .fold(0.0_f32, f32::max)
+    };
+    let median_fs = |lines: &[TextLine]| -> f32 {
+        let mut sizes: Vec<f32> = lines.iter().map(line_fs).collect();
+        crate::sort::f32_ascending(&mut sizes);
+        sizes[sizes.len() / 2]
+    };
+    let mut split_points = [0usize; 2];
+    let mut body_sizes = [0.0f32; 2];
+    let mut foot_tops = [0.0f32; 2];
+    for (ci, col) in core_columns.iter().enumerate() {
+        let mut best: Option<(usize, f32)> = None;
+        for k in 3..=col.len() - 3 {
+            let gap = col[k - 1].y - col[k].y;
+            let upper_fs = median_fs(&col[..k]);
+            let lower_fs = median_fs(&col[k..]);
+            if upper_fs <= 0.0 || lower_fs > upper_fs * 0.86 {
+                continue;
+            }
+            let mut upper_gaps: Vec<f32> = col[..k]
+                .windows(2)
+                .map(|w| w[0].y - w[1].y)
+                .filter(|&g| g > 0.5)
+                .collect();
+            if upper_gaps.is_empty() {
+                continue;
+            }
+            crate::sort::f32_ascending(&mut upper_gaps);
+            let body_leading = upper_gaps[upper_gaps.len() / 2];
+            if gap < (body_leading * 1.6).max(upper_fs * 1.8) {
+                continue;
+            }
+            // Every line in the upper section must be near body size, and
+            // most lines in the lower section must stay at footnote size.
+            let upper_consistent = col[..k]
+                .iter()
+                .filter(|l| line_fs(l) >= upper_fs * 0.92)
+                .count()
+                * 5
+                >= k * 4;
+            let lower_consistent = col[k..]
+                .iter()
+                .filter(|l| line_fs(l) <= upper_fs * 0.88)
+                .count()
+                * 5
+                >= (col.len() - k) * 4;
+            if upper_consistent && lower_consistent && best.is_none_or(|(_, g)| gap > g) {
+                best = Some((k, gap));
+            }
+        }
+        let (k, _) = best?;
+        split_points[ci] = k;
+        body_sizes[ci] = median_fs(&col[..k]);
+        foot_tops[ci] = col[k].y;
+    }
+    let body_fs = body_sizes[0].min(body_sizes[1]);
+    if (body_sizes[0] - body_sizes[1]).abs() > 1.5 || (foot_tops[0] - foot_tops[1]).abs() > body_fs * 2.5
+    {
+        return None;
+    }
+    let mut foot_cols = Vec::with_capacity(2);
+    for (ci, col) in core_columns.iter_mut().enumerate() {
+        foot_cols.push(col.split_off(split_points[ci]));
+    }
+    Some(foot_cols)
+}
+
 /// Split column lines into a core cluster and stragglers.
 /// The core is the largest group of consecutive lines separated by normal
 /// line spacing. Lines in other groups (header remnants, per-word items from
@@ -2856,9 +3047,14 @@ fn order_columns_with_policy(
             // Process spanning items as their own group
             let spanning_lines = group_single_column(spanning_items, adaptive_threshold, page_rtl);
 
+            let panel_columns = !band_validated
+                && !is_newspaper_layout(&per_column_lines, columns)
+                && !short_prose_columns(&per_column_lines, columns)
+                && independent_panel_columns(&per_column_lines, columns);
             let is_newspaper = band_validated
                 || is_newspaper_layout(&per_column_lines, columns)
-                || short_prose_columns(&per_column_lines, columns);
+                || short_prose_columns(&per_column_lines, columns)
+                || panel_columns;
             debug!(
                 "page {}: layout={}",
                 page,
@@ -2883,10 +3079,76 @@ fn order_columns_with_policy(
                         col_stragglers.push(Vec::new());
                         continue;
                     }
+                    if panel_columns {
+                        // Independent chart/card panels naturally contain a
+                        // large vertical gap between the panel title and its
+                        // figure labels. Only peel off a lone page-level
+                        // header sitting far (> 40pt) above the panel's own
+                        // top, never the panel's own heading block.
+                        if col.len() >= 3 && col[0].y - col[1].y > 40.0 {
+                            let mut col = col;
+                            let head = col.remove(0);
+                            core_columns.push(col);
+                            col_stragglers.push(vec![head]);
+                        } else {
+                            core_columns.push(col);
+                            col_stragglers.push(Vec::new());
+                        }
+                        continue;
+                    }
                     let (core, stragglers) = split_column_stragglers(col);
                     core_columns.push(core);
                     col_stragglers.push(stragglers);
                 }
+
+                // markitai: when one column starts well above the paired
+                // columns (e.g. a figure caption beside an image above the
+                // 2-column body) and is separated from the paired body by a
+                // clear vertical gap + font-size step, promote that upper
+                // cluster to `stragglers` so it lands in `above` instead of
+                // interrupting the body flow.
+                if !band_validated && core_columns.len() >= 2 {
+                    let min_col_top = core_columns
+                        .iter()
+                        .filter(|c| !c.is_empty())
+                        .map(|c| c[0].y)
+                        .fold(f32::INFINITY, f32::min);
+                    for (core, stragglers) in
+                        core_columns.iter_mut().zip(col_stragglers.iter_mut())
+                    {
+                        if core.len() < 4 || core[0].y <= min_col_top + 20.0 {
+                            continue;
+                        }
+                        if let Some(split_at) = (1..core.len()).find(|&k| {
+                            let gap = core[k - 1].y - core[k].y;
+                            let upper_fs = core[k - 1]
+                                .items
+                                .iter()
+                                .map(|i| i.font_size)
+                                .fold(0.0_f32, f32::max);
+                            let lower_fs = core[k]
+                                .items
+                                .iter()
+                                .map(|i| i.font_size)
+                                .fold(0.0_f32, f32::max);
+                            (core[k].y - min_col_top).abs() <= 6.0
+                                && gap >= (upper_fs * 2.0).max(20.0)
+                                && (upper_fs - lower_fs).abs() >= 1.0
+                        }) {
+                            let rest = core.split_off(split_at);
+                            stragglers.extend(std::mem::replace(core, rest));
+                        }
+                    }
+                }
+
+                // markitai: separate a synchronized smaller-font bottom
+                // footnote band across two columns so body text finishes
+                // reading across both columns before footnotes begin.
+                let footnote_columns = if !band_validated {
+                    split_synchronized_footnote_band(&mut core_columns)
+                } else {
+                    None
+                };
 
                 // col_top = min of max Y across core columns
                 let col_top = core_columns
@@ -2952,6 +3214,11 @@ fn order_columns_with_policy(
                 all_lines.extend(above);
                 for col in core_columns {
                     all_lines.extend(col);
+                }
+                if let Some(foot_cols) = footnote_columns {
+                    for fc in foot_cols {
+                        all_lines.extend(fc);
+                    }
                 }
                 for cb in col_below {
                     all_lines.extend(cb);
@@ -3170,6 +3437,85 @@ fn columns_match(a: &[ColumnRegion], b: &[ColumnRegion]) -> bool {
 /// the wrong buckets). Gutter jitter alone never engages. Otherwise returns
 /// `None` and the caller keeps the page-level ordering, so pages the flat
 /// column model already explains are untouched.
+/// markitai: Shorter prose-card bands (e.g. a 3-column feature-card strip on a
+/// slide below a full-width header, 4–7 lines per column) that fall under
+/// `columns_have_prose`'s 8-line floor. Requires wide columns (≥ 150pt),
+/// genuine multi-word prose sentences filling ≥ 60% of each column, and low
+/// item fragmentation (≤ 2.5 items/line) so tables never qualify.
+fn columns_have_short_prose_cards(columns: &[ColumnRegion], items: &[&TextItem]) -> bool {
+    const Y_TOL: f32 = 3.0;
+    if columns.len() < 2 {
+        return false;
+    }
+    for col in columns {
+        let col_width = col.x_max - col.x_min;
+        if col_width < 150.0 {
+            return false;
+        }
+        let mut col_items: Vec<&TextItem> = items
+            .iter()
+            .filter(|i| {
+                let center = i.x + effective_width(i) / 2.0;
+                center >= col.x_min && center <= col.x_max
+            })
+            .copied()
+            .collect();
+        if col_items.len() < 4 {
+            return false;
+        }
+        crate::sort::stable(&mut col_items, &mut |a, b| {
+            b.line_y().total_cmp(&a.line_y())
+        });
+        let mut lines: Vec<Vec<&TextItem>> = Vec::new();
+        for item in col_items {
+            if let Some(last) = lines.last_mut() {
+                if (last[0].line_y() - item.line_y()).abs() < Y_TOL {
+                    last.push(item);
+                    continue;
+                }
+            }
+            lines.push(vec![item]);
+        }
+        if !(4..8).contains(&lines.len()) {
+            return false;
+        }
+        let total_items: usize = lines
+            .iter()
+            .map(|l| l.iter().filter(|i| !i.is_script()).count())
+            .sum();
+        if (total_items as f32 / lines.len() as f32) > 2.5 {
+            return false;
+        }
+        let prose_lines = lines
+            .iter()
+            .filter(|line| {
+                let left = line
+                    .iter()
+                    .map(|i| i.x.max(col.x_min))
+                    .fold(f32::INFINITY, f32::min);
+                let right = line
+                    .iter()
+                    .map(|i| (i.x + effective_width(i)).min(col.x_max))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let words: usize = line
+                    .iter()
+                    .map(|i| i.text.split_whitespace().count())
+                    .sum();
+                let alpha: usize = line
+                    .iter()
+                    .flat_map(|i| i.text.chars())
+                    .filter(|c| c.is_alphabetic())
+                    .count();
+                (right - left) >= col_width * 0.60 && words >= 5 && alpha >= 25
+            })
+            .count();
+        if prose_lines < 2 {
+            return false;
+        }
+    }
+    true
+}
+
 fn try_banded_layout(
     page_items: &[TextItem],
     detection_items: &[TextItem],
@@ -3179,7 +3525,9 @@ fn try_banded_layout(
     adaptive_threshold: f32,
 ) -> Option<Vec<TextLine>> {
     // Below this the page is too sparse for per-band column evidence.
-    const MIN_ITEMS: usize = 40;
+    // markitai: lowered from 40 to 24 so slides with a full-width header
+    // above a 3-column prose-card strip (25 items) can segment cleanly.
+    const MIN_ITEMS: usize = 24;
 
     if page_has_table || detection_items.len() < MIN_ITEMS {
         return None;
@@ -3218,7 +3566,10 @@ fn try_banded_layout(
             .collect();
         let columns = detect_columns(&band_detection, page, false);
         let refs: Vec<&TextItem> = band_detection.iter().collect();
-        let columns = if columns.len() > 1 && columns_have_prose(&columns, &refs) {
+        let columns = if columns.len() > 1
+            && (columns_have_prose(&columns, &refs)
+                || columns_have_short_prose_cards(&columns, &refs))
+        {
             columns
         } else {
             vec![]
@@ -4873,5 +5224,150 @@ mod tests {
         let mask = identify_spanning_lines(&items, &columns);
         assert!(!mask[0] && !mask[1] && !mask[2] && !mask[3], "figure stays 2-col: {mask:?}");
         assert!(mask[4] && mask[5], "single-column run-in paragraph must stay spanning: {mask:?}");
+    }
+
+    #[test]
+    fn independent_panel_columns_splits_unaligned_panels_not_tables() {
+        let make_line = |x: f32, y: f32, w: f32, text: &str| {
+            let mut it = make_item(1, x, y, text);
+            it.width = w;
+            TextLine {
+                items: vec![it],
+                y,
+                page: 1,
+                adaptive_threshold: 0.0,
+            }
+        };
+        let cols = vec![
+            ColumnRegion { x_min: 40.0, x_max: 240.0 },
+            ColumnRegion { x_min: 295.0, x_max: 495.0 },
+            ColumnRegion { x_min: 550.0, x_max: 750.0 },
+        ];
+        // Three wide chart panels with unaligned body Y baselines (10 lines each).
+        let unaligned: Vec<Vec<TextLine>> = (0..3)
+            .map(|c| {
+                let x = cols[c].x_min;
+                let y_offset = c as f32 * 5.0;
+                (0..10)
+                    .map(|i| {
+                        let y = if i == 0 {
+                            500.0
+                        } else {
+                            460.0 - i as f32 * 24.0 - y_offset
+                        };
+                        make_line(x, y, 180.0, &format!("Panel {c} line {i}"))
+                    })
+                    .collect()
+            })
+            .collect();
+        assert!(independent_panel_columns(&unaligned, &cols));
+
+        // Same geometry with identical Y baselines across all 3 columns is a
+        // borderless table, not independent panels.
+        let aligned: Vec<Vec<TextLine>> = (0..3)
+            .map(|c| {
+                let x = cols[c].x_min;
+                (0..10)
+                    .map(|i| make_line(x, 500.0 - i as f32 * 24.0, 180.0, &format!("Row {i} col {c}")))
+                    .collect()
+            })
+            .collect();
+        assert!(!independent_panel_columns(&aligned, &cols));
+    }
+
+    #[test]
+    fn banded_layout_reads_three_short_prose_cards_below_banner() {
+        let mut items = Vec::new();
+        // Spanning banner at the top of a widescreen slide.
+        let mut title = make_item(1, 40.0, 500.0, "Overview of Three Program Pillars");
+        title.width = 480.0;
+        title.font_size = 24.0;
+        items.push(title);
+        // Three short prose cards (5 lines each, >= 150pt wide) below a 70pt gap.
+        let card_xs = [40.0_f32, 270.0, 500.0];
+        for (c, &x) in card_xs.iter().enumerate() {
+            for r in 0..5 {
+                let mut it = make_item(
+                    1,
+                    x,
+                    410.0 - r as f32 * 16.0,
+                    &format!("Card {c} explains a full sentence of program detail line {r}"),
+                );
+                it.width = 185.0;
+                it.font_size = 11.0;
+                items.push(it);
+            }
+        }
+        // Add extra items so total >= 24.
+        for (c, &x) in card_xs.iter().enumerate() {
+            for r in 5..8 {
+                let mut it = make_item(
+                    1,
+                    x,
+                    410.0 - r as f32 * 16.0,
+                    &format!("Card {c} continues with another clear sentence of detail {r}"),
+                );
+                it.width = 185.0;
+                it.font_size = 11.0;
+                items.push(it);
+            }
+        }
+        let lines: Vec<String> = group_into_lines(items).iter().map(|l| l.text()).collect();
+        assert!(lines[0].contains("Overview"), "banner first: {lines:?}");
+        let c0_end = lines.iter().rposition(|l| l.starts_with("Card 0")).unwrap();
+        let c1_start = lines.iter().position(|l| l.starts_with("Card 1")).unwrap();
+        let c1_end = lines.iter().rposition(|l| l.starts_with("Card 1")).unwrap();
+        let c2_start = lines.iter().position(|l| l.starts_with("Card 2")).unwrap();
+        assert!(c0_end < c1_start && c1_end < c2_start, "cards read column-by-column: {lines:?}");
+    }
+
+    #[test]
+    fn synchronized_footnote_band_splits_body_and_footnotes() {
+        let make_line = |x: f32, y: f32, fs: f32, text: &str| {
+            let mut it = make_item(1, x, y, text);
+            it.width = 200.0;
+            it.font_size = fs;
+            it.height = fs;
+            TextLine {
+                items: vec![it],
+                y,
+                page: 1,
+                adaptive_threshold: 0.0,
+            }
+        };
+        let mut core_columns: Vec<Vec<TextLine>> = [50.0_f32, 310.0]
+            .into_iter()
+            .enumerate()
+            .map(|(c, x)| {
+                let mut col = Vec::new();
+                for i in 0..6 {
+                    col.push(make_line(
+                        x,
+                        600.0 - i as f32 * 13.0,
+                        11.0,
+                        &format!("Body col {c} line {i}"),
+                    ));
+                }
+                // 32pt gap (> 1.6 * 13pt leading) then 4 lines of 8.5pt footnotes.
+                for i in 0..4 {
+                    col.push(make_line(
+                        x,
+                        503.0 - i as f32 * 10.0,
+                        8.5,
+                        &format!("Footnote col {c} line {i}"),
+                    ));
+                }
+                col
+            })
+            .collect();
+        let footnotes = split_synchronized_footnote_band(&mut core_columns)
+            .expect("synchronized footnote band split");
+        assert_eq!(core_columns[0].len(), 6);
+        assert_eq!(core_columns[1].len(), 6);
+        assert_eq!(footnotes.len(), 2);
+        assert_eq!(footnotes[0].len(), 4);
+        assert_eq!(footnotes[1].len(), 4);
+        assert!(footnotes[0][0].text().starts_with("Footnote col 0"));
+        assert!(footnotes[1][0].text().starts_with("Footnote col 1"));
     }
 }

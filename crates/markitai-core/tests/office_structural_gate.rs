@@ -16,7 +16,7 @@
 //! - XML intraword underscore preservation (`Product_0`) with edge escaping and XXE rejection.
 //! - Interleaved ABBA `N`-vs-`2N` linear scaling gate across synthetic Office/RTF inputs.
 
-use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
 use markitai_core::formats::extract;
 use markitai_core::{Document, output};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -819,9 +819,9 @@ fn extract_with_deadline(
 }
 
 /// Interleaved ABBA `N`-vs-`2N` linear scaling gate (matching `html_perf_stress.rs`).
-/// Warmup `(N, 2N)` followed by 5 alternating pairs `(N, 2N), (2N, N), ...`,
-/// measured with per-thread CPU time and checking median
-/// `t_2n / max(t_n, floor) <= 3.30`.
+/// Warmup `(N, 2N)` followed by `SCALING_ABBA_PAIRS` (7) alternating pairs
+/// `(N, 2N), (2N, N), ...`, measured with per-thread CPU time and validated
+/// via [`assert_linear_cpu_ratios`].
 fn assert_office_linear_scaling(
     label: &str,
     ext: &str,
@@ -841,8 +841,8 @@ fn assert_office_linear_scaling(
     let _ = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
     let _ = extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
 
-    let mut samples = Vec::with_capacity(5);
-    for pair_idx in 0..5 {
+    let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
+    for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
             let t_n = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
             let t_2n =

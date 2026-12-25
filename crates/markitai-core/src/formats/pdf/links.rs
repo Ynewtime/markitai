@@ -2530,12 +2530,55 @@ fn find_indexed_anchor_offset(index: &PageIndex, target_line: &str) -> Option<us
     None
 }
 
+fn is_pipe_table_header(markdown: &str, line_offset: usize, line_end: usize) -> bool {
+    let line = markdown[line_offset..line_end].trim();
+    if !line.starts_with('|') || is_pipe_separator_row(line) {
+        return false;
+    }
+    let next_start = if line_end < markdown.len() {
+        line_end + 1
+    } else {
+        return false;
+    };
+    let next_end = markdown[next_start..]
+        .find('\n')
+        .map_or(markdown.len(), |i| next_start + i);
+    is_pipe_separator_row(markdown[next_start..next_end].trim())
+}
+
+fn pipe_table_start(markdown: &str, line_offset: usize) -> usize {
+    let mut start = line_offset;
+    while start > 0 {
+        let prev_end = start - 1;
+        let prev_start = markdown[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+        let prev_line = markdown[prev_start..prev_end].trim();
+        if prev_line.starts_with('|') {
+            start = prev_start;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
 fn insert_anchor_at(markdown: &mut String, line_offset: usize, slug: &str) -> bool {
     let tag = format!("<a id=\"{slug}\"></a>");
     let line_end = markdown[line_offset..]
         .find('\n')
         .map_or(markdown.len(), |i| line_offset + i);
     let line = &markdown[line_offset..line_end];
+    // Never inject an HTML anchor inside a Markdown table header cell (nor
+    // inject a table-caption anchor inside any table cell): emit the anchor
+    // cleanly on its own line above the table so cell text stays uncorrupted.
+    if is_pipe_table_header(markdown, line_offset, line_end) {
+        markdown.insert_str(line_offset, &format!("{tag}\n\n"));
+        return true;
+    }
+    if slug.contains("table-caption") && line.trim_start().starts_with('|') {
+        let top = pipe_table_start(markdown, line_offset);
+        markdown.insert_str(top, &format!("{tag}\n\n"));
+        return true;
+    }
     let Some(rel) = anchor_insertion_rel_offset(line) else {
         return false;
     };
@@ -2574,13 +2617,14 @@ fn hint(before: &str, raw: &str) -> Option<Hint> {
     }
     let context = &before[before.ceil_char_boundary(before.len().saturating_sub(192))..];
     let left = context.rsplit('\n').next()?.trim_end();
+    let left_no_dot = left.trim_end_matches('.');
     for (kind, names) in [
-        ("Table", ["Table", "Tables"]),
-        ("Figure", ["Figure", "Figures"]),
+        ("Table", ["Table", "Tables", "Tab"]),
+        ("Figure", ["Figure", "Figures", "Fig"]),
     ] {
         if names.iter().any(|word| {
-            left.ends_with(word)
-                && left[..left.len() - word.len()]
+            left_no_dot.ends_with(word)
+                && left_no_dot[..left_no_dot.len() - word.len()]
                     .chars()
                     .next_back()
                     .is_none_or(|c| !c.is_alphabetic())

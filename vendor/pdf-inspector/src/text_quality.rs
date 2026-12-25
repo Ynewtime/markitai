@@ -110,19 +110,59 @@ struct CipherGarbleStats {
 
 impl CipherGarbleStats {
     fn add_text(&mut self, text: &str) {
-        // markitai: long encoded fields (e.g. wrapped Base64) are not words.
-        // Their case changes can swamp a page of perfectly readable prose.
-        // Only exclude the token from this histogram. All decoding checks
-        // still see the original text, including adjacent malformed runs.
-        if text.len() >= 48 && text.as_bytes().iter().any(u8::is_ascii_digit) {
+        // markitai: long encoded fields (e.g. wrapped Base64) and hyphenated
+        // uppercase/hex serial or product keys (e.g. `XXXXX-XXXXX-...`) are not
+        // natural-language words. Their letter distributions can swamp a page
+        // of readable prose. Only exclude the token from this histogram; all
+        // decoding checks still see the original text.
+        if text.len() >= 14 && text.as_bytes().iter().any(u8::is_ascii_digit) {
             for word in text.split_ascii_whitespace() {
-                if !Self::encoded_field(word) {
+                if !Self::encoded_field(word) && !Self::serial_key_token(word) {
                     self.add_prose(word);
                 }
             }
         } else {
             self.add_prose(text);
         }
+    }
+
+    fn serial_key_token(word: &str) -> bool {
+        let trimmed = word.trim_matches(|c: char| {
+            matches!(c, '*' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.')
+        });
+        let mut segments = 0usize;
+        let mut alnum = 0usize;
+        let mut digits = 0usize;
+        let mut has_upper = false;
+        let mut has_lower = false;
+        let mut has_non_hex_lower = false;
+        for seg in trimmed.split(['-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}']) {
+            if !(2..=12).contains(&seg.len()) || !seg.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return false;
+            }
+            segments += 1;
+            for b in seg.bytes() {
+                alnum += 1;
+                if b.is_ascii_digit() {
+                    digits += 1;
+                } else if b.is_ascii_uppercase() {
+                    has_upper = true;
+                } else if b.is_ascii_lowercase() {
+                    has_lower = true;
+                    if !matches!(b, b'a'..=b'f') {
+                        has_non_hex_lower = true;
+                    }
+                }
+            }
+        }
+        // Require >= 3 hyphenated segments, >= 12 alnum chars, >= 3 digits,
+        // and uniform case (all-uppercase product/serial keys, or lowercase
+        // hex UUIDs — never mixed-case substitution-cipher words).
+        segments >= 3
+            && alnum >= 12
+            && digits >= 3
+            && !(has_upper && has_lower)
+            && !has_non_hex_lower
     }
 
     fn encoded_field(word: &str) -> bool {
@@ -492,8 +532,23 @@ pub(crate) fn is_garbage_text(markdown: &str) -> bool {
     while let Some(ch) = chars.next() {
         if matches!(ch, '.' | '_' | '·') {
             let mut n = 1;
-            while chars.next_if_eq(&ch).is_some() {
-                n += 1;
+            loop {
+                if chars.next_if_eq(&ch).is_some() {
+                    n += 1;
+                    continue;
+                }
+                // markitai: also discount space-separated TOC dot leaders
+                // (e.g. `. . . . .`) when >= 3 matching leader chars appear.
+                let mut lookahead = chars.clone();
+                if matches!(lookahead.next(), Some(' ' | '\u{00A0}'))
+                    && lookahead.next() == Some(ch)
+                {
+                    chars.next();
+                    chars.next();
+                    n += 1;
+                    continue;
+                }
+                break;
             }
             if n < 3 {
                 non_alphanum += n;
@@ -783,5 +838,38 @@ mod run_tests {
         assert!(detect_encoding_issues("吾\u{FFFD}輩"));
         let dollars = "Word$Word$Word$Word$Word$Word$Word$Word$Word$Word$Word$Word";
         assert!(detect_encoding_issues_beyond_replacement(dollars));
+    }
+
+    #[test]
+    fn spaced_dot_leaders_and_serial_keys_stay_readable() {
+        // Space-separated TOC dot leaders (`. . .`) must be discounted just
+        // like contiguous `...` leaders.
+        let spaced_toc = format!("Chapter 1 {} 12", ". ".repeat(45));
+        assert!(!is_garbage_text(&spaced_toc));
+        assert!(!run_is_undecodable(&spaced_toc));
+        // Non-leader punctuation garbage still triggers.
+        assert!(is_garbage_text(&"-!?,:;".repeat(15)));
+
+        // Pages dominated by hyphenated uppercase product/serial keys (with
+        // ASCII `-` or U+2011 non-breaking hyphen `‑`) or lowercase hex UUIDs
+        // must not trip the natural-language substitution-cipher detector.
+        let keys = [
+            "M6TF9\u{2011}8XQ2M\u{2011}YQK9F\u{2011}7TBB2\u{2011}XGG88",
+            "MRX3F\u{2011}47B9T\u{2011}2487J\u{2011}KWKMF\u{2011}RPWBY",
+            "QC986\u{2011}27D34\u{2011}6M3TY\u{2011}JJXP9\u{2011}TBGMD",
+            "CM3HY-26VYW-6JRYC-X66GX-JVY2D",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ]
+        .join("\n");
+        let page_text = format!("## Product Keys\n\n{}", format!("{keys}\n").repeat(6));
+        assert!(!detect_encoding_issues_beyond_replacement(&page_text));
+        assert!(
+            !analyze_text_quality(&[item(1, &page_text)]).has_encoding_issues
+        );
+
+        // Genuine substitution-cipher garbling (case-straddling shifted letters)
+        // must still be detected.
+        let garbled = "8VceZWZTReV xYzPqRsTuV wXyZaBcDeF mNoPqRsTuV ".repeat(12);
+        assert!(detect_encoding_issues_beyond_replacement(&garbled));
     }
 }

@@ -8,7 +8,7 @@
 //! local-file-inclusion (LFI) leakage and an interleaved ABBA `N`-vs-`2N`
 //! linear-scaling check matching `html_perf_stress.rs`.
 
-use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
 use encoding_rs::{BIG5, EUC_JP, EUC_KR, GB18030, SHIFT_JIS, WINDOWS_1252};
 use markitai_core::formats::extract;
 use markitai_core::{Document, Error};
@@ -774,9 +774,9 @@ fn extract_path_with_deadline(
 }
 
 /// Interleaved ABBA `N`-vs-`2N` linear scaling assertion matching
-/// `html_perf_stress.rs`: warmup `(N, 2N)` followed by 5 alternating pairs
-/// `(N, 2N), (2N, N), ...` measured with per-thread CPU time, a platform-aware
-/// denominator floor, and median ratio <= 3.3x.
+/// `html_perf_stress.rs`: warmup `(N, 2N)` followed by `SCALING_ABBA_PAIRS` (7)
+/// alternating pairs `(N, 2N), (2N, N), ...` measured with per-thread CPU time
+/// and validated via [`assert_linear_cpu_ratios`].
 fn assert_linear_file_scaling(
     label: &str,
     ext: &str,
@@ -798,8 +798,8 @@ fn assert_linear_file_scaling(
     let _ = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
     let _ = extract_path_with_deadline(&label_2n, &path_2n, max_output_bytes, deadline);
 
-    let mut samples = Vec::with_capacity(5);
-    for pair_idx in 0..5 {
+    let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
+    for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
             let t_n = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
             let t_2n = extract_path_with_deadline(&label_2n, &path_2n, max_output_bytes, deadline);

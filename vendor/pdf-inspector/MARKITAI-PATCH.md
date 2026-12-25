@@ -1195,3 +1195,41 @@ Text extraction shares its page map with the marked-content reader.
   continuations in bullet grids while preserving the 2-row table minimum;
   `build_open_edge_grid_table_for_rules` enforces closed-box outer wall checks;
   `assign_items_to_grid` sorts within baseline bands.
+
+### Booktabs table recovery, spacing metrics, multi-column reading order, and text-trust fixes
+
+- `src/tables/detect_lines.rs`, `src/tables/mod.rs`, `src/markdown/mod.rs`:
+  `build_booktabs_table` and `detect_booktabs_tables_from_lines` recover
+  horizontal-rule-only (LaTeX `booktabs` and academic) tables using a 1pt
+  X-occupancy histogram on multi-fragment body rows with deep-valley refinement
+  (splitting outlier/equation-bridged columns), header-only column retention,
+  `\cmidrule` band separation, superscript folding in logical baseline order,
+  empty-margin column pruning, and Roman-numeral caption splitting (`TABLE I`,
+  `TABLE II`), while rejecting 2-column ruled prose, segmented row-rule grids,
+  and physical vertical-divider grids (`band_xs >= 3`). Step 2 thin-rect rule
+  synthesis routes sparse horizontal rules (`vert_thin < 3`) exclusively to
+  `detect_booktabs_tables_from_lines` so decorative page rules never trigger
+  implicit horizontal-segment grids.
+- `src/extractor/word_gaps.rs`, `src/extractor/xobjects.rs`,
+  `src/extractor/fonts.rs`: `check_cid_space` checks both `bfchar` and
+  `bfrange` mappings (including Form XObject CID fonts) so subset fonts
+  placing an ordinary letter at CID 32/3 via `bfrange` do not inflate
+  `word_gap_threshold` and glue words together; `parse_simple_font_widths`
+  resets bogus `space_width` on proportional custom-encoded TeX Type1 subsets
+  without `/BaseEncoding` while leaving glyph advances and monospace fonts
+  unchanged.
+- `src/detector.rs`, `src/lib.rs`, `src/text_quality.rs`: expose
+  `PageOcrSignals::has_covering_image` so digital pages with a high-resolution
+  non-covering inline figure/screenshot and substantial clean decoded text
+  (`tally.readable >= 150`) are not misclassified as scanned; discount
+  space-separated TOC dot leaders (`. . .`) in `is_garbage_text` and exclude
+  hyphenated uppercase/hex serial/product keys and UUIDs from
+  `CipherGarbleStats`.
+- `src/transcript_columns.rs`, `src/lib.rs`, `src/extractor/layout.rs`:
+  percentile-based `word_gutter` tolerates minor OCR-box overshoot while
+  rejecting deep crossing spans; `same_text_prose` lets OCR-layer pages without
+  vector/struct table geometry bypass spurious heuristic pipe tables;
+  `independent_panel_columns`, `columns_have_short_prose_cards`, and
+  `split_synchronized_footnote_band` (with above-body figure-caption promotion
+  and lowered `try_banded_layout` floor) preserve multi-column panel, card, and
+  body-before-footnote reading order.

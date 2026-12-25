@@ -16,6 +16,18 @@ const SCALING_DENOMINATOR_FLOOR: std::time::Duration = std::time::Duration::from
 #[cfg(not(windows))]
 const SCALING_DENOMINATOR_FLOOR: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// Number of interleaved ABBA `(N, 2N), (2N, N), ...` pairs collected by Tier 1
+/// linear-scaling gates after the warmup pair.
+///
+/// Seven pairs add only milliseconds while letting the steal-resistant lower
+/// envelope absorb up to 5 hypervisor-stalled `2N` trials on contended
+/// virtualized CI runners (such as `macos-15-intel` MacCloud VMs).
+pub(crate) const SCALING_ABBA_PAIRS: usize = 7;
+
+/// Upper bound on the `2N / N` thread-CPU scaling ratio expected for linear
+/// `O(N)` algorithms (`~2.0x`), well below quadratic `O(N^2)` (`~4.0x`).
+const MAX_LINEAR_CPU_RATIO: f64 = 3.3;
+
 /// Return the current thread's accumulated CPU time (user + kernel), or `None`
 /// if the platform thread CPU clock is unavailable.
 ///
@@ -89,9 +101,68 @@ pub(crate) fn measure_thread_cpu<T>(f: impl FnOnce() -> T) -> (T, std::time::Dur
     (out, elapsed)
 }
 
-/// Compute per-pair `t_2n / max(t_n, SCALING_DENOMINATOR_FLOOR)` CPU-time
-/// ratios from interleaved `(t_n, t_2n)` samples and assert that the median
-/// ratio stays within `<= 3.30x`.
+#[derive(Debug, Clone)]
+struct LinearRatioSummary {
+    pairs: Vec<(std::time::Duration, std::time::Duration, f64)>,
+    median_ratio: f64,
+    second_lowest_ratio: f64,
+    min_ratio: f64,
+}
+
+impl LinearRatioSummary {
+    /// Accept samples as linear `O(N)` when either:
+    /// 1. The paired median ratio is `<= MAX_LINEAR_CPU_RATIO` (preserving
+    ///    ABBA cancellation of stepped background load / quantization shifts),
+    ///    OR
+    /// 2. The steal-resistant lower envelope passes: both
+    ///    `min(t_2n) / max(min(t_n), floor) <= MAX_LINEAR_CPU_RATIO` AND the
+    ///    2nd-lowest paired ratio `ratios[1] <= MAX_LINEAR_CPU_RATIO`.
+    ///
+    /// Because VM hypervisor steal and SMT/L3 contention are strictly additive
+    /// (`T_obs = T_true + steal >= T_true`), `min(t_2n) / max(min(t_n), floor)`
+    /// recovers `T_true(2N) / T_true(N)` once at least one `N` and one `2N`
+    /// trial avoid a stall, while requiring `ratios[1] <= MAX_LINEAR_CPU_RATIO`
+    /// prevents a single mid-pair speed transition from masking `O(N^2)`.
+    fn is_linear(&self) -> bool {
+        let linear_by_median = self.median_ratio <= MAX_LINEAR_CPU_RATIO;
+        let linear_by_lower_envelope = self.min_ratio <= MAX_LINEAR_CPU_RATIO
+            && self.second_lowest_ratio <= MAX_LINEAR_CPU_RATIO;
+        linear_by_median || linear_by_lower_envelope
+    }
+}
+
+fn evaluate_linear_cpu_ratios(
+    samples: &[(std::time::Duration, std::time::Duration)],
+    floor: std::time::Duration,
+) -> LinearRatioSummary {
+    assert!(!samples.is_empty(), "scaling samples must be non-empty");
+    let mut pairs = Vec::with_capacity(samples.len());
+    let mut ratios = Vec::with_capacity(samples.len());
+    let mut min_t_n = std::time::Duration::MAX;
+    let mut min_t_2n = std::time::Duration::MAX;
+    for &(t_n, t_2n) in samples {
+        let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
+        pairs.push((t_n, t_2n, ratio));
+        ratios.push(ratio);
+        min_t_n = min_t_n.min(t_n);
+        min_t_2n = min_t_2n.min(t_2n);
+    }
+    ratios.sort_by(f64::total_cmp);
+    let median_ratio = ratios[ratios.len() / 2];
+    let second_lowest_ratio = ratios[1.min(ratios.len() - 1)];
+    let min_ratio = min_t_2n.as_secs_f64() / min_t_n.max(floor).as_secs_f64();
+    LinearRatioSummary {
+        pairs,
+        median_ratio,
+        second_lowest_ratio,
+        min_ratio,
+    }
+}
+
+/// Evaluate per-pair `t_2n / max(t_n, SCALING_DENOMINATOR_FLOOR)` CPU-time
+/// ratios from interleaved `(t_n, t_2n)` samples using a steal-resistant
+/// complexity estimator (`median <= 3.30x` or both `min(t_2n) / max(min(t_n),
+/// floor) <= 3.30x` and 2nd-lowest paired ratio `<= 3.30x`).
 pub(crate) fn assert_linear_cpu_ratios(
     label: &str,
     bytes_n: usize,
@@ -99,24 +170,195 @@ pub(crate) fn assert_linear_cpu_ratios(
     samples: &[(std::time::Duration, std::time::Duration)],
 ) {
     assert!(!samples.is_empty(), "no scaling samples for {label}");
-    let floor = SCALING_DENOMINATOR_FLOOR;
-    let mut pairs = Vec::with_capacity(samples.len());
-    let mut ratios = Vec::with_capacity(samples.len());
-    for &(t_n, t_2n) in samples {
-        let ratio = t_2n.as_secs_f64() / t_n.max(floor).as_secs_f64();
-        pairs.push((t_n, t_2n, ratio));
-        ratios.push(ratio);
-    }
-    ratios.sort_by(f64::total_cmp);
-    let median_ratio = ratios[ratios.len() / 2];
+    let summary = evaluate_linear_cpu_ratios(samples, SCALING_DENOMINATOR_FLOOR);
     if std::env::var_os("MARKITAI_LOG_SCALING").is_some() {
         eprintln!(
-            "[scaling] {label}: N={bytes_n}B 2N={bytes_2n}B median={median_ratio:.2}x pairs={pairs:?}"
+            "[scaling] {label}: N={bytes_n}B 2N={bytes_2n}B median={:.2}x lower2={:.2}x min={:.2}x pairs={:?}",
+            summary.median_ratio, summary.second_lowest_ratio, summary.min_ratio, summary.pairs
         );
     }
     assert!(
-        median_ratio <= 3.3,
-        "super-linear growth on {label}: N ({bytes_n} B), 2N ({bytes_2n} B), median paired CPU ratio {median_ratio:.2}x > 3.30x (pairs: {pairs:?})"
+        summary.is_linear(),
+        "super-linear growth on {label}: N ({bytes_n} B), 2N ({bytes_2n} B), median paired CPU ratio {:.2}x, 2nd-lowest paired ratio {:.2}x, min(2N)/min(N) ratio {:.2}x (limit <= {MAX_LINEAR_CPU_RATIO:.2}x; pairs: {:?})",
+        summary.median_ratio,
+        summary.second_lowest_ratio,
+        summary.min_ratio,
+        summary.pairs
+    );
+}
+
+#[test]
+fn linear_ratio_estimator_absorbs_additive_hypervisor_steal_on_2n_trials() {
+    use std::time::Duration;
+
+    // Synthetic O(N) (~2.0x) with +150ms additive hypervisor steal on 4 of 7
+    // `2N` trials: median spikes to ~7.77x, while min(2N)/min(N) and the
+    // 2nd-lowest paired ratio both stay at ~2.0x and pass.
+    let base_n = Duration::from_millis(26);
+    let base_2n = Duration::from_millis(52);
+    let steal = Duration::from_millis(150);
+    let linear_4_stalls = [
+        (base_n, base_2n + steal),
+        (base_n, base_2n),
+        (base_n, base_2n + steal),
+        (base_n, base_2n + steal),
+        (base_n, base_2n),
+        (base_n, base_2n + steal),
+        (base_n, base_2n),
+    ];
+    let summary = evaluate_linear_cpu_ratios(&linear_4_stalls, Duration::from_millis(8));
+    assert!(summary.median_ratio > MAX_LINEAR_CPU_RATIO);
+    assert!(summary.min_ratio <= 2.05);
+    assert!(summary.second_lowest_ratio <= 2.05);
+    assert!(summary.is_linear());
+    assert_linear_cpu_ratios(
+        "synthetic-linear-4-of-7-steal",
+        26_000,
+        52_000,
+        &linear_4_stalls,
+    );
+
+    // Even 5 of 7 stalled `2N` trials leave 2 clean pairs, so the lower
+    // envelope still classifies O(N) accurately.
+    let linear_5_stalls = [
+        (base_n, base_2n + steal),
+        (base_n, base_2n + steal),
+        (base_n, base_2n),
+        (base_n, base_2n + steal),
+        (base_n, base_2n + steal),
+        (base_n, base_2n),
+        (base_n, base_2n + steal),
+    ];
+    let summary_5 = evaluate_linear_cpu_ratios(&linear_5_stalls, Duration::from_millis(8));
+    assert!(summary_5.median_ratio > MAX_LINEAR_CPU_RATIO);
+    assert!(summary_5.is_linear());
+
+    // Replay the observed 5-pair Intel MacCloud VM contention trace where 3/5
+    // `2N` trials took host stalls while clean pairs measured 1.99x and 2.28x.
+    let maccloud_intel_trace = [
+        (Duration::from_micros(26_690), Duration::from_micros(88_460)),
+        (
+            Duration::from_micros(31_340),
+            Duration::from_micros(204_460),
+        ),
+        (Duration::from_micros(35_120), Duration::from_micros(69_930)),
+        (Duration::from_micros(26_000), Duration::from_micros(59_230)),
+        (
+            Duration::from_micros(27_780),
+            Duration::from_micros(163_370),
+        ),
+    ];
+    let intel_summary = evaluate_linear_cpu_ratios(&maccloud_intel_trace, Duration::from_millis(8));
+    assert!(intel_summary.median_ratio > MAX_LINEAR_CPU_RATIO);
+    assert!(intel_summary.min_ratio < 2.30);
+    assert!(intel_summary.second_lowest_ratio < 2.30);
+    assert!(intel_summary.is_linear());
+}
+
+#[test]
+fn linear_ratio_estimator_preserves_abba_pairing_under_stepped_load() {
+    use std::time::Duration;
+
+    // Stepped 2x host contention during pairs 0..6 that clears right before
+    // the final `N` trial makes unpaired `min(2N)/min(N) = 4.0x`, while the
+    // ABBA-paired median stays 2.0x and still passes.
+    let stepped = [
+        (Duration::from_millis(40), Duration::from_millis(80)),
+        (Duration::from_millis(40), Duration::from_millis(80)),
+        (Duration::from_millis(40), Duration::from_millis(80)),
+        (Duration::from_millis(40), Duration::from_millis(80)),
+        (Duration::from_millis(40), Duration::from_millis(80)),
+        (Duration::from_millis(40), Duration::from_millis(80)),
+        (Duration::from_millis(20), Duration::from_millis(80)),
+    ];
+    let summary = evaluate_linear_cpu_ratios(&stepped, Duration::from_millis(8));
+    assert!(summary.min_ratio > MAX_LINEAR_CPU_RATIO);
+    assert!(summary.median_ratio <= 2.05);
+    assert!(summary.is_linear());
+}
+
+#[test]
+fn linear_ratio_estimator_rejects_quadratic_even_with_steal_on_n_trials() {
+    use std::time::Duration;
+
+    let base_n = Duration::from_millis(26);
+    let base_2n = Duration::from_millis(104); // true O(N^2) = 4.0x
+    let steal = Duration::from_millis(150);
+
+    // 1 of 7 `N` trials spiked by +150ms steal: `ratios[0]` drops to 0.59x,
+    // yet median, 2nd-lowest paired ratio, and `min(2N)/min(N)` all remain 4.0x.
+    let quadratic_1_n_steal = [
+        (base_n + steal, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+    ];
+    let s1 = evaluate_linear_cpu_ratios(&quadratic_1_n_steal, Duration::from_millis(8));
+    assert!(!s1.is_linear(), "O(N^2) with 1 N-stall must fail: {s1:?}");
+
+    // Even with 2 of 7 `N` trials spiked (pushing `ratios[1]` down to 0.59x),
+    // `min(t_n)` stays at 26ms so `min_ratio` = 4.0x still rejects O(N^2).
+    let quadratic_2_n_steal = [
+        (base_n + steal, base_2n),
+        (base_n + steal, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+    ];
+    let s2 = evaluate_linear_cpu_ratios(&quadratic_2_n_steal, Duration::from_millis(8));
+    assert!(s2.second_lowest_ratio < 1.0);
+    assert!(s2.min_ratio >= 3.95);
+    assert!(!s2.is_linear(), "O(N^2) with 2 N-stalls must fail: {s2:?}");
+
+    // Stepped 2x load ending mid-pair right before the final `2N` trial lowers
+    // `min_ratio` to 2.0x, yet `second_lowest_ratio` and `median_ratio` stay
+    // 4.0x so the coupled lower envelope still rejects O(N^2).
+    let quadratic_midpair_step = [
+        (Duration::from_millis(52), Duration::from_millis(208)),
+        (Duration::from_millis(52), Duration::from_millis(208)),
+        (Duration::from_millis(52), Duration::from_millis(208)),
+        (Duration::from_millis(52), Duration::from_millis(208)),
+        (Duration::from_millis(52), Duration::from_millis(208)),
+        (Duration::from_millis(52), Duration::from_millis(208)),
+        (Duration::from_millis(52), Duration::from_millis(104)),
+    ];
+    let s3 = evaluate_linear_cpu_ratios(&quadratic_midpair_step, Duration::from_millis(8));
+    assert!(s3.min_ratio <= 2.05);
+    assert!(s3.second_lowest_ratio >= 3.95);
+    assert!(
+        !s3.is_linear(),
+        "O(N^2) with mid-pair step-down must fail: {s3:?}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "super-linear growth")]
+fn assert_linear_cpu_ratios_panics_on_quadratic_with_n_steal() {
+    use std::time::Duration;
+
+    // Uses 26ms/104ms (above both the 8ms Unix and 20ms Windows floors).
+    let base_n = Duration::from_millis(26);
+    let base_2n = Duration::from_millis(104);
+    let steal = Duration::from_millis(150);
+    let samples = [
+        (base_n + steal, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+        (base_n, base_2n),
+    ];
+    assert_linear_cpu_ratios(
+        "synthetic-quadratic-1-of-7-n-steal",
+        26_000,
+        52_000,
+        &samples,
     );
 }
 

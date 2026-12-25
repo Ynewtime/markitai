@@ -184,19 +184,65 @@ fn word_gutter(items: &[TextItem], center: f32, w: f32, h: f32) -> Option<Gutter
     }
     let first = high[0].max(high[1]);
     let body = |&&id: &&usize| items[id].y <= first + items[id].height;
-    let left = sides[0]
+    let mut left_ends: Vec<f32> = sides[0]
         .iter()
         .filter(body)
         .map(|&i| items[i].x + items[i].width)
-        .max_by(f32::total_cmp)?;
-    let right = sides[1]
+        .collect();
+    let mut right_starts: Vec<f32> = sides[1]
         .iter()
         .filter(body)
         .map(|&i| items[i].x)
-        .min_by(f32::total_cmp)?;
+        .collect();
+    if left_ends.len() < 40 || right_starts.len() < 40 {
+        return None;
+    }
+    // markitai: Like whole-line `gutter`, allow a few OCR word boxes to
+    // overshoot slightly past the ink by anchoring the gutter on the
+    // 95th/5th percentiles, then explicitly vetting every body item against
+    // the resulting split.
+    crate::sort::f32_ascending(&mut left_ends);
+    crate::sort::f32_ascending(&mut right_starts);
+    let left = left_ends[left_ends.len() - 1 - left_ends.len() / 20];
+    let right = right_starts[right_starts.len() / 20];
     let split = (left + right) / 2.;
     if !(0.004..0.14).contains(&((right - left) / w)) || (split - center).abs() > 0.07 * w {
         return None;
+    }
+    let mut body_count = 0usize;
+    let mut across = 0usize;
+    let mut split_sides = [Vec::new(), Vec::new()];
+    for (i, item) in items.iter().enumerate() {
+        if !matches!(item.item_type, ItemType::Text) || item.y > first + item.height {
+            continue;
+        }
+        body_count += 1;
+        if item.x < split && item.x + item.width > split {
+            // Any word spanning substantially into both columns rejects the gutter.
+            if item.x < split - 0.025 * w && item.x + item.width > split + 0.025 * w {
+                return None;
+            }
+            if !(item.width < 0.04 * w && item.text.trim().bytes().all(|c| c.is_ascii_digit())) {
+                across += 1;
+            }
+        }
+        split_sides[usize::from(item.x + item.width / 2. >= split)].push(i);
+    }
+    if across > body_count / 40 {
+        return None;
+    }
+    // Re-sort each split-side independently into reading order (row bands by Y,
+    // then X) so items sitting between `center` and `split` stay in their true
+    // column order.
+    for runs in &mut split_sides {
+        runs.sort_by(|&a, &b| items[b].y.total_cmp(&items[a].y));
+        let mut rest = runs.as_mut_slice();
+        while let Some(top) = rest.first().map(|&i| items[i].y) {
+            let n = rest.partition_point(|&i| top - items[i].y <= tolerance);
+            let row;
+            (row, rest) = rest.split_at_mut(n);
+            row.sort_by(|&a, &b| items[a].x.total_cmp(&items[b].x));
+        }
     }
     // The original whole-page row sort may have interleaved neighbouring
     // baselines. Keep headers in the original order, followed by the two
@@ -206,7 +252,7 @@ fn word_gutter(items: &[TextItem], center: f32, w: f32, h: f32) -> Option<Gutter
         .enumerate()
         .filter_map(|(i, t)| (t.y > first + t.height).then_some(i))
         .collect();
-    order.extend(sides.iter().flatten().filter(body));
+    order.extend(split_sides.into_iter().flatten());
     Some(Gutter {
         split,
         first,
@@ -337,6 +383,23 @@ pub(crate) fn partition(items: &[TextItem], mask: &[bool], page_box: [f64; 4]) -
 }
 
 pub(crate) fn same_text(a: &str, b: &str, numbers: &str, hyphens: usize) -> bool {
+    same_text_with_options(a, b, numbers, hyphens, false)
+}
+
+/// markitai: character-conservation check for prose-only OCR column rendering
+/// where table detection was intentionally skipped on both sides (so any `|`
+/// character is a literal OCR glyph rather than Markdown table syntax).
+pub(crate) fn same_text_prose(a: &str, b: &str, numbers: &str, hyphens: usize) -> bool {
+    same_text_with_options(a, b, numbers, hyphens, true)
+}
+
+fn same_text_with_options(
+    a: &str,
+    b: &str,
+    numbers: &str,
+    hyphens: usize,
+    allow_literal_pipes: bool,
+) -> bool {
     // The Markdown reader rejoins words split by a line-end hyphen. All
     // other non-whitespace characters must be accounted for, including
     // the exact characters of the detected marginal labels.
@@ -350,8 +413,7 @@ pub(crate) fn same_text(a: &str, b: &str, numbers: &str, hyphens: usize) -> bool
         v
     };
     a.len().max(b.len()) <= 256 * 1024
-        && !a.contains('|')
-        && !b.contains('|')
+        && (allow_literal_pipes || (!a.contains('|') && !b.contains('|')))
         && a.matches('-').count().abs_diff(b.matches('-').count()) <= hyphens
         && glyphs(a, "") == glyphs(b, numbers)
 }
@@ -503,5 +565,43 @@ mod tests {
         marks[3].y += 12.;
         assert!(line_numbers(&marks, 300.).is_empty());
         assert!(line_numbers(&marks[..4], 300.).is_empty());
+    }
+
+    #[test]
+    fn word_gutter_tolerates_minor_ocr_overshoot_and_same_text_prose_allows_pipes() {
+        let page = [0., 0., 600., 800.];
+        let mut runs = Vec::new();
+        for n in 0..50 {
+            for word in 0..4 {
+                runs.push(item(
+                    &format!("sample0_{n}_{word}"),
+                    30. + 62. * word as f32,
+                    720. - 12. * n as f32,
+                    58.,
+                ));
+                runs.push(item(
+                    &format!("sample1_{n}_{word}"),
+                    312. + 62. * word as f32,
+                    720. - 12. * n as f32,
+                    58.,
+                ));
+            }
+        }
+        // One slightly wide OCR word box intruding a few points past the split
+        // (<= 0.025 * 600 = 15pt on the far side) must not defeat gutter detection.
+        runs.push(item("slightovershoot", 240., 400., 65.));
+        let mask = vec![false; runs.len()];
+        let cols = partition(&runs, &mask, page).expect("minor OCR overshoot tolerated");
+        assert!(cols.parts[1].0.len() >= 200);
+        assert!(cols.parts[2].0.len() >= 200);
+
+        // A genuinely wide spanning line crossing deeply (>15pt on both sides)
+        // must still be rejected.
+        runs.push(item("genuinely spanning text", 240., 450., 120.));
+        assert!(gutter(&runs, page).is_none());
+
+        // `same_text_prose` preserves literal OCR pipe noise while `same_text` rejects it.
+        assert!(!same_text("word | noise", "word | noise", "", 0));
+        assert!(same_text_prose("word | noise", "word | noise", "", 0));
     }
 }

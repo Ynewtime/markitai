@@ -987,6 +987,23 @@ fn trim_page(png: Vec<u8>) -> Vec<u8> {
 /// process of its own.
 const MAX_METAFILES: usize = 20;
 
+/// Build the output asset filename for an encoded or relabeled image.
+/// Generated PDF asset names (`pdf-image-<id>-<gen>.<ext>`,
+/// `pdf-chart-<page>-<idx>.<ext>`) carry unique numeric IDs, so replace their
+/// source extension instead of producing double extensions like `.jpg.jpg`.
+fn prepared_asset_name(name: &str, suffix: &str) -> String {
+    if (name.starts_with("pdf-image-") || name.starts_with("pdf-chart-"))
+        && let Some((stem, ext)) = name.rsplit_once('.')
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+        )
+    {
+        return format!("{stem}.{suffix}");
+    }
+    format!("{name}.{suffix}")
+}
+
 #[cfg(test)]
 pub(crate) fn prepare_assets(doc: &mut Document, cfg: &Value) {
     prepare_assets_with_mode(doc, cfg, true);
@@ -1126,7 +1143,7 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
             }
             Outcome::Encoded(bytes, extension) => (
                 Asset {
-                    name: format!("{}.{}", assets[idx].name, extension),
+                    name: prepared_asset_name(&assets[idx].name, extension),
                     bytes,
                 },
                 false,
@@ -1147,7 +1164,7 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
             // Correct mislabeled embedded payloads even when preserving their bytes.
             Outcome::Relabeled(suffix) => (
                 Asset {
-                    name: format!("{}.{}", assets[idx].name, suffix),
+                    name: prepared_asset_name(&assets[idx].name, suffix),
                     bytes: if retain_bytes {
                         std::mem::take(&mut assets[idx].bytes)
                     } else {

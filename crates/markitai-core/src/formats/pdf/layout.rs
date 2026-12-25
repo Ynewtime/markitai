@@ -167,6 +167,10 @@ impl Layout {
         }
         let mut pages: BTreeMap<u32, Vec<TextItem>> = BTreeMap::new();
         let mut sizes = BTreeMap::<i32, usize>::new();
+        // Track character counts excluding tiny (<= 8.5pt) text confined to
+        // the bottom 16% margin band so a long legal/copyright footer never
+        // hijacks `body` away from genuine 10-12pt body prose on short pages.
+        let mut body_region_sizes = BTreeMap::<i32, usize>::new();
         // Characters per size and face, and the bold faces.
         let mut fonts = BTreeMap::<(i32, String), usize>::new();
         let mut bold_fonts = HashSet::new();
@@ -197,6 +201,10 @@ impl Layout {
                             && y <= band.ys[band.ys.len() - 1]
                     })
                 });
+            let in_tiny_footer = item.font_size <= 8.5
+                && geometry
+                    .get(&item.page)
+                    .is_some_and(|(frame, ..)| item.y <= frame.height * 0.16);
             // CJK publishing faces often mark every ideograph as one em
             // wide. This is ordinary prose, not evidence of source code.
             if item.fixed_pitch == Some(true) && cjk_print_run(&item) {
@@ -215,6 +223,9 @@ impl Layout {
                 let count = item.text.chars().filter(|c| c.is_alphanumeric()).count();
                 if count > 0 {
                     *sizes.entry(key).or_default() += count;
+                    if !in_tiny_footer {
+                        *body_region_sizes.entry(key).or_default() += count;
+                    }
                     *fonts.entry((key, item.font.clone())).or_default() += count;
                 }
                 if item.is_bold && !item.is_italic {
@@ -225,10 +236,27 @@ impl Layout {
         }
         vocab.finalize_stems();
         let total_size_chars: usize = sizes.values().sum();
-        let body = sizes
+        let raw_body = sizes
             .iter()
             .max_by_key(|(_, count)| **count)
             .map_or(12., |(size, _)| *size as f32 / 10.);
+        let body = if raw_body <= 8.5 {
+            let body_candidate = body_region_sizes
+                .iter()
+                .filter(|&(&k, &c)| (90..=130).contains(&k) && c >= 60)
+                .max_by_key(|(_, count)| **count)
+                .map(|(&k, _)| k as f32 / 10.);
+            let raw_key = (raw_body * 10.).round() as i32;
+            let raw_total = sizes.get(&raw_key).copied().unwrap_or(0);
+            let raw_outside_footer = body_region_sizes.get(&raw_key).copied().unwrap_or(0);
+            if raw_total > 0 && raw_outside_footer * 5 <= raw_total {
+                body_candidate.unwrap_or(raw_body)
+            } else {
+                raw_body
+            }
+        } else {
+            raw_body
+        };
         let mut headings = Vec::<f32>::new();
         let mut secondary_body_keys = HashSet::<i32>::new();
         for (&size_key, &count) in sizes.iter().rev() {
@@ -2354,9 +2382,124 @@ fn cjk_sentence_or_field(text: &str) -> bool {
 /// the text's right edge and holds at most [`SHORT_HEADING`] characters.
 /// CJK text that reads as a sentence or a `label：value` field is no
 /// heading either way.
+/// Figure/table/chart caption labels (`Figure 4.5. ...`, `Table 13.2. ...`,
+/// `Fig. 2: ...`, `表 1 ...`) should stay bold/plain captions rather than
+/// being promoted into ATX `#`/`##` headings. Never matches section titles
+/// like `Table of Contents` or `List of Figures`.
+fn is_caption_label(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(['图', '圖', '表']) {
+        let rest = rest.trim_start();
+        return rest.starts_with(|c: char| c.is_ascii_digit());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "figure", "fig.", "fig", "table", "tab.", "chart", "exhibit", "diagram",
+    ] {
+        let Some(after) = lower.strip_prefix(prefix) else {
+            continue;
+        };
+        if !after.starts_with(|c: char| c.is_whitespace() || c == '\u{00A0}') {
+            continue;
+        }
+        let rest = after.trim_start();
+        let Some(token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let label = token.trim_end_matches(['.', ':', '—', '–', '-', ')']);
+        if label.is_empty() || label.len() > 12 {
+            continue;
+        }
+        // Numbered labels: `1`, `4.5`, `4-9`, `13.2`, `A.1`, `S2`, `1a`, `I`, `II`, `IV`.
+        let has_digit = label.bytes().any(|b| b.is_ascii_digit());
+        let valid_num = has_digit
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'a'..=b'z'))
+            && (label.as_bytes()[0].is_ascii_digit()
+                || (label.len() >= 2
+                    && label.as_bytes()[0].is_ascii_alphabetic()
+                    && (label.as_bytes()[1].is_ascii_digit() || label.as_bytes()[1] == b'.')));
+        let valid_roman = !has_digit
+            && (1..=5).contains(&label.len())
+            && label.bytes().all(|b| matches!(b, b'i' | b'v' | b'x'))
+            && token.ends_with(['.', ':']);
+        if valid_num || valid_roman {
+            return true;
+        }
+    }
+    false
+}
+
+/// Short structural chapter/part/section labels that legitimately end in a
+/// period (`CHAPTER 7.`, `PART II.`, `SECTION 3.`).
+fn is_structural_label_with_dot(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(body) = trimmed.strip_suffix('.') else {
+        return false;
+    };
+    let mut parts = body.split_whitespace();
+    let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let kind = matches!(
+        first.to_ascii_uppercase().as_str(),
+        "CHAPTER" | "PART" | "SECTION" | "APPENDIX" | "UNIT" | "MODULE"
+    );
+    let num = second
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'I' | b'V' | b'X' | b'A'..=b'Z'));
+    kind && num && !second.is_empty() && second.len() <= 6
+}
+
+/// True when a short colon-ending label (`Steps for Using the Microscope:`,
+/// `Employing Steps in the Scientific Method:`) is Title-Cased rather than a
+/// lowercase prose lead-in sentence (`The following table lists the items:`).
+fn is_title_cased_colon_heading(text: &str) -> bool {
+    const MINOR: &[&str] = &[
+        "a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of", "on", "or", "per",
+        "the", "to", "via", "with",
+    ];
+    let mut words = text.trim_end_matches(':').split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if !first.chars().next().is_some_and(char::is_uppercase) {
+        return false;
+    }
+    let mut major = 0usize;
+    let mut major_upper = 0usize;
+    for w in words {
+        let lower = w.to_ascii_lowercase();
+        if MINOR.contains(&lower.as_str()) {
+            continue;
+        }
+        major += 1;
+        if w.chars().next().is_some_and(char::is_uppercase) {
+            major_upper += 1;
+        }
+    }
+    major > 0 && major_upper == major
+}
+
 fn same_size_headings(lines: &[Line], headings: &[f32], faces: &Faces) -> Vec<bool> {
     let larger = |line: &Line| line.size >= faces.body * LARGER;
     let face = |line: &Line| {
+        let structural_label = {
+            let t = line
+                .items
+                .iter()
+                .map(|i| i.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            is_structural_label_with_dot(&t)
+                && t.chars()
+                    .filter(|c| c.is_alphabetic())
+                    .all(char::is_uppercase)
+        };
         heading_level(line, headings) == 0
             && line.size >= faces.body * 0.95
             && line.size <= faces.body * 1.15 + 0.05
@@ -2364,8 +2507,9 @@ fn same_size_headings(lines: &[Line], headings: &[f32], faces: &Faces) -> Vec<bo
                 !item.is_italic
                     && item.fixed_pitch != Some(true)
                     && item.baseline_shift == 0.
-                    && faces.body_font.as_deref() != Some(item.font.as_str())
-                    && (faces.heading_fonts.contains(&item.font) || larger(line))
+                    && (structural_label
+                        || (faces.body_font.as_deref() != Some(item.font.as_str())
+                            && (faces.heading_fonts.contains(&item.font) || larger(line))))
             })
     };
     let right = lines
@@ -2420,9 +2564,11 @@ fn same_size_headings(lines: &[Line], headings: &[f32], faces: &Faces) -> Vec<bo
             && (1..=14).contains(&words)
             && text.chars().count() <= 120
             && text.chars().any(char::is_alphabetic)
-            && !text.ends_with(['.', ',', ';'])
-            && !(text.ends_with(':') && words > 3)
+            && (!text.ends_with(['.', ',', ';']) || is_structural_label_with_dot(&text))
+            && !(text.ends_with(':')
+                && (words > 6 || (words > 3 && !is_title_cased_colon_heading(&text))))
             && list_prefix(&text).is_none()
+            && !is_caption_label(&text)
             && !cjk_sentence_or_field(&text)
         {
             result[start..end].fill(true);
@@ -2889,6 +3035,7 @@ fn flow(
         symbols[index].filter(|symbol| symbols.iter().filter(|s| **s == Some(*symbol)).count() >= 2)
     };
     let mut previous_level = 0;
+    let mut previous_from_outline = false;
     let mut paragraph_first_x: Option<f32> = None;
     let mut item: Option<String> = None;
     let mut list_left = 0f32;
@@ -2898,23 +3045,33 @@ fn flow(
     let flush = |blocks: &mut Vec<(String, bool)>,
                  paragraph: &mut Vec<Run>,
                  mut level: usize,
+                 from_outline: bool,
                  item: Option<&str>| {
         if paragraph.is_empty() {
             return;
         }
-        // Guard against turning long multi-sentence prose paragraphs into
-        // headings when a smaller abstract/footnote size dominates character counts.
-        if level > 0 {
+        // Guard against turning figure/table captions or long prose sentences
+        // into headings when font-size tiers misclassify them.
+        if level > 0 && !from_outline {
             let plain: String = paragraph.iter().map(|r| r.text.as_str()).collect();
             let trimmed = plain.trim();
             let char_count = trimmed.chars().count();
+            let word_count = trimmed.split_whitespace().count();
             let ends_sentence = trimmed.ends_with(['.', '!', '?', '。', '！', '？']);
+            let ends_lead_in = trimmed.ends_with([':', '：']);
             let has_internal_sentence = trimmed.contains(". ")
                 && trimmed
                     .split(". ")
                     .skip(1)
                     .any(|rest| rest.trim_start().starts_with(char::is_uppercase));
-            if char_count > 240 || (char_count > 140 && ends_sentence && has_internal_sentence) {
+            if is_caption_label(trimmed)
+                || char_count > 240
+                || word_count > 20
+                || (word_count >= 16
+                    && (ends_sentence || ends_lead_in || trimmed.ends_with([';', ','])))
+                || (word_count >= 10 && ends_lead_in)
+                || (char_count > 140 && ends_sentence && has_internal_sentence)
+            {
                 level = 0;
             }
         }
@@ -2969,7 +3126,13 @@ fn flow(
         if let Some(rows) = pipe_rows(lines, index)
             && heading_level(line, headings) == 0
         {
-            flush(&mut blocks, &mut paragraph, previous_level, item.as_deref());
+            flush(
+                &mut blocks,
+                &mut paragraph,
+                previous_level,
+                previous_from_outline,
+                item.as_deref(),
+            );
             item = None;
             if let Some(marker) = pending.take() {
                 blocks.push((marker.number.unwrap_or_else(|| "-".into()), false));
@@ -2978,6 +3141,7 @@ fn flow(
             blocks.push((pipe_table(&rows), false));
             previous = None;
             previous_level = 0;
+            previous_from_outline = false;
             continue;
         }
         // Code opens where a paragraph would: at the start, after a
@@ -2986,23 +3150,27 @@ fn flow(
         // wrapped onto a line of its own — but a run of two or more is a
         // block set without margins (AppKit prints `<pre>` that way).
         let continuing_title = section_end.is_some_and(|end| index <= end);
-        let section = if continuing_title {
-            Some(previous_level)
+        let (section, from_outline) = if continuing_title {
+            (Some(previous_level), previous_from_outline)
+        } else if let Some((level, more)) = faces.outline.section(
+            &lines[index..],
+            index == 0 && line.size >= faces.body * TITLE_RATIO,
+        ) {
+            if level > 0 {
+                section_end = Some(index + more);
+            }
+            (Some(level), level > 0)
         } else {
-            faces
-                .outline
-                .section(
-                    &lines[index..],
-                    index == 0 && line.size >= faces.body * TITLE_RATIO,
-                )
-                .or_else(|| book::numbered(line, faces).map(|tier| (tier, 0)))
+            let other = book::numbered(line, faces)
+                .map(|tier| (tier, 0))
                 .or_else(|| matter.as_ref()?.section(index))
                 .map(|(level, more)| {
                     if level > 0 {
                         section_end = Some(index + more);
                     }
                     level
-                })
+                });
+            (other, false)
         };
         // A short section name is often centred with extra space between
         // its two ideographs. Keep the original glyphs and inline styles.
@@ -3037,7 +3205,13 @@ fn flow(
             is_code(line, true)
         };
         if code_line {
-            flush(&mut blocks, &mut paragraph, previous_level, item.as_deref());
+            flush(
+                &mut blocks,
+                &mut paragraph,
+                previous_level,
+                previous_from_outline,
+                item.as_deref(),
+            );
             item = None;
             if let Some(marker) = pending.take() {
                 blocks.push((marker.number.unwrap_or_else(|| "-".into()), false));
@@ -3046,6 +3220,7 @@ fn flow(
             previous = Some(line);
             previous_index = index;
             previous_level = 0;
+            previous_from_outline = false;
             continue;
         }
         if !code.lines.is_empty() {
@@ -3136,12 +3311,19 @@ fn flow(
         }
         if current.is_empty() {
             // Only the marker: its item's text is on the next line.
-            flush(&mut blocks, &mut paragraph, previous_level, item.as_deref());
+            flush(
+                &mut blocks,
+                &mut paragraph,
+                previous_level,
+                previous_from_outline,
+                item.as_deref(),
+            );
             item = None;
             pending = marker;
             previous = Some(line);
             previous_index = index;
             previous_level = 0;
+            previous_from_outline = false;
             continue;
         }
         let is_list = marker.is_some();
@@ -3254,7 +3436,13 @@ fn flow(
                     || (level == 0 && !in_list && centered_bold_label)
             });
         if new_block {
-            flush(&mut blocks, &mut paragraph, previous_level, item.as_deref());
+            flush(
+                &mut blocks,
+                &mut paragraph,
+                previous_level,
+                previous_from_outline,
+                item.as_deref(),
+            );
             item = None;
             paragraph_first_x = None;
         }
@@ -3287,8 +3475,15 @@ fn flow(
         previous = Some(line);
         previous_index = index;
         previous_level = level;
+        previous_from_outline = level > 0 && from_outline;
     }
-    flush(&mut blocks, &mut paragraph, previous_level, item.as_deref());
+    flush(
+        &mut blocks,
+        &mut paragraph,
+        previous_level,
+        previous_from_outline,
+        item.as_deref(),
+    );
     blocks.extend(code.fence().map(|fence| (fence, false)));
     if let Some(marker) = pending {
         blocks.push((marker.number.unwrap_or_else(|| "-".into()), false));
@@ -3692,15 +3887,313 @@ fn split_bands(mut band: HorizontalBand, items: &[TextItem]) -> Vec<HorizontalBa
     splits
 }
 
+/// Subdivide tall booktabs data bands (horizontal rules at top/header/bottom,
+/// whitespace-separated body rows) even when some cells are sparse or hold
+/// non-numeric labels/parentheses/uncertainty notations (`±`, `N/A`, `(0.12)`).
+fn booktabs_data_rows(
+    band: &HorizontalBand,
+    xs: &[f32],
+    inside: &[&TextItem],
+    em: f32,
+) -> Option<Vec<f32>> {
+    if !band.verticals.is_empty()
+        || band.ys.len() < 3
+        || xs.len() < 3
+        || !(3.0..=72.0).contains(&em)
+        || band.ys.len() > 512
+    {
+        return None;
+    }
+    // If >= 4 horizontal rules already divide the table into roughly uniform
+    // row bands, each band is already an individual ruled row — do not split.
+    if band.ys.len() >= 4 {
+        let heights: Vec<f32> = band.ys.windows(2).map(|w| w[1] - w[0]).collect();
+        let min_h = heights.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_h = heights.iter().copied().fold(0.0f32, f32::max);
+        if max_h <= min_h * 1.4 {
+            return None;
+        }
+    }
+    let mut ys = vec![band.ys[0]];
+    let mut runs = inside.to_vec();
+    runs.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let mut runs = runs.as_slice();
+    let header_mid = band.ys[band.ys.len() - 2];
+    for w in band.ys.windows(2) {
+        let end = runs.partition_point(|t| t.y < w[1]);
+        let data = &runs[..end];
+        let min_band_h = if band.ys.len() == 3 {
+            1.9 * em
+        } else {
+            3.2 * em
+        };
+        if w[1] <= header_mid + 0.5 && w[1] - w[0] >= min_band_h && !data.is_empty() {
+            // Group runs into baselines (bottom-up).
+            let mut baselines: Vec<(f32, usize, bool)> = Vec::new();
+            let mut start = 0;
+            while start < data.len() {
+                let y = data[start].y;
+                let count = data[start..].partition_point(|t| t.y <= y + 0.28 * em);
+                let mut cols = HashSet::new();
+                let mut all_bold = true;
+                for run in &data[start..start + count] {
+                    if (run.font_size - em).abs() > em * 0.35 {
+                        return None;
+                    }
+                    let col = xs.partition_point(|x| *x < run.x + run.width * 0.5);
+                    if col == 0 || col >= xs.len() {
+                        return None;
+                    }
+                    // Reject a prose run that clearly crosses into an adjacent column.
+                    if run.x < xs[col - 1] - em * 0.5 || run.x + run.width > xs[col] + em * 0.8 {
+                        return None;
+                    }
+                    all_bold &= run.is_bold;
+                    cols.insert(col - 1);
+                }
+                baselines.push((y, cols.len(), all_bold));
+                start += count;
+            }
+            let min_rows = if band.ys.len() == 3 { 2 } else { 3 };
+            let multi_col = baselines.iter().filter(|(_, c, _)| *c >= 2).count();
+            // Do not split a multi-line ruled cell whose top line is bold
+            // headers/labels paired with non-bold values directly beneath it.
+            let paired_bold_value = baselines.len() == 2 && baselines[1].2 && !baselines[0].2;
+            if baselines.len() >= min_rows
+                && !paired_bold_value
+                && multi_col * 5 >= baselines.len() * 3
+            {
+                let mut gaps: Vec<f32> = baselines
+                    .windows(2)
+                    .map(|p| p[1].0 - p[0].0)
+                    .filter(|&g| g >= em * 0.85)
+                    .collect();
+                if gaps.is_empty() {
+                    runs = &runs[end..];
+                    ys.push(w[1]);
+                    continue;
+                }
+                gaps.sort_by(f32::total_cmp);
+                let med_gap = gaps[gaps.len() / 2];
+                let mut extra = Vec::new();
+                // Walk bottom-up: between consecutive baselines (lower=p[0], upper=p[1]),
+                // a 1-column line is only valid as a tight wrapped continuation below a
+                // multi-column row; a 1-column line after a large gap is ambiguous.
+                if baselines.last().is_some_and(|(_, c, _)| *c < 2) {
+                    return None;
+                }
+                for pair in baselines.windows(2) {
+                    let (y_lo, cols_lo, _) = pair[0];
+                    let (y_hi, cols_hi, _) = pair[1];
+                    let dy = y_hi - y_lo;
+                    if dy < em * 0.90 {
+                        return None;
+                    }
+                    if cols_lo == 1 {
+                        if cols_hi >= 2 && dy <= med_gap * 1.15 {
+                            continue;
+                        }
+                        return None;
+                    }
+                    extra.push((y_lo + y_hi + em * 0.6) * 0.5);
+                }
+                ys.extend(extra);
+            }
+        }
+        runs = &runs[end..];
+        ys.push(w[1]);
+        if ys.len() > 512 || (ys.len() - 1) * (xs.len() - 1) > 4096 {
+            return None;
+        }
+    }
+    (ys.len() > band.ys.len()).then_some(ys)
+}
+
+/// Resolve a 2-rule bounded table (top + bottom horizontal rules only, such as
+/// a blank-column fill-in worksheet or a top/bottom-ruled academic table).
+fn resolve_two_rule_band(band: &HorizontalBand, items: &[TextItem]) -> Option<Grid> {
+    if band.ys.len() != 2 {
+        return None;
+    }
+    let bottom = band.ys[0];
+    let top = band.ys[1];
+    let mut inside = Vec::new();
+    let mut font_sizes = Vec::new();
+    for item in items {
+        let cx = item.x + item.width / 2.;
+        let cy = item.y + item.height / 2.;
+        if cx < band.left - 2. || cx > band.right + 2. || cy < bottom - 2. || cy > top + 2. {
+            if item.y >= bottom
+                && item.y <= top
+                && item.x < band.right
+                && item.x + item.width > band.left
+            {
+                return None;
+            }
+            continue;
+        }
+        if item.y < bottom - 2.0 || item.y + item.height > top + 2.5 {
+            return None;
+        }
+        font_sizes.push(item.font_size);
+        inside.push(item);
+    }
+    if inside.len() < 4 {
+        return None;
+    }
+    font_sizes.sort_by(f32::total_cmp);
+    let median_fs = font_sizes[font_sizes.len() / 2];
+    if !(3.0..=24.0).contains(&median_fs) {
+        return None;
+    }
+    // Group items into top-down lines by baseline.
+    let mut sorted = inside.clone();
+    sorted.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.x.total_cmp(&b.x)));
+    let mut rows: Vec<(f32, Vec<&TextItem>)> = Vec::new();
+    for item in sorted {
+        if let Some((y, row)) = rows.last_mut()
+            && (*y - item.y).abs() <= median_fs * 0.35
+        {
+            row.push(item);
+        } else {
+            rows.push((item.y, vec![item]));
+        }
+    }
+    if rows.len() < 3 || rows.len() > 128 {
+        return None;
+    }
+    // Verify roughly uniform tabular font size (no embedded display headings).
+    if inside
+        .iter()
+        .any(|i| (i.font_size - median_fs).abs() > median_fs * 0.35)
+    {
+        return None;
+    }
+    let item_right = |item: &TextItem| {
+        let trimmed = item.text.trim_end();
+        let ratio = if !item.text.is_empty() && trimmed.len() < item.text.len() {
+            trimmed.chars().count() as f32 / item.text.chars().count().max(1) as f32
+        } else {
+            1.0
+        };
+        item.x + item.width * ratio
+    };
+    let min_gap = (median_fs * 0.55).max(3.5);
+    // Try multi-row X clustering first (standard 2-rule multi-column tables).
+    let mut intervals: Vec<(f32, f32)> = inside
+        .iter()
+        .map(|i| (i.x.max(band.left), item_right(i).min(band.right).max(i.x)))
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut clusters: Vec<(f32, f32, usize)> = Vec::new();
+    for (x0, x1) in intervals {
+        if let Some(last) = clusters.last_mut()
+            && x0 <= last.1 + min_gap
+        {
+            last.1 = last.1.max(x1);
+            last.2 += 1;
+        } else {
+            clusters.push((x0, x1, 1));
+        }
+    }
+    let xs = if clusters.len() >= 2 && clusters.iter().filter(|c| c.2 >= 2).count() >= 2 {
+        let mut borders = vec![band.left];
+        for pair in clusters.windows(2) {
+            borders.push((pair[0].1 + pair[1].0) * 0.5);
+        }
+        borders.push(band.right);
+        borders
+    } else {
+        // Check for a blank-column fill-in worksheet table: header row splits
+        // cleanly into >= 2 columns and every body row holds a short left-column
+        // label strictly left of column 2 (leaving column 2+ blank for fill-in).
+        let header_row = &rows[0].1;
+        let mut h_items = header_row.clone();
+        h_items.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut h_cols: Vec<(f32, f32)> = Vec::new();
+        for item in h_items {
+            let x0 = item.x.max(band.left);
+            let x1 = item_right(item).min(band.right).max(x0);
+            if let Some(last) = h_cols.last_mut()
+                && x0 <= last.1 + min_gap
+            {
+                last.1 = last.1.max(x1);
+            } else {
+                h_cols.push((x0, x1));
+            }
+        }
+        if h_cols.len() < 2 {
+            return None;
+        }
+        let col2_left = h_cols[1].0;
+        let body_fits_col1 = rows[1..].iter().all(|(_, row)| {
+            let words: usize = row.iter().map(|i| i.text.split_whitespace().count()).sum();
+            words <= 5
+                && row
+                    .iter()
+                    .all(|i| item_right(i) <= col2_left - median_fs * 0.35)
+        });
+        if !body_fits_col1 {
+            return None;
+        }
+        let mut borders = vec![band.left];
+        for pair in h_cols.windows(2) {
+            borders.push((pair[0].1 + pair[1].0) * 0.5);
+        }
+        borders.push(band.right);
+        borders
+    };
+    if !(3..=33).contains(&xs.len()) || xs.windows(2).any(|w| w[1] - w[0] < 4.0) {
+        return None;
+    }
+    // Build ascending `ys` splitting cleanly between consecutive row baselines.
+    let mut ys = vec![top];
+    for pair in rows.windows(2) {
+        let dy = pair[0].0 - pair[1].0;
+        if dy < median_fs * 0.90 {
+            return None;
+        }
+        ys.push((pair[0].0 + pair[1].0 + median_fs * 0.6) * 0.5);
+    }
+    ys.push(bottom);
+    ys.reverse();
+    if ys.windows(2).any(|w| w[1] - w[0] < 4.0) || (xs.len() - 1) * (ys.len() - 1) > 4096 {
+        return None;
+    }
+    Some(Grid {
+        xs,
+        ys,
+        group_xs: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+fn resolve_horizontal_band(band: &HorizontalBand, items: &[TextItem]) -> Option<Grid> {
+    resolve_horizontal_band_in_frame(band, items, f32::INFINITY)
+}
+
 /// Infer column borders for a horizontal-ruled table band (`ys` given by
 /// matching horizontal rules, optional internal `verticals`) by projecting
 /// text items in each horizontal span between known vertical dividers onto
 /// the X axis and splitting on clean vertical whitespace gutters.
-fn resolve_horizontal_band(band: &HorizontalBand, items: &[TextItem]) -> Option<Grid> {
-    resolve_band(band, items, true).or_else(|| resolve_band(band, items, false))
+fn resolve_horizontal_band_in_frame(
+    band: &HorizontalBand,
+    items: &[TextItem],
+    frame_width: f32,
+) -> Option<Grid> {
+    if band.ys.len() == 2 {
+        return resolve_two_rule_band(band, items);
+    }
+    resolve_band(band, items, true, frame_width)
+        .or_else(|| resolve_band(band, items, false, frame_width))
 }
 
-fn resolve_band(band: &HorizontalBand, items: &[TextItem], compact: bool) -> Option<Grid> {
+fn resolve_band(
+    band: &HorizontalBand,
+    items: &[TextItem],
+    compact: bool,
+    frame_width: f32,
+) -> Option<Grid> {
     let rows = band.ys.len().checked_sub(1)?;
     if rows < 2 {
         return None;
@@ -3732,7 +4225,7 @@ fn resolve_band(band: &HorizontalBand, items: &[TextItem], compact: bool) -> Opt
         font_sizes.push(item.font_size);
         inside.push(item);
     }
-    if inside.len() < 4 || row_hits.len() < 2 {
+    if inside.len() < 2 || row_hits.len() < 2 {
         return None;
     }
     font_sizes.sort_by(f32::total_cmp);
@@ -3744,10 +4237,8 @@ fn resolve_band(band: &HorizontalBand, items: &[TextItem], compact: bool) -> Opt
     known.extend_from_slice(&band.verticals);
     known.push(band.right);
 
-    let mut xs = vec![band.left];
-    for span in known.windows(2) {
-        let (lo, hi) = (span[0], span[1]);
-        let mut intervals: Vec<(f32, f32)> = inside
+    let cluster_span = |subset: &[&TextItem], lo: f32, hi: f32| -> Vec<(f32, f32, usize)> {
+        let mut intervals: Vec<(f32, f32)> = subset
             .iter()
             .filter(|item| {
                 let cx = item.x + item.width / 2.;
@@ -3784,6 +4275,31 @@ fn resolve_band(band: &HorizontalBand, items: &[TextItem], compact: bool) -> Opt
                 clusters.push((x0, x1, 1));
             }
         }
+        clusters
+    };
+
+    let mut xs = vec![band.left];
+    let mut used_body_only = false;
+    let body_top = band.ys[band.ys.len() - 2];
+    let body_items: Vec<&TextItem> = inside
+        .iter()
+        .copied()
+        .filter(|i| i.y + i.height / 2. < body_top)
+        .collect();
+    for span in known.windows(2) {
+        let (lo, hi) = (span[0], span[1]);
+        let mut clusters = cluster_span(&inside, lo, hi);
+        if (clusters.len() < 2 || clusters.iter().filter(|c| c.2 >= 2).count() < 2)
+            && !body_items.is_empty()
+        {
+            let body_clusters = cluster_span(&body_items, lo, hi);
+            if body_clusters.len() >= 2 && body_clusters.iter().filter(|c| c.2 >= 2).count() >= 2 {
+                // Verify header items do not cross the body column borders
+                // unless this is a valid multi-column group header.
+                clusters = body_clusters;
+                used_body_only = true;
+            }
+        }
         if clusters.len() >= 2 && clusters.iter().filter(|c| c.2 >= 2).count() >= 2 {
             // Short labels leave a large apparent gap before a prose
             // column. If every left edge fits an equal-width grid and
@@ -3806,7 +4322,42 @@ fn resolve_band(band: &HorizontalBand, items: &[TextItem], compact: bool) -> Opt
         }
         xs.push(hi);
     }
+    // 1-column horizontal-ruled tables (such as boxed competency frameworks
+    // with >= 4 horizontal rules, or narrow 3-rule booktabs single-column
+    // tables with a short header): require strict geometric validation so
+    // full-width decorative rules around ordinary paragraphs never match.
+    if xs.len() == 2 {
+        if compact {
+            return None;
+        }
+        let width = band.right - band.left;
+        let max_row_h = band
+            .ys
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .fold(0.0f32, f32::max);
+        let multi_row_box = band.ys.len() >= 4 && max_row_h <= 80.0 && row_hits.len() >= 3;
+        let header_words: usize = inside
+            .iter()
+            .filter(|i| i.y + i.height / 2. > body_top)
+            .map(|i| i.text.split_whitespace().count())
+            .sum();
+        let narrow_booktabs_1col = band.ys.len() == 3
+            && frame_width.is_finite()
+            && width <= frame_width * 0.72
+            && (1..=8).contains(&header_words)
+            && !body_items.is_empty();
+        if !multi_row_box && !narrow_booktabs_1col {
+            return None;
+        }
+        return Some(Grid {
+            xs,
+            ys: band.ys.clone(),
+            group_xs: Vec::new(),
+        });
+    }
     if !(3..=33).contains(&xs.len())
+        || inside.len() < 4
         || (xs.len() - 1) * rows > 4096
         || xs.windows(2).any(|w| w[1] - w[0] < 4.0)
     {
@@ -3817,13 +4368,15 @@ fn resolve_band(band: &HorizontalBand, items: &[TextItem], compact: bool) -> Opt
         body?
     } else {
         body.or_else(|| split_body_rows(band, &xs, &inside, median_fs))
+            .or_else(|| booktabs_data_rows(band, &xs, &inside, median_fs))
             .unwrap_or_else(|| band.ys.clone())
     };
-    Some(Grid {
-        xs,
-        ys,
-        group_xs: Vec::new(),
-    })
+    let group_xs = if used_body_only {
+        vec![band.left, band.right]
+    } else {
+        Vec::new()
+    };
+    Some(Grid { xs, ys, group_xs })
 }
 
 fn table(
@@ -3838,6 +4391,15 @@ fn table(
     let right = grid.xs[columns];
     let bottom = grid.ys[0];
     let top = grid.ys[rows];
+    let trimmed_right = |item: &TextItem| {
+        let trimmed = item.text.trim_end();
+        let ratio = if !item.text.is_empty() && trimmed.len() < item.text.len() {
+            trimmed.chars().count() as f32 / item.text.chars().count().max(1) as f32
+        } else {
+            1.0
+        };
+        item.x + item.width * ratio
+    };
     let inside = |item: &TextItem| {
         let cx = item.x + item.width / 2.;
         let cy = item.y + item.height / 2.;
@@ -3849,25 +4411,27 @@ fn table(
                 && cx <= right + 1.
                 && item.x + item.width <= right + item.font_size * 1.1
         } else {
-            item.y >= bottom
+            item.y >= bottom - 1.0
                 && item.y + item.height <= top + 2.
-                && item.x >= left - 1.
-                && item.x + item.width <= right + 1.
+                && item.x >= left - 1.5
+                && trimmed_right(item) <= right + 2.5
         }
     };
     let mut cells: Vec<Vec<TextItem>> = (0..rows * columns).map(|_| Vec::new()).collect();
     let mut selected = Vec::new();
+    let mut had_overhang = relaxed_overhang;
     for (index, item) in items.iter().enumerate() {
         if !inside(item) {
             continue;
         }
+        let item_right = trimmed_right(item);
         let (x, y) = if relaxed_overhang {
             (
                 (item.x + item.width / 2.).clamp(left, right),
                 (item.y + item.height / 2.).clamp(bottom, top),
             )
         } else {
-            (item.x + item.width / 2., item.y + item.height / 2.)
+            ((item.x + item_right) / 2., item.y + item.height / 2.)
         };
         let row = grid.ys.windows(2).position(|w| y >= w[0] && y <= w[1])?;
         let group = row + 1 == rows && !grid.group_xs.is_empty();
@@ -3879,16 +4443,18 @@ fn table(
             slot
         };
         // A spanning run is evidence against a rectangular cell partition;
-        // horizontal-ruled tables allow slight cell right-edge overhang (e.g.
-        // Google Sheets/Excel trailing overflow) when it doesn't cross into
-        // the next column's content.
+        // allow slight right-edge overhang (condensed font width estimates or
+        // trailing whitespace) when it doesn't cross into the next column's text.
         let right_tol = if relaxed_overhang {
             (item.font_size * 1.1).max(2.0)
         } else {
-            1.0
+            (item.font_size * 0.75).max(2.0)
         };
+        if item_right > borders[slot + 1] + 1.0 {
+            had_overhang = true;
+        }
         if item.x < borders[slot] - 1.5
-            || item.x + item.width > borders[slot + 1] + right_tol
+            || item_right > borders[slot + 1] + right_tol
             || item.y < grid.ys[row] - 2.0
             || item.y + item.height > grid.ys[row + 1] + 2.5
         {
@@ -3897,34 +4463,36 @@ fn table(
         cells[(rows - row - 1) * columns + column].push(item.clone());
         selected.push(index);
     }
-    if selected.len() < 3
-        || (0..rows)
-            .filter(|&row| {
-                cells[row * columns..(row + 1) * columns]
-                    .iter()
-                    .any(|c| !c.is_empty())
-            })
-            .count()
-            < 2
-    {
+    let populated_rows = (0..rows)
+        .filter(|&row| {
+            cells[row * columns..(row + 1) * columns]
+                .iter()
+                .any(|c| !c.is_empty())
+        })
+        .count();
+    let populated_cells = cells.iter().filter(|c| !c.is_empty()).count();
+    if rows == 1 {
+        // 1-row multi-column ruled summary box: require >= 2 columns with at
+        // least 2 populated cells.
+        if columns < 2 || populated_cells < 2 {
+            return None;
+        }
+    } else if columns == 1 {
+        // 1-column multi-row boxed table: require >= 2 populated rows.
+        if populated_rows < 2 {
+            return None;
+        }
+    } else if selected.len() < 3 || populated_rows < 2 {
         return None;
     }
-    if relaxed_overhang {
+    if had_overhang {
         // Ensure no slightly-overhanging item actually overlaps text in the
         // next column of the same row.
         for row in 0..rows {
             for col in 0..columns.saturating_sub(1) {
                 let left_max = cells[row * columns + col]
                     .iter()
-                    .map(|i| {
-                        let trimmed = i.text.trim_end();
-                        let ratio = if !i.text.is_empty() && trimmed.len() < i.text.len() {
-                            trimmed.chars().count() as f32 / i.text.chars().count().max(1) as f32
-                        } else {
-                            1.0
-                        };
-                        i.x + i.width * ratio
-                    })
+                    .map(&trimmed_right)
                     .fold(f32::NEG_INFINITY, f32::max);
                 let right_min = cells[row * columns + col + 1]
                     .iter()
@@ -4804,7 +5372,7 @@ fn render(
         .collect::<Vec<_>>()
     {
         let split = separate_count_headings(&band, &mut items);
-        let built = resolve_horizontal_band(&band, &items).and_then(|grid| {
+        let built = resolve_horizontal_band_in_frame(&band, &items, frame.width).and_then(|grid| {
             if grid.xs.len() == 3
                 && let Some(wide) = paired_tables::grouped(&band, &mut items)
             {

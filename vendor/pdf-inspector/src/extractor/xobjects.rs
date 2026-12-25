@@ -460,7 +460,7 @@ fn extract_form_xobject_text_inner(
         build_font_encodings(doc, &form_fonts, &form_font_ids, font_cmaps, style_cache);
 
     // Build font width info for the form
-    let font_widths = build_font_widths(doc, &form_fonts, &form_font_ids, style_cache);
+    let mut font_widths = build_font_widths(doc, &form_fonts, &form_font_ids, style_cache);
     let font_kinds = build_font_kinds(&form_fonts);
     let type3_scales = build_type3_scales(doc, &form_fonts);
     let type3_y_flips = build_type3_y_flips(doc, &form_fonts);
@@ -511,6 +511,22 @@ fn extract_form_xobject_text_inner(
                     font_tounicode_refs.insert(resource_name, key);
                 }
             }
+        }
+    }
+
+    // markitai: subset CIDs inside Form XObjects also need word-gap space
+    // correction when a wide letter occupies CID 32 or 3.
+    for (name, info) in &mut font_widths {
+        if !info.is_cid || info.cid_codes.is_some() || info.wmode != 0 {
+            continue;
+        }
+        let map = inline_cmaps.get(name).or_else(|| {
+            font_tounicode_refs
+                .get(name)
+                .and_then(|&key| font_cmaps.get_by_obj(key))
+        });
+        if let Some(entry) = map {
+            super::word_gaps::check_cid_space(info, &entry.primary);
         }
     }
 

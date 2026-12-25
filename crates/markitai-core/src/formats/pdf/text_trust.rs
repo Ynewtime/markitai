@@ -430,6 +430,99 @@ fn cid_codes() -> &'static Regex {
     CID.get_or_init(|| Regex::new(r"\(cid:\d+\)").expect("valid pattern"))
 }
 
+/// Remove repeated Table-of-Contents / index dot-leader runs (both contiguous
+/// `........` and space-separated `. . . . . .`, as well as `·` / `_` / `…`
+/// leaders of at least 3 marks) before computing alphanumeric trust ratios.
+/// Returns `(cleaned_text, discounted_leader_chars)`.
+pub(crate) fn strip_dot_leaders(text: &str) -> (String, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut discounted = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if matches!(ch, '.' | '·' | '_' | '…') {
+            let mut j = i + 1;
+            let mut count = 1usize;
+            while j < chars.len() {
+                if chars[j] == ch {
+                    count += 1;
+                    j += 1;
+                } else if matches!(chars[j], ' ' | '\u{00A0}')
+                    && j + 1 < chars.len()
+                    && chars[j + 1] == ch
+                {
+                    count += 1;
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            // Ellipsis `…` counts as 3 dots on its own when repeated >= 2 times,
+            // while `.` / `·` / `_` need at least 3 leader marks to discount.
+            let threshold = if ch == '…' { 2 } else { 3 };
+            if count >= threshold {
+                discounted += count;
+                if !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    (out, discounted)
+}
+
+/// Whether `text` is a clean digital page (such as a Table of Contents) whose
+/// only apparent punctuation noise came from dot-leader runs.
+pub(crate) fn is_clean_dot_leader_page(text: &str) -> bool {
+    let (cleaned, discounted) = strip_dot_leaders(text);
+    if discounted < 15 {
+        return false;
+    }
+    if cleaned.chars().any(|ch| {
+        ch == '\u{FFFD}'
+            || ('\u{0080}'..='\u{009F}').contains(&ch)
+            || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || matches!(
+                ch as u32,
+                0xE000..=0xF01F | 0xF100..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+            )
+    }) {
+        return false;
+    }
+    if judge(&cleaned).is_some() {
+        return false;
+    }
+    let visible = cleaned.chars().filter(|ch| !ch.is_whitespace()).count();
+    let alphanumeric = cleaned.chars().filter(|ch| ch.is_alphanumeric()).count();
+    if alphanumeric < 20 || alphanumeric * 100 < visible * 55 {
+        return false;
+    }
+    // Reject shifted-alphabet cipher garble (frequent lowercase->uppercase jumps
+    // inside ASCII words) even when alphanumeric density is high.
+    let mut letter_bigrams = 0usize;
+    let mut case_shifts = 0usize;
+    let mut prev: Option<char> = None;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphabetic() {
+            if let Some(p) = prev {
+                letter_bigrams += 1;
+                if p.is_ascii_lowercase() && ch.is_ascii_uppercase() {
+                    case_shifts += 1;
+                }
+            }
+            prev = Some(ch);
+        } else {
+            prev = None;
+        }
+    }
+    !(letter_bigrams >= 100 && case_shifts * 10 >= letter_bigrams)
+}
+
 /// The verdict on a page's text: `None` when it passes, else why it fails.
 /// The caller judges only a page with at least [`MIN_CHARS`] of text.
 pub(crate) fn judge(text: &str) -> Option<Failure> {

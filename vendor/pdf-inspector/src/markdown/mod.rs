@@ -1857,7 +1857,67 @@ fn convert_items_with_rects_lines_and_table_output(
             // 2. Line-based detection on unclaimed items (when rects didn't find tables)
             if rect_claimed.is_empty() {
                 let effective_lines = lines_with_enclosing_frames(band_lines, band_rects, page);
-                let line_tables = detect_tables_from_lines(band_items, &effective_lines, page);
+                let mut line_tables = detect_tables_from_lines(band_items, &effective_lines, page);
+                // markitai: LaTeX booktabs (`\toprule`/`\midrule`/`\bottomrule`)
+                // and Word/pandoc tables frequently draw rules as thin filled
+                // rectangles (`re f`, height < 2pt) rather than stroked paths.
+                // When stroked lines yield no table, retry with thin-rect rules:
+                // - full `detect_tables_from_lines` only when physical vertical
+                //   grid borders exist (`vert_thin >= 3 && horiz_thin >= 2`);
+                // - `detect_booktabs_tables_from_lines` otherwise, so sparse
+                //   decorative page rules never invoke the implicit
+                //   horizontal-segment grid fallback.
+                if line_tables.is_empty() && !band_rects.is_empty() {
+                    let mut thin_lines: Vec<PdfLine> = Vec::new();
+                    let mut horiz_thin = 0usize;
+                    let mut vert_thin = 0usize;
+                    for r in band_rects {
+                        if r.page != page {
+                            continue;
+                        }
+                        let (mut x, mut y, mut w, mut h) = (r.x, r.y, r.width, r.height);
+                        if w < 0.0 {
+                            x += w;
+                            w = -w;
+                        }
+                        if h < 0.0 {
+                            y += h;
+                            h = -h;
+                        }
+                        if h < 2.0 && w >= 20.0 {
+                            let mid_y = y + h * 0.5;
+                            thin_lines.push(PdfLine {
+                                x1: x,
+                                y1: mid_y,
+                                x2: x + w,
+                                y2: mid_y,
+                                page,
+                            });
+                            horiz_thin += 1;
+                        } else if w < 2.0 && h >= 20.0 {
+                            let mid_x = x + w * 0.5;
+                            thin_lines.push(PdfLine {
+                                x1: mid_x,
+                                y1: y,
+                                x2: mid_x,
+                                y2: y + h,
+                                page,
+                            });
+                            vert_thin += 1;
+                        }
+                    }
+                    if horiz_thin >= 2 || (horiz_thin >= 1 && !effective_lines.is_empty()) {
+                        let mut combined = effective_lines.into_owned();
+                        combined.extend(thin_lines);
+                        line_tables = if vert_thin >= 3 && horiz_thin >= 2 {
+                            detect_tables_from_lines(band_items, &combined, page)
+                        } else {
+                            crate::tables::detect_booktabs_tables_from_lines(
+                                band_items, &combined, page,
+                            )
+                        };
+                    }
+                }
                 for table in &line_tables {
                     for &idx in &table.item_indices {
                         rect_claimed.insert(idx);

@@ -236,6 +236,7 @@ fn edge(a: [f32; 2], b: [f32; 2]) -> Option<Edge> {
 pub(super) struct RuleResources {
     pub states: HashSet<Vec<u8>>,
     pub images: HashSet<Vec<u8>>,
+    text_forms: HashSet<Vec<u8>>,
     forms: HashMap<Vec<u8>, [f32; 4]>,
 }
 
@@ -264,6 +265,36 @@ fn neutral_state(pdf: &lopdf::Document, state: &lopdf::Dictionary) -> bool {
             _ => false,
         }
     })
+}
+
+/// True when a Form XObject contains only text/state/marked-content operators
+/// and paints no paths, shadings, or nested XObjects (e.g. an InDesign/Acrobat
+/// running-header artifact Form). Skipping such a Form in `shapes()` is safe
+/// because it cannot contribute table rules or charts.
+fn is_text_only_form(stream: &lopdf::Stream) -> bool {
+    let Ok(bytes) = super::decoded(stream) else {
+        return false;
+    };
+    if bytes.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(content) = Content::decode(&bytes) else {
+        return false;
+    };
+    if content.operations.len() > 2048 {
+        return false;
+    }
+    let mut has_text = false;
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "Tj" | "TJ" | "'" | "\"" => has_text = true,
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "Do" | "sh" | "BI" => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    has_text
 }
 
 pub(super) fn rule_resources(pdf: &lopdf::Document, id: ObjectId) -> RuleResources {
@@ -312,6 +343,9 @@ pub(super) fn rule_resources(pdf: &lopdf::Document, id: ObjectId) -> RuleResourc
                 match dict.get(b"Subtype").and_then(Object::as_name) {
                     Ok(b"Image") => {
                         found.images.insert(name.clone());
+                    }
+                    Ok(b"Form") if !requires_compositing(stream) && is_text_only_form(stream) => {
+                        found.text_forms.insert(name.clone());
                     }
                     Ok(b"Form") if !dict.has(b"Matrix") && !requires_compositing(stream) => {
                         if let Some(bounds) = dict.get(b"BBox").ok().and_then(rectangle) {
@@ -650,7 +684,9 @@ fn shapes(content: &Content, frame: Frame, resources: &RuleResources) -> Option<
                 .operands
                 .first()
                 .and_then(|name| name.as_name().ok())
-                .is_some_and(|name| resources.images.contains(name)) => {}
+                .is_some_and(|name| {
+                    resources.images.contains(name) || resources.text_forms.contains(name)
+                }) => {}
             // Unknown resource colours, transparency, Forms and shading make
             // a geometrical table verdict unsafe. Text can still be recovered.
             // A logo in a margin cannot supply rules in the page body.
@@ -1799,7 +1835,7 @@ fn form_has_chart(
     !found.is_empty()
 }
 
-fn has_non_empty_text_operand(op: &lopdf::content::Operation) -> bool {
+pub(super) fn has_non_empty_text_operand(op: &lopdf::content::Operation) -> bool {
     match op.operator.as_str() {
         "Tj" | "'" => op
             .operands
@@ -1959,8 +1995,9 @@ fn detect_grids(edges: &[Edge]) -> Vec<Grid> {
                 runs.push(vec![y]);
             }
         }
-        for ys in runs {
-            if !(3..=513).contains(&ys.len()) {
+        for run_idx in 0..runs.len() {
+            let mut ys = runs[run_idx].clone();
+            if !(2..=513).contains(&ys.len()) {
                 continue;
             }
             let mut xs = verticals
@@ -1969,7 +2006,46 @@ fn detect_grids(edges: &[Edge]) -> Vec<Grid> {
                 .map(|e| e.position)
                 .collect::<Vec<_>>();
             xs.sort_by(f32::total_cmp);
-            if !(3..=33).contains(&xs.len())
+            // When a multi-row framed table has an internal column divider that
+            // spans every row except a single merged subheader/banner row
+            // (e.g. a colspan=2 section banner inside a 2-column table),
+            // recover that internal column border so the grid keeps its columns.
+            if xs.len() == 2 && ys.len() >= 5 {
+                let rows = ys.len() - 1;
+                let mut inner_positions: Vec<f32> = verticals
+                    .iter()
+                    .filter(|e| {
+                        e.position > xs[0] + 4.0
+                            && e.position < xs[1] - 4.0
+                            && e.end > ys[0] + TOLERANCE
+                            && e.start < ys[ys.len() - 1] - TOLERANCE
+                    })
+                    .map(|e| e.position)
+                    .collect();
+                inner_positions.sort_by(f32::total_cmp);
+                inner_positions.dedup_by(|a, b| (*a - *b).abs() <= TOLERANCE);
+                for x in inner_positions {
+                    let covered = ys
+                        .windows(2)
+                        .filter(|w| {
+                            verticals.iter().any(|e| {
+                                (e.position - x).abs() <= TOLERANCE
+                                    && e.start <= w[0] + TOLERANCE
+                                    && e.end >= w[1] - TOLERANCE
+                            })
+                        })
+                        .count();
+                    if covered >= rows - 1 && covered >= 3 {
+                        xs.push(x);
+                    }
+                }
+                xs.sort_by(f32::total_cmp);
+            }
+            // Allow 1-column multi-row ruled boxes (`xs == 2, ys >= 3`) and
+            // 1-row multi-column ruled boxes (`ys == 2, xs >= 3`), as well as
+            // standard multi-row multi-column grids (`xs >= 3, ys >= 3`).
+            if !(2..=33).contains(&xs.len())
+                || (xs.len() < 3 && ys.len() < 3)
                 || (xs.len() - 1) * (ys.len() - 1) > 4096
                 || (xs[0] - first.start).abs() > TOLERANCE
                 || (xs[xs.len() - 1] - first.end).abs() > TOLERANCE
@@ -1977,6 +2053,25 @@ fn detect_grids(edges: &[Edge]) -> Vec<Grid> {
                 || ys.windows(2).any(|w| w[1] - w[0] < 4.0)
             {
                 continue;
+            }
+            // When a multi-column grid's header row has top and bottom rules of
+            // the exact same width without vertical cell borders (e.g. a shaded
+            // or open header band capped by a horizontal rule directly above
+            // the vertically-bordered body), include that capping rule so the
+            // header row stays attached to the table.
+            if xs.len() >= 3
+                && ys.len() >= 3
+                && let Some(next_run) = runs.get(run_idx + 1)
+                && next_run.len() == 1
+            {
+                let y_cap = next_run[0];
+                let mut row_heights: Vec<f32> = ys.windows(2).map(|w| w[1] - w[0]).collect();
+                row_heights.sort_by(f32::total_cmp);
+                let max_cap = (row_heights[row_heights.len() / 2] * 2.5).max(48.0);
+                let gap = y_cap - ys[ys.len() - 1];
+                if gap >= 4.0 && gap <= max_cap {
+                    ys.push(y_cap);
+                }
             }
             // A shared group label above several fields stops the inner
             // rules precisely one row short of the top. Do not mistake
@@ -2039,7 +2134,7 @@ fn detect_horizontal_bands(
     }
     let mut bands = Vec::new();
     for group in groups {
-        if group.len() < 3 {
+        if group.len() < 2 {
             continue;
         }
         let left = group.iter().map(|e| e.start).fold(f32::INFINITY, f32::min);
@@ -2054,15 +2149,21 @@ fn detect_horizontal_bands(
         // decorative border. Keep the innermost rule of each edge cluster.
         let leading = ys.windows(2).take_while(|w| w[1] - w[0] < 4.).count();
         let trailing = ys.windows(2).rev().take_while(|w| w[1] - w[0] < 4.).count();
-        if leading > 2 || trailing > 2 || ys.len() < leading + trailing + 3 {
+        if leading > 2 || trailing > 2 || ys.len() < leading + trailing + 2 {
             continue;
         }
         ys.truncate(ys.len() - trailing);
         ys.drain(..leading);
-        if !(3..=513).contains(&ys.len())
+        if !(2..=513).contains(&ys.len())
             || ys.windows(2).any(|w| w[1] - w[0] < 4.0)
             || (ys[ys.len() - 1] - ys[0]) / (ys.len() - 1) as f32 > 250.0
         {
+            continue;
+        }
+        // Two-rule bands (top + bottom rule only, e.g. blank-column fill-in
+        // worksheets or headerless rule-framed tables) are bounded in height
+        // and validated strictly by `resolve_two_rule_band` in `layout.rs`.
+        if ys.len() == 2 && !(20.0..=350.0).contains(&(ys[1] - ys[0])) {
             continue;
         }
         let bottom = ys[0];

@@ -46,25 +46,35 @@ const KERN_ALLOWANCE_EM: f32 = 0.12;
 const TAKE_BACK_MIN: f32 = 0.7;
 
 /// markitai: /W is keyed by CID. A producer assigning codes in first-use
-/// order may have put an ordinary wide letter at the guessed space slot.
-/// A normal word gap then falls below 40% of the supposed space advance.
-/// Change only the estimate used for spacing decisions, never glyph widths.
+/// order may have put an ordinary wide letter at the guessed space slot
+/// (whether mapped via `bfchar` or `bfrange`). A normal word gap then falls
+/// below 40% of the supposed space advance. Change only the estimate used
+/// for spacing decisions, never glyph widths.
 pub(super) fn check_cid_space(font: &mut FontWidthInfo, map: &crate::tounicode::ToUnicodeCMap) {
     let guessed = if font.widths.contains_key(&32) { 32 } else { 3 };
-    if font.space_width <= 250
-        || map.code_byte_length != 2
-        || map.cid_passthrough
-        || !map
-            .char_map
-            .get(&guessed)
-            .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_graphic())
-    {
+    if font.space_width <= 250 || map.code_byte_length != 2 || map.cid_passthrough {
+        return;
+    }
+    let guessed_is_graphic = map
+        .char_map
+        .get(&guessed)
+        .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_graphic())
+        || map.ranges.iter().any(|&(start, end, base)| {
+            guessed >= start
+                && guessed <= end
+                && u32::from(guessed - start)
+                    .checked_add(base)
+                    .and_then(char::from_u32)
+                    .is_some_and(|c| c.is_ascii_graphic())
+        });
+    if !guessed_is_graphic {
         return;
     }
     // Keep the work per page independent of the size of an embedded CMap.
     // For a Latin subset without a written space, use the ordinary quarter-em
-    // estimate. Prefer the narrowest explicitly mapped space.
-    let width = (map.char_map.len() <= 512)
+    // estimate. Prefer the narrowest explicitly mapped space (from bfchar or
+    // bfrange).
+    let width_from_map = (map.char_map.len() <= 512)
         .then(|| {
             map.char_map
                 .iter()
@@ -74,6 +84,22 @@ pub(super) fn check_cid_space(font: &mut FontWidthInfo, map: &crate::tounicode::
                 .min()
         })
         .flatten();
+    let width_from_ranges = map
+        .ranges
+        .iter()
+        .filter_map(|&(start, end, base)| {
+            let space_cp = u32::from(b' ');
+            let span = u32::from(end.saturating_sub(start));
+            (space_cp >= base && space_cp <= base.saturating_add(span))
+                .then(|| start.wrapping_add((space_cp - base) as u16))
+        })
+        .filter_map(|code| font.widths.get(&code).copied())
+        .filter(|&w| w > 0)
+        .min();
+    let width = match (width_from_map, width_from_ranges) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     font.space_width = width.unwrap_or(250);
 }
 
@@ -869,6 +895,32 @@ mod tests {
         check_cid_space(&mut widths, &cmap);
         assert_eq!(widths.space_width, 278);
         assert_eq!(widths.widths[&32], 800);
+    }
+
+    /// markitai: pandoc/dvipdfmx Type0 subsets map CIDs `a..=e` via a `bfrange`
+    /// (`<001C> <0020> <0061>`), putting `'e'` (width ~520 in bold) at CID 32
+    /// without a `bfchar` entry. `check_cid_space` must consult `ranges` too so
+    /// `-199`/`-136` TJ word gaps are not swallowed.
+    #[test]
+    fn a_wide_letter_at_cid_32_via_bfrange_is_not_a_word_space() {
+        let mut widths = font();
+        widths.is_cid = true;
+        widths.widths.insert(32, 520);
+        widths.space_width = 520;
+        let mut cmap = crate::tounicode::ToUnicodeCMap::new();
+        cmap.code_byte_length = 2;
+        // <001C> <0020> <0061> maps 0x0020 (32) -> 'e' (0x65).
+        cmap.ranges.push((0x001C, 0x0020, 0x0061));
+        check_cid_space(&mut widths, &cmap);
+        assert_eq!(widths.space_width, 250);
+        assert_eq!(widths.widths[&32], 520);
+
+        // When a bfrange explicitly maps a CID to ASCII space (0x0020), prefer its width.
+        widths.space_width = 520;
+        widths.widths.insert(0x0005, 220);
+        cmap.ranges.push((0x0005, 0x0007, 0x0020));
+        check_cid_space(&mut widths, &cmap);
+        assert_eq!(widths.space_width, 220);
     }
 
     fn latin(code: &Object) -> Option<(String, bool)> {

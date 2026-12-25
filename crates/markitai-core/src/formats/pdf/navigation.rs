@@ -78,19 +78,6 @@ fn definition(text: &str) -> Option<(&str, &str)> {
     }
     Some((label, tail.trim_start()))
 }
-fn numbered_caption(text: &str) -> Option<String> {
-    let (key, rest) = text.split_once(". **")?;
-    let (kind, num) = key.split_once(' ')?;
-    let caption = rest.strip_suffix("**")?;
-    (matches!(kind, "Figure" | "Table")
-        && num
-            .split('-')
-            .all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-        && !caption.is_empty()
-        && !caption.contains('*'))
-    .then(|| format!("{key}. {caption}"))
-}
-
 fn caption(text: &str) -> Option<&str> {
     let plain = text.strip_prefix('*')?.strip_suffix('*')?;
     let label = plain.split_once(':').map_or(plain, |(label, _)| label);
@@ -290,22 +277,10 @@ fn prepare(source: &str) -> String {
                 out.push_str(&format!("{subheading} {place}[{}]\n\n{text}", n + 1));
                 continue;
             }
-            if let Some((label, tail)) = name.split_once(": ")
-                && let Some((kind, num)) = label.split_once(' ')
-                && matches!(kind, "Figure" | "Table")
-                && (1..=4).contains(&num.len())
-                && num.bytes().all(|b| b.is_ascii_digit())
-                && !tail.is_empty()
-            {
-                out.push_str(&format!("{subheading} {place}{label}:\n\n{tail}"));
-                continue;
-            }
-            if let Some(label) = numbered_caption(name) {
-                out.push_str(&format!("{subheading} {place}{label}"));
-                continue;
-            }
             // A wrapped caption may link its last words to the
-            // caption itself. Drop just that self-link, keeping the words.
+            // caption itself. Drop just that self-link, keeping the words
+            // as an ordinary caption paragraph (never promoting captions to
+            // ATX headings).
             if let Some((left, right)) = name.rsplit_once(" [*")
                 && let Some(first) = caption(left)
                 && let Some((tail, dest)) = right
@@ -317,11 +292,7 @@ fn prepare(source: &str) -> String {
                 && dest.len() <= 256
                 && place.contains(&format!("<a id=\"pdf-{dest}\"></a>"))
             {
-                out.push_str(&format!("{subheading} {place}{first} {tail}"));
-                continue;
-            }
-            if let Some(label) = caption(name) {
-                out.push_str(&format!("{subheading} {place}{label}"));
+                out.push_str(&format!("{place}*{first} {tail}*"));
                 continue;
             }
         }
@@ -582,8 +553,12 @@ mod tests {
     fn wrapped_caption_unlinks_its_own_name_only() {
         let mut text = "## Steps\n\n[Table 1](#pdf-tab)\n\n<a id=\"pdf-tab\"></a>*Table 1: First* [*Value*](#pdf-tab)".to_owned();
         portable_links(&mut text);
-        assert!(text.ends_with("### Table 1: First Value"));
-        assert!(text.contains("[Table 1](#table-1-first-value)"));
+        assert!(
+            text.ends_with("<a id=\"pdf-tab\"></a>*Table 1: First Value*"),
+            "{text}"
+        );
+        assert!(text.contains("[Table 1](#pdf-tab)"));
+        assert!(!text.contains("### Table 1"));
         let different = "<a id=\"pdf-tab\"></a>*Table 1: First* [*Value*](#pdf-next)";
         assert_eq!(prepare(different), different);
     }
@@ -594,7 +569,7 @@ mod tests {
         portable_links(&mut md);
         assert_eq!(
             md,
-            "## Travel\n\n[rule](#travel-rules) and [rates](#table-3-1-rates)\n\n### Travel rules.\n\nFollow the rules.\n\n### Table 3-1. Rates\n\n**Travel rules.** A second definition.\n\n\x60**Sample.** Unchanged.\x60"
+            "## Travel\n\n[rule](#travel-rules) and [rates](#pdf-rates)\n\n### Travel rules.\n\nFollow the rules.\n\n<a id=\"pdf-rates\"></a>Table 3-1. **Rates**\n\n**Travel rules.** A second definition.\n\n\x60**Sample.** Unchanged.\x60"
         );
         assert_eq!(definition("**unrelated** emphasis."), None);
         assert_eq!(definition("**Name** and **Date.** First."), None);
@@ -674,9 +649,10 @@ See 2.[3](#pdf-topic), not 4.[3](#pdf-topic), [Section 4](https://example.org/#s
         .to_owned();
         portable_links(&mut md);
         assert!(md.contains("[2018a](#j-smith-and-a-roe-2018a)"), "{md}");
-        assert!(md.contains("Table [8](#table-8)"), "{md}");
+        assert!(md.contains("Table [8](#pdf-data)"), "{md}");
+        assert!(md.contains("<a id=\"pdf-data\"></a>Table 8: Two labels."));
+        assert!(!md.contains("### Table 8"));
         assert!(md.contains("### J. Smith and A. Roe. 2018a.\n\nExample. *Journal*."));
-        assert!(!md.contains("<a id"));
         assert!(author_year("A paper. 123456. Not a date").is_none());
         assert!(author_year("An author. 2017.").is_none());
     }

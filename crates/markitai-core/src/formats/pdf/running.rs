@@ -97,6 +97,383 @@ pub(super) enum Edge {
     Bottom,
 }
 
+/// Narrow outer margin strip (as a fraction of page height) used for
+/// conservative single-page running header/footer/folio filtering.
+const SINGLE_PAGE_BAND: f32 = 0.12;
+/// Minimum non-whitespace body characters that must remain on a page before
+/// conservative single-page margin furniture is stripped.
+const SINGLE_PAGE_MIN_BODY: usize = 120;
+
+/// Single-page unambiguous page numbers / folios (extending `FOLIO` with
+/// `Page N`, `Page N of M`, `Página N / M`, `Seite N`, `p. N`, standalone
+/// page numbers `1..=1899` and lowercase Roman folios `i..xxxix`).
+static SINGLE_PAGE_FOLIO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:(?:page|página|pagina|seite|p\.|pp\.|s\.)\s*[:.]?\s*\d{1,4}(?:\s*(?:of|de|von|/)\s*\d{1,4})?(?:\s*[-–—]\s*\d{1,4})?|[-–—~·•|]\s*\d{1,4}\s*[-–—~·•|]|\d{1,4}\s*/\s*\d{1,4}|[ivxlcdm]{1,6})$",
+    )
+    .expect("single-page folio pattern")
+});
+
+/// Unambiguous patent/document control IDs printed in a top/bottom margin
+/// (`US 6,592,066 B1`, `EP 1 234 567 A1`).
+static PATENT_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:US|EP|WO)\s+\d[\d,\s]{4,12}\s+[A-Z]\d?$").expect("patent pattern")
+});
+
+/// Journal citation footer/header carrying a publication year and page range
+/// or volume/issue notation (`Strat. Mgmt. J., 21: 1105–1121 (2000)`,
+/// `Inf. Fischwirtsch. 47(2), 2000`, `Vol. 12, No. 3`, `Res Publica 2004/1 | 81`).
+static JOURNAL_META: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:19|20)\d{2}\b.*\b\d{1,4}\s*[-–—]\s*\d{1,4}\b|\b\d{1,4}\s*[-–—]\s*\d{1,4}\b.*\b(?:19|20)\d{2}\b|\b\d{1,3}\(\d{1,3}\)\s*,?\s*(?:19|20)\d{2}\b|\b(?:vol\.|v\.\s*\d|no\.|n\.\s*\d|yıl:|sayı:|issue\s+\d).*\b(?:19|20)\d{2}\b|\b(?:19|20)\d{2}/\d{1,2}\s*\|)",
+    )
+    .expect("journal meta pattern")
+});
+
+/// Standalone URL/domain in an outer margin (`www.bulletphysics.org`,
+/// `https://example.org/paper`).
+static MARGIN_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:\d{1,3}\s+)?(?:https?://\S+|www\.[a-z0-9][a-z0-9.-]+\.[a-z]{2,}\S*)$")
+        .expect("margin url pattern")
+});
+
+/// Inline Markdown link `[label](url)` unwrapped to `label` for comparison
+/// against raw printed PDF text.
+static MD_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^\)]+\)").expect("md link pattern"));
+
+fn strip_markdown_decorations(text: &str) -> String {
+    let trimmed = text.trim();
+    let without_heading = if let Some(rest) = trimmed.strip_prefix('#') {
+        let rest = rest.trim_start_matches('#');
+        rest.strip_prefix(' ').unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let unwrapped = MD_LINK.replace_all(without_heading, "$1");
+    unwrapped
+        .replace("**", "")
+        .replace("<u>", "")
+        .replace("</u>", "")
+        .replace("<sup>", "")
+        .replace("</sup>", "")
+        .replace("<sub>", "")
+        .replace("</sub>", "")
+        .replace(['*', '\\'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn alnum_signature(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn is_standalone_single_page_folio(plain: &str) -> bool {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() || trimmed.len() > 40 {
+        return false;
+    }
+    if FOLIO.is_match(trimmed) {
+        return true;
+    }
+    // Plain Arabic page number 1..=1899 (exclude 4-digit calendar years 1900..=2199).
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed
+            .parse::<u32>()
+            .is_ok_and(|n| (1..=1899).contains(&n));
+    }
+    // Supplement folio (`S77`, `e12`).
+    if trimmed.len() >= 2
+        && trimmed.len() <= 5
+        && trimmed.starts_with(['S', 's', 'e'])
+        && trimmed[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // Lowercase Roman numeral folio (ii, iv, ix, xiv, xxiv, etc.).
+    if trimmed.len() <= 6
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'i' | b'v' | b'x' | b'l'))
+        && trimmed != "i"
+    {
+        return true;
+    }
+    SINGLE_PAGE_FOLIO.is_match(trimmed) && !trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_provenance_or_stamp_chrome(plain: &str) -> bool {
+    let lower = plain.to_ascii_lowercase();
+    if lower.len() > 360 {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "downloaded from ",
+        "downloaded by ",
+        "this content downloaded from",
+        "téléchargé depuis ",
+        "telecharge depuis ",
+        "download and read ",
+        "please cite this article",
+        "to cite this article",
+        "how to cite",
+        "journal homepage:",
+        "contents lists available at",
+        "available online at ",
+        "first published as ",
+        "via free access",
+        "all rights reserved",
+        "single-user license",
+        "for personal use only",
+        "authorized licensed use",
+        "reproduced with permission",
+        "reprinted with permission",
+        "published by elsevier",
+        "published by springer",
+        "john wiley & sons",
+        "taylor & francis",
+        "oxford university press",
+        "cambridge university press",
+        "sage publications",
+        "copyright ©",
+        "copyright (c)",
+        "copyright 19",
+        "copyright 20",
+        "© 19",
+        "© 20",
+        "issn ",
+        "e-issn",
+        "doi:",
+        "doi.org/",
+        "arxiv:",
+        "fecha de revisión",
+        "data de edição:",
+        "certificado de publicación",
+        "este documento será custodiado",
+        "código seguro de verificación",
+        "verificable en ",
+    ];
+    if MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    if lower.contains("order #") && lower.contains("order date") {
+        return true;
+    }
+    if lower.contains("pdf file :") && lower.contains("page") {
+        return true;
+    }
+    if PATENT_ID.is_match(plain.trim()) || MARGIN_URL.is_match(plain.trim()) {
+        return true;
+    }
+    false
+}
+
+/// Collect the isolated margin strip at `edge` (one or more tightly-spaced
+/// lines all within [`SINGLE_PAGE_BAND`]) along with the remaining page items.
+fn extreme_margin_strip<'a>(
+    edge: Edge,
+    items: &'a [pdf_inspector::TextItem],
+    frame: &geometry::Frame,
+) -> Option<(
+    Vec<&'a pdf_inspector::TextItem>,
+    Vec<&'a pdf_inspector::TextItem>,
+)> {
+    let (mut strip, mut rest) = extreme_line(edge, items, frame)?;
+    let in_band = |y: f32| match edge {
+        Edge::Top => y >= frame.height * (1.0 - SINGLE_PAGE_BAND),
+        Edge::Bottom => y <= frame.height * SINGLE_PAGE_BAND,
+    };
+    if !in_band(strip[0].y) {
+        return None;
+    }
+    // Absorb up to 2 tightly adjacent wrapped margin lines (e.g., 2-line
+    // copyright + journal citation footer or Elsevier citation banner) that
+    // also lie inside the outer margin band.
+    let mut lines_absorbed = 1usize;
+    while lines_absorbed < 3 && !rest.is_empty() {
+        let strip_inner_y = match edge {
+            Edge::Top => strip.iter().map(|i| i.y).fold(f32::INFINITY, f32::min),
+            Edge::Bottom => strip.iter().map(|i| i.y).fold(f32::NEG_INFINITY, f32::max),
+        };
+        let strip_size = strip
+            .iter()
+            .map(|i| i.font_size)
+            .fold(0.0f32, f32::max)
+            .max(1.0);
+        let next_y = match edge {
+            Edge::Top => rest.iter().map(|i| i.y).fold(f32::NEG_INFINITY, f32::max),
+            Edge::Bottom => rest.iter().map(|i| i.y).fold(f32::INFINITY, f32::min),
+        };
+        if !in_band(next_y) || (next_y - strip_inner_y).abs() > strip_size * 1.65 {
+            break;
+        }
+        let mut next_line = Vec::new();
+        let mut still_rest = Vec::new();
+        for &item in &rest {
+            if (item.y - next_y).abs() <= item.font_size.max(strip_size) * 0.35 {
+                next_line.push(item);
+            } else {
+                still_rest.push(item);
+            }
+        }
+        if next_line.is_empty() || still_rest.is_empty() {
+            break;
+        }
+        strip.extend(next_line);
+        rest = still_rest;
+        lines_absorbed += 1;
+    }
+    Some((strip, rest))
+}
+
+fn strip_text(items: &[&pdf_inspector::TextItem]) -> String {
+    let mut ordered = items.to_vec();
+    ordered.sort_by(|a, b| {
+        let dy = b.y - a.y;
+        if dy.abs() <= a.font_size.max(b.font_size).max(1.0) * 0.35 {
+            a.x.total_cmp(&b.x)
+        } else {
+            b.y.total_cmp(&a.y)
+        }
+    });
+    ordered
+        .iter()
+        .map(|i| i.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a single-page edge block positioned strictly in the outer margin
+/// strip is unambiguous running chrome (never a document title, section
+/// heading, body paragraph, or content footnote).
+fn is_single_page_margin_chrome(
+    edge: Edge,
+    block: &str,
+    items: &[pdf_inspector::TextItem],
+    frame: &geometry::Frame,
+) -> bool {
+    let trimmed = block.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['|', '>', '`', '!'])
+        || trimmed.starts_with("<a ")
+        || trimmed.starts_with("<table")
+        || ["- ", "* ", "+ "]
+            .iter()
+            .any(|marker| trimmed.starts_with(marker))
+    {
+        return false;
+    }
+    let plain = strip_markdown_decorations(trimmed);
+    if plain.is_empty() || plain.len() > 360 {
+        return false;
+    }
+    let Some((strip, rest)) = extreme_margin_strip(edge, items, frame) else {
+        return false;
+    };
+    let rest_chars: usize = rest
+        .iter()
+        .map(|i| i.text.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    if rest_chars < SINGLE_PAGE_MIN_BODY {
+        return false;
+    }
+    let body = body_size(rest.iter().copied());
+    if body <= 0.0 {
+        return false;
+    }
+    let line_max_size = strip.iter().map(|i| i.font_size).fold(0.0f32, f32::max);
+    // Never strip a line set clearly larger than body text (titles / headings).
+    let max_allowed = match edge {
+        Edge::Top => body * 1.04,
+        Edge::Bottom => body * 1.05,
+    };
+    if line_max_size > max_allowed {
+        return false;
+    }
+    let size = line_max_size.max(1.0);
+    let inner_y = match edge {
+        Edge::Top => strip.iter().map(|i| i.y).fold(f32::INFINITY, f32::min),
+        Edge::Bottom => strip.iter().map(|i| i.y).fold(f32::NEG_INFINITY, f32::max),
+    };
+    let gap = rest
+        .iter()
+        .map(|i| (i.y - inner_y).abs())
+        .fold(f32::INFINITY, f32::min);
+    let apart = gap >= pitch(&rest).map_or(size * 1.75, |p| p * 1.3);
+    if !apart {
+        return false;
+    }
+    // Verify the Markdown block corresponds to the isolated margin strip.
+    let printed = strip_markdown_decorations(&strip_text(&strip));
+    let plain_sig = alnum_signature(&plain);
+    let printed_sig = alnum_signature(&printed);
+    if plain_sig.is_empty() || printed_sig.is_empty() {
+        return false;
+    }
+    let matches_strip = plain == printed
+        || plain_sig == printed_sig
+        || (printed_sig.len() >= 8
+            && (plain_sig.starts_with(&printed_sig)
+                || plain_sig.ends_with(&printed_sig)
+                || printed_sig.starts_with(&plain_sig)
+                || printed_sig.ends_with(&plain_sig)));
+    if !matches_strip {
+        return false;
+    }
+    // Category A: standalone page number / folio in outer margin strip.
+    if !trimmed.contains('\n') && is_standalone_single_page_folio(&plain) {
+        return true;
+    }
+    // Category B: unambiguous download / provenance / citation / copyright /
+    // arXiv / patent / URL margin stamp.
+    if is_provenance_or_stamp_chrome(&plain) {
+        return true;
+    }
+    // Category C: journal metadata line in outer margin strip (`Strat. Mgmt. J.,
+    // 21: 1105–1121 (2000)`, `Res Publica 2004/1 | 81`).
+    let well_apart = gap >= pitch(&rest).map_or(size * 1.9, |p| p * 1.5);
+    if well_apart && JOURNAL_META.is_match(&plain) && plain.len() <= 200 {
+        return true;
+    }
+    // Category D: single-line running header/footer in the outermost 11% margin
+    // strip carrying an edge folio (`1116 K. M. Eisenhardt and J. A. Martin`,
+    // `xxiv Research handbook...`, `Facultad Nacional S77`, `6 Malte Hagener`).
+    let in_outer_11 = match edge {
+        Edge::Top => inner_y >= frame.height * 0.89,
+        Edge::Bottom => inner_y <= frame.height * 0.11,
+    };
+    if !in_outer_11 || trimmed.contains('\n') || !well_apart || plain.len() > 160 {
+        return false;
+    }
+    let smaller = strip.iter().all(|i| i.font_size < body * 0.96);
+    let all_italic = strip.iter().all(|i| i.is_italic);
+    let underlined = trimmed.contains("<u>");
+    let has_wide_gutter = strip.windows(2).any(|w| {
+        (w[0].y - w[1].y).abs() <= size * 0.35 && w[1].x - (w[0].x + w[0].width) >= size * 2.0
+    });
+    let first_tok = plain.split_whitespace().next().unwrap_or("");
+    let last_tok = plain.split_whitespace().last().unwrap_or("");
+    let edge_folio = |tok: &str| {
+        tok.parse::<u32>().is_ok_and(|n| (2..=9999).contains(&n))
+            || (tok.len() >= 2
+                && tok.len() <= 5
+                && tok.starts_with(['S', 's', 'e', 'A', 'B'])
+                && tok[1..].bytes().all(|b| b.is_ascii_digit()))
+            || (tok.len() <= 6
+                && tok.bytes().all(|b| matches!(b, b'i' | b'v' | b'x' | b'l'))
+                && tok != "i")
+    };
+    let has_folio = edge_folio(first_tok) || edge_folio(last_tok);
+    has_folio
+        && plain.chars().any(char::is_alphabetic)
+        && (smaller || all_italic || has_wide_gutter || underlined || plain.contains(" | "))
+}
+
 /// The pages whose Markdown opens with a running header (`Edge::Top`) or
 /// ends with a running footer (`Edge::Bottom`); see [`key`] for the text
 /// compared. Such a line opens (or ends) two pages with text or more, and on
@@ -105,7 +482,10 @@ pub(super) enum Edge {
 /// page and smaller than the body text, or, for a footer set apart from the
 /// text above it, at the height of the same footer on another page; `position` reads those pages'
 /// positioned text. A page number in a form the page reader leaves
-/// ([`folio`]) goes from any page where it is that line. A page whose position is not known (rotated, or not in
+/// ([`folio`]) goes from any page where it is that line. On single-page PDFs
+/// (or pages with unambiguous provenance/folio margin stamps), conservative
+/// margin-band filtering removes isolated page chrome without touching titles
+/// or body text. A page whose position is not known (rotated, or not in
 /// `frames`) keeps its text.
 pub(super) fn marked(
     edge: Edge,
@@ -113,8 +493,43 @@ pub(super) fn marked(
     frames: &BTreeMap<u32, geometry::Frame>,
     position: &dyn Fn(&HashSet<u32>) -> Vec<pdf_inspector::TextItem>,
 ) -> HashSet<u32> {
-    if pages.len() < 2 {
+    if pages.is_empty() {
         return HashSet::new();
+    }
+    if pages.len() == 1 {
+        let (number, markdown) = pages[0];
+        let Some(frame) = frames.get(&number) else {
+            return HashSet::new();
+        };
+        let block = match edge {
+            Edge::Top => first_block(markdown),
+            Edge::Bottom => last_block(markdown),
+        };
+        let trimmed = block.trim();
+        let plain = strip_markdown_decorations(trimmed);
+        // Fast pre-check before querying positioned text: skip obviously normal
+        // long paragraphs, tables, lists, and code blocks.
+        if plain.is_empty()
+            || plain.len() > 360
+            || trimmed.starts_with(['|', '>', '`', '!'])
+            || trimmed.starts_with("<a ")
+            || trimmed.starts_with("<table")
+        {
+            return HashSet::new();
+        }
+        let items: Vec<pdf_inspector::TextItem> = position(&HashSet::from([number]))
+            .into_iter()
+            .filter(|item| {
+                item.page == number
+                    && matches!(item.item_type, pdf_inspector::types::ItemType::Text)
+                    && !item.text.trim().is_empty()
+            })
+            .collect();
+        return if is_single_page_margin_chrome(edge, block, &items, frame) {
+            HashSet::from([number])
+        } else {
+            HashSet::new()
+        };
     }
     let mut by_key: HashMap<String, Vec<u32>> = HashMap::new();
     // A page number goes on any page where it is printed alone in the band.

@@ -11,7 +11,7 @@
 //!   deadlines whenever `ENFORCE_ADVERSARIAL_SCALING` is `true` or
 //!   `MARKITAI_STRICT_PERF_GATE=1` is set in the environment.
 
-use crate::fixture_io::{assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
 use markitai_core::Document;
 use markitai_core::formats::extract_html;
 use std::sync::mpsc;
@@ -193,11 +193,13 @@ fn run_bounded_trial(
 /// growth ceiling, obeys explicit output-byte caps on both sizes, and finishes
 /// inside per-trial worker deadlines.
 ///
-/// Uses a warmup `(N, 2N)` pair followed by 5 interleaved ABBA pairs
-/// `(N, 2N), (2N, N), (N, 2N), (2N, N), (N, 2N)` and checks the median of
-/// per-pair `t_2n / t_n` ratios. Interleaving cancels monotonic or stepped CPU
-/// contention under parallel `cargo nextest` runs while remaining sensitive to
-/// genuine `O(N^2)` (~4x) regressions on every pair.
+/// Uses a warmup `(N, 2N)` pair followed by `SCALING_ABBA_PAIRS` (7)
+/// interleaved ABBA pairs `(N, 2N), (2N, N), ...` and checks the
+/// steal-resistant `t_2n / t_n` CPU-ratio estimator in
+/// [`assert_linear_cpu_ratios`]. Interleaving cancels monotonic or stepped CPU
+/// contention under parallel `cargo nextest` runs while the lower-order
+/// estimator absorbs one-sided hypervisor steal spikes on `2N` trials and
+/// remains sensitive to genuine `O(N^2)` (~4x) regressions.
 fn assert_linear_scaling(
     label: &str,
     html_n: &str,
@@ -213,10 +215,11 @@ fn assert_linear_scaling(
     let _ = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
     let _ = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
 
-    // Measure 5 interleaved ABBA pairs with per-thread CPU time and a
-    // platform-aware denominator floor (8 ms on Unix, 20 ms on Windows).
-    let mut samples = Vec::with_capacity(5);
-    for pair_idx in 0..5 {
+    // Measure `SCALING_ABBA_PAIRS` interleaved ABBA pairs with per-thread CPU
+    // time and a platform-aware denominator floor (8 ms on Unix, 20 ms on
+    // Windows).
+    let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
+    for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
             let (_, t_n) = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
             let (_, t_2n) = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);

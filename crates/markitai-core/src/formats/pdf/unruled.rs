@@ -398,7 +398,7 @@ fn reach(pitch: f32, size: f32, margin: f32, pixels: f32) -> f32 {
 
 /// The line pitch, in em, of the cells in `by_column`: the smallest step
 /// between consecutive lines of a column, when it is confirmed.
-fn measure(by_column: &[Vec<CellLine>], prose: Option<f32>) -> Option<f32> {
+fn measure(by_column: &[Vec<CellLine>], prose: Option<f32>) -> Option<(f32, bool)> {
     let steps = || {
         by_column.iter().enumerate().flat_map(|(column, lines)| {
             lines.windows(2).map(move |pair| {
@@ -410,7 +410,7 @@ fn measure(by_column: &[Vec<CellLine>], prose: Option<f32>) -> Option<f32> {
     };
     let (pitch, size, ..) = steps().min_by(|a, b| a.0.total_cmp(&b.0))?;
     if prose.is_some_and(|prose| reach(prose.min(pitch), size, SAME_CELL, 1.) >= prose.max(pitch)) {
-        return Some(pitch);
+        return Some((pitch, false));
     }
     let centred = steps().any(|(step, size, column, upper, lower)| {
         let middle = (upper.baseline + lower.baseline) / 2.;
@@ -422,7 +422,22 @@ fn measure(by_column: &[Vec<CellLine>], prose: Option<f32>) -> Option<f32> {
                         .any(|l| (l.baseline - middle).abs() <= l.size.max(upper.size) * 0.15)
             })
     });
-    centred.then_some(pitch)
+    if centred {
+        return Some((pitch, false));
+    }
+    // Single-line unruled tabular grids have uniform row spacing with no
+    // wrapped cells: confirm when at least 3 columns share >= 3 aligned
+    // baselines at a steady pitch (0.95..=2.5 em).
+    if by_column.len() >= 3 && (0.95..=2.5).contains(&pitch) {
+        let uniform_steps = steps()
+            .filter(|&(step, s, ..)| step <= reach(pitch, s, NEW_ROW, 2.))
+            .count();
+        let total_steps = steps().count();
+        if total_steps >= 6 && uniform_steps * 5 >= total_steps * 4 {
+            return Some((pitch * 0.7, true));
+        }
+    }
+    None
 }
 
 /// The table in `range`, if its rows and cells hold the evidence.
@@ -454,9 +469,9 @@ fn build(
         })
         .collect();
     let continued = matches!(pitch, Pitch::Continue(_));
-    let pitch = match pitch {
+    let (pitch, single_line_grid) = match pitch {
         Pitch::Measure(prose) => measure(&by_column, prose)?,
-        Pitch::Continue(pitch) => pitch,
+        Pitch::Continue(pitch) => (pitch, false),
     };
     // A cell's lines continue at the table's pitch; a clearly wider step is a
     // new row. A step between the two is no evidence either way.
@@ -544,6 +559,41 @@ fn build(
             .sum::<usize>()
     };
     let long = cells.iter().filter(|cell| words(cell) > LONG_CELL).count();
+    let has_wrapped = cells.iter().any(|cell| cell.lines.len() > 1);
+    let is_numeric_value = |cell: &Cell| {
+        let text: String = cell
+            .lines
+            .iter()
+            .flat_map(|l| &l.items)
+            .map(|i| i.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let t = text.trim();
+        !t.is_empty()
+            && t.chars().count() <= 24
+            && (t.chars().any(|c| c.is_ascii_digit())
+                || matches!(t, "-" | "—" | "–" | "N/A" | "NA" | "n/a"))
+    };
+    let single_line_ok = single_line_grid
+        && !has_wrapped
+        && long == 0
+        && rows.len() >= 3
+        && columns.len() >= 3
+        && rows.iter().filter(|(_, row)| filled(row) >= 3).count() >= 3
+        && cells.iter().all(|c| words(c) <= 8)
+        && (0..columns.len())
+            .filter(|&col| {
+                let col_cells: Vec<&Cell> = rows
+                    .iter()
+                    .skip(1)
+                    .filter_map(|(_, row)| row[col].as_ref())
+                    .collect();
+                col_cells.len() >= 2
+                    && col_cells.iter().filter(|c| is_numeric_value(c)).count() * 2
+                        >= col_cells.len()
+            })
+            .count()
+            >= 2;
     // Every column keeps a cell: a seed row has three or more, and the rows
     // left are never trimmed seed rows.
     if rows.len() < if continued { 1 } else { 3 }
@@ -551,7 +601,7 @@ fn build(
         || long * 3 > cells.len()
         || (!continued
             && (rows.iter().filter(|(_, row)| filled(row) >= 3).count() < 2
-                || !cells.iter().any(|cell| cell.lines.len() > 1)))
+                || (!has_wrapped && !single_line_ok)))
     {
         return None;
     }
