@@ -679,12 +679,12 @@
       ]
     },
     {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#jni@0.22.4",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#jni@0.22.5",
       "name": "jni",
-      "version": "0.22.4",
+      "version": "0.22.5",
       "declared_license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jni-rs/jni-rs",
-      "commit": "5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7",
+      "commit": "f396f5a9d21583e62df38d78bb66b705167bdde3",
       "path_in_vcs": "crates/jni",
       "package_manifest_matches_published_original": true,
       "license_inherited_from_workspace": true,
@@ -698,30 +698,30 @@
       "published_evidence": {
         ".cargo_vcs_info.json": {
           "bytes": 104,
-          "sha256": "0619bb2725fac7b26a1935d1379d5eea7427eb987731a982500389de5efd5b8b"
+          "sha256": "7099de9e0baeaf0306c474e3e5ad75313495e578ba29bdab2c341587cd14c040"
         },
         "Cargo.toml.orig": {
-          "bytes": 2401,
-          "sha256": "420d0c6c04c3579946386ceea541bf5dd5f564b6b190e76568cce83bad0b9db3"
+          "bytes": 2408,
+          "sha256": "156017793077baafc1ad2b78a5c6192a775ee20687a4f670f292417e15034c23"
         }
       },
       "assets": [
         {
-          "path": "overlay/licenses/jni-0.22.4/LICENSE-MIT",
+          "path": "overlay/licenses/jni-0.22.5/LICENSE-MIT",
           "bytes": 1104,
           "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
-          "destination": "licenses/jni-0.22.4/LICENSE-MIT",
-          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-MIT",
+          "destination": "licenses/jni-0.22.5/LICENSE-MIT",
+          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-MIT",
           "source_sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
           "source_kind": "same_commit",
           "content_kind": "full_license_text"
         },
         {
-          "path": "overlay/licenses/jni-0.22.4/LICENSE-APACHE",
+          "path": "overlay/licenses/jni-0.22.5/LICENSE-APACHE",
           "bytes": 10847,
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
-          "destination": "licenses/jni-0.22.4/LICENSE-APACHE",
-          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-APACHE",
+          "destination": "licenses/jni-0.22.5/LICENSE-APACHE",
+          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-APACHE",
           "source_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
           "source_kind": "same_commit",
           "content_kind": "full_license_text"
@@ -729,12 +729,12 @@
       ]
     },
     {
-      "id": "registry+https://github.com/rust-lang/crates.io-index#jni-macros@0.22.4",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#jni-macros@0.22.5",
       "name": "jni-macros",
-      "version": "0.22.4",
+      "version": "0.22.5",
       "declared_license": "MIT OR Apache-2.0",
       "repository": "https://github.com/jni-rs/jni-rs",
-      "commit": "33045a124105c939d1e2cbdcb5a39e5d868ffa03",
+      "commit": "f396f5a9d21583e62df38d78bb66b705167bdde3",
       "path_in_vcs": "crates/jni-macros",
       "package_manifest_matches_published_original": true,
       "license_inherited_from_workspace": false,
@@ -748,30 +748,30 @@
       "published_evidence": {
         ".cargo_vcs_info.json": {
           "bytes": 111,
-          "sha256": "5b271175fb5d736bf6e71f696a8829f37c6c00391065111526d7e43fdeb537e1"
+          "sha256": "3170e0667511877af5715f810b62c0595c3caeb627c238efe7708a394457c924"
         },
         "Cargo.toml.orig": {
-          "bytes": 678,
-          "sha256": "cfa3ca54bc23baa582a42df863f397debe8c4312a80ead221e8e049b834f93b5"
+          "bytes": 633,
+          "sha256": "326078676ba2bb3f3aed933dd7e21e41c5d8d96f8424850ecf56b2ea879a4887"
         }
       },
       "assets": [
         {
-          "path": "overlay/licenses/jni-macros-0.22.4/LICENSE-MIT",
+          "path": "overlay/licenses/jni-macros-0.22.5/LICENSE-MIT",
           "bytes": 1104,
           "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
-          "destination": "licenses/jni-macros-0.22.4/LICENSE-MIT",
-          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/33045a124105c939d1e2cbdcb5a39e5d868ffa03/LICENSE-MIT",
+          "destination": "licenses/jni-macros-0.22.5/LICENSE-MIT",
+          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-MIT",
           "source_sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
           "source_kind": "same_commit",
           "content_kind": "full_license_text"
         },
         {
-          "path": "overlay/licenses/jni-macros-0.22.4/LICENSE-APACHE",
+          "path": "overlay/licenses/jni-macros-0.22.5/LICENSE-APACHE",
           "bytes": 10847,
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
-          "destination": "licenses/jni-macros-0.22.4/LICENSE-APACHE",
-          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/33045a124105c939d1e2cbdcb5a39e5d868ffa03/LICENSE-APACHE",
+          "destination": "licenses/jni-macros-0.22.5/LICENSE-APACHE",
+          "source_url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-APACHE",
           "source_sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
           "source_kind": "same_commit",
           "content_kind": "full_license_text"

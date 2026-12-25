@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 // The vendored parser the page loads as /ui/marked.js.
 import { Marked } from "../../../../../../../vendor/web/marked.js";
+import katex from "katex";
+import { normalizeMathTags } from "../math/main.ts";
 import { mathExtensions, splitMath } from "./math-syntax.ts";
 
 const parser = new Marked({ gfm: true });
@@ -42,4 +44,19 @@ test("a heading's label keeps its formulas for the contents", () => {
   assert.deepEqual(splitMath("Getting $k$ heads in $n$ flips").filter((piece) => piece.math).map((piece) => piece.text), ["$k$", "$n$"]);
   assert.deepEqual(splitMath("plain"), [{ text: "plain", math: false }]);
   assert.deepEqual(splitMath("costs $5 or $6"), [{ text: "costs $5 or $6", math: false }]);
+});
+
+test("normalizeMathTags wraps math-mode \\tag{...} payloads so KaTeX renders them cleanly", () => {
+  assert.equal(normalizeMathTags(String.raw`a = b \tag{\star}`), String.raw`a = b \tag{$\star$}`);
+  assert.equal(normalizeMathTags(String.raw`a = b \tag*{A_{1}}`), String.raw`a = b \tag*{$A_{1}$}`);
+  assert.equal(normalizeMathTags(String.raw`a = b \tag{1}`), String.raw`a = b \tag{1}`);
+  assert.equal(normalizeMathTags(String.raw`a = b \tag{A.2}`), String.raw`a = b \tag{A.2}`);
+  assert.equal(normalizeMathTags(String.raw`a = b \tag{$\star$}`), String.raw`a = b \tag{$\star$}`);
+  const opts = { displayMode: true, throwOnError: true, strict: "ignore" as const, trust: false };
+  assert.throws(() => katex.renderToString(String.raw`a = b + c \tag{\star}`, opts));
+  const rendered = katex.renderToString(normalizeMathTags(String.raw`a = b + c \tag{\star}`), opts);
+  assert.match(rendered, /class="katex-tag"/);
+  assert.ok(rendered.includes("⋆"));
+  const plain = katex.renderToString(normalizeMathTags(String.raw`E = mc^2 \tag{1}`), opts);
+  assert.match(plain, /class="katex-tag"/);
 });

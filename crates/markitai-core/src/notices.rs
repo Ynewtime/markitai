@@ -77,6 +77,20 @@ const FAMILIES: &[(&str, Level, &str, &str, Subject)] = &[
         ": read as plain text because ",
         Subject::Page,
     ),
+    (
+        "pdf.hidden_text",
+        Level::Warning,
+        "PDF page ",
+        "hidden-text",
+        Subject::Page,
+    ),
+    (
+        "pdf.hidden_text",
+        Level::Warning,
+        "PDF page ",
+        "pdf_sanitize=",
+        Subject::Page,
+    ),
     ("pdf.page", Level::Warning, "PDF page ", "", Subject::Page),
     ("pdf.page", Level::Warning, "PDF pages ", "", Subject::Page),
     (
@@ -339,6 +353,13 @@ const FAMILIES: &[(&str, Level, &str, &str, Subject)] = &[
         Subject::Quoted,
     ),
     (
+        "spreadsheet.cache_sheet",
+        Level::Info,
+        "Skipped ",
+        "veryHidden add-in cache sheet",
+        Subject::Quoted,
+    ),
+    (
         "spreadsheet.screenshot_scope",
         Level::Info,
         "Workbook screenshots use complete-sheet export",
@@ -392,6 +413,56 @@ const FAMILIES: &[(&str, Level, &str, &str, Subject)] = &[
         Level::Warning,
         "pipe table at line ",
         "",
+        Subject::None,
+    ),
+    // Lightweight markup (reStructuredText, Org, TeX) preserved-source fallbacks.
+    (
+        "markup.preserved_source",
+        Level::Warning,
+        "RST ",
+        "preserved",
+        Subject::None,
+    ),
+    (
+        "markup.preserved_source",
+        Level::Warning,
+        "Unclosed RST ",
+        "preserved",
+        Subject::None,
+    ),
+    (
+        "markup.preserved_source",
+        Level::Warning,
+        "Org ",
+        "preserved",
+        Subject::None,
+    ),
+    (
+        "markup.preserved_source",
+        Level::Warning,
+        "Unclosed Org ",
+        "preserved",
+        Subject::None,
+    ),
+    (
+        "markup.preserved_source",
+        Level::Warning,
+        "TeX ",
+        "preserved",
+        Subject::None,
+    ),
+    (
+        "markup.preserved_source",
+        Level::Warning,
+        "Unclosed TeX ",
+        "preserved",
+        Subject::None,
+    ),
+    (
+        "markup.preserved_source",
+        Level::Warning,
+        "Unbalanced TeX ",
+        "preserved",
         Subject::None,
     ),
     // Mail.
@@ -499,9 +570,9 @@ pub fn classify(message: &str) -> Classified {
             .map(|(name, _)| vec![name.to_owned()])
             .unwrap_or_default(),
         Subject::Quoted => QUOTED
-            .captures(rest)
-            .map(|found| vec![found[1].replace("\\\"", "\"").replace("\\\\", "\\")])
-            .unwrap_or_default(),
+            .captures_iter(rest)
+            .map(|found| found[1].replace("\\\"", "\"").replace("\\\\", "\\"))
+            .collect(),
     };
     Classified { code, level, items }
 }
@@ -584,6 +655,57 @@ mod tests {
         assert_eq!(
             code("PDF hidden text: 2 span(s) on page(s) 1\u{2013}2 left out of the Markdown (possible prompt injection; excerpt: \"a; b\").").0,
             "pdf.hidden_text"
+        );
+        assert_eq!(
+            code(
+                "PDF page 4: hidden-text inspection could not determine visibility for pattern fill; some hidden text may remain. This bounded inspection does not establish PDF security sanitization."
+            ),
+            ("pdf.hidden_text", Level::Warning, vec!["4".to_owned()])
+        );
+        assert_eq!(
+            code(
+                "PDF page 2: pdf_sanitize=remove filtered 3 suspicious text show operator(s) from the extracted body; the original PDF and assets are unchanged."
+            ),
+            ("pdf.hidden_text", Level::Warning, vec!["2".to_owned()])
+        );
+        assert_eq!(
+            code(
+                "Skipped veryHidden add-in cache sheet \"_xlnm.Cache\" containing internal XML/binary cache data."
+            ),
+            (
+                "spreadsheet.cache_sheet",
+                Level::Info,
+                vec!["_xlnm.Cache".to_owned()]
+            )
+        );
+        assert_eq!(
+            code(
+                "Skipped 2 veryHidden add-in cache sheets (\"Cache1\", \"Cache2\") containing internal XML/binary cache data."
+            ),
+            (
+                "spreadsheet.cache_sheet",
+                Level::Info,
+                vec!["Cache1".to_owned(), "Cache2".to_owned()]
+            )
+        );
+        for markup in [
+            "RST table with spans or irregular boundaries preserved as source.",
+            "Unclosed RST simple table preserved as source.",
+            "Org table with irregular boundaries preserved as source.",
+            "Unclosed Org quote block; content preserved.",
+            "TeX table with spans or unsupported structure preserved as source.",
+            "TeX command '\\input' preserved without execution or external file access.",
+            "Unbalanced TeX braces; available content preserved.",
+        ] {
+            assert_eq!(
+                code(markup),
+                ("markup.preserved_source", Level::Warning, Vec::new()),
+                "{markup}"
+            );
+        }
+        assert_eq!(
+            code("PDF page 5: fell back to raw text."),
+            ("pdf.page", Level::Warning, vec!["5".to_owned()])
         );
         assert_eq!(
             code("Browser wait_for_selector timed out; extracted the available rendered page."),

@@ -161,9 +161,11 @@ def open_page(browser, origin: str, token: str, width: int, ui: Path | None) -> 
 
         page.route(re.compile(r".*/ui/[^/]+$"), local)
         page.route(re.compile(r"^[^?#]*/(#.*)?$"), lambda route: route.fulfill(path=str(ui / "index.html")))
-    page.goto(f"{origin}/#token={token}")
+    # /api/clips/events keeps an SSE stream open, so wait for capabilities + app mount instead of networkidle.
+    with page.expect_response(lambda response: response.url.endswith("/api/capabilities")):
+        page.goto(f"{origin}/#token={token}", wait_until="load")
     page.wait_for_selector("label.upload-folder input", state="attached")
-    page.wait_for_load_state("networkidle")
+    page.wait_for_selector("textarea.url-box", state="visible")
     return page
 
 
@@ -343,7 +345,7 @@ def main() -> None:
     parser.add_argument("--shots", type=Path)
     parser.add_argument("--throttle", type=int, help="upload rate in KB/s")
     parser.add_argument("--nginx", nargs="?", const="nginx", help="also test through nginx (this binary)")
-    parser.add_argument("--browser", choices=["chromium", "webkit"], default="chromium")
+    parser.add_argument("--browser", choices=["chromium", "chrome", "webkit"], default="chromium")
     parser.add_argument("--only", choices=["folder", "errors", "refused"])
     args = parser.parse_args()
     if args.shots:
@@ -356,7 +358,11 @@ def main() -> None:
         origin = args.origin or f"http://127.0.0.1:{args.port + 1 if proxy else args.port}"
         try:
             with sync_playwright() as playwright:
-                browser = getattr(playwright, args.browser).launch()
+                browser = (
+                    playwright.chromium.launch(channel="chrome")
+                    if args.browser == "chrome"
+                    else getattr(playwright, args.browser).launch()
+                )
                 for width, tag in [(1280, "desktop"), (390, "phone")]:
                     if args.only in (None, "folder"):
                         page = open_page(browser, origin, token, width, args.ui)

@@ -45,7 +45,7 @@ path = "src/lib.rs"
 
 # markitai: use the same bounded direct stream reader as the MSG parser.
 [dependencies.cfb]
-version = "0.15.0"
+version = "0.17.0"
 
 [dependencies.csv]
 version = "1.4.0"
@@ -63,7 +63,7 @@ version = "0.4"
 version = "1.14.2"
 
 [dependencies.quick-xml]
-version = "0.42.0"
+version = "0.43.0"
 
 [dependencies.zip]
 version = "9.0.5"

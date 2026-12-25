@@ -10,7 +10,7 @@ mechanical provenance verification, not legal review (`legal_review: not_perform
 
 - **Same-commit upstream license files (9):** `alloc-stdlib` 0.2.4 and 0.3.0
   (`BSD-3-Clause`), `atomig-macro` 0.4.0 (`MIT/Apache-2.0`), `heifer` 0.2.0
-  (`MIT OR Apache-2.0`), `jni` 0.22.4, `jni-macros` 0.22.4, `jni-sys-macros`
+  (`MIT OR Apache-2.0`), `jni` 0.22.5, `jni-macros` 0.22.5, `jni-sys-macros`
   0.4.1, `rustls-platform-verifier-android` 0.2.0 (`MIT OR Apache-2.0`), and
   `napi-sys` 3.4.1 (`MIT`, preserving both original MIT copyright notices).
 - **Exact-version notice + linked official terms (6):** `dispatch2` 0.3.1,

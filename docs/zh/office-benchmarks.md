@@ -50,6 +50,8 @@ Markitai 直接在 Rust 内核中转换 9 种 Office、OpenDocument 与 RTF 格�
 
 Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pandoc*` 仅作上限参考）。`SpreadsheetBench V2` 的参考值来自 `openpyxl(data_only=True)` 原始 IEEE-754 浮点数，每工作表扫描上限为 `400` 行 × `40` 列（`60` 份工作簿中有 `13` 份含超过 `400` 行的工作表，而抽取工具输出完整工作表）；“显示数值存在率”统计 `n=29` 份纯缓存数值工作簿的全篇容差存在匹配（不消耗已匹配词元；改用一对一消耗多重集匹配后，Markitai 与 `anydoc-stock` 均为 `0.9856`，`kreuzberg` `1.0000`，`markitdown` `0.9998`，`docling` `0.9962`）。
 
+<BenchmarkChart id="office-docx-quality" />
+
 | 工具 | Pandoc DOCX S3-F1 (82) | Pandoc ODT S3-F1 (45) | SB2 S3-F1 (60) | SB2 工作表完整 | SB2 显示数值存在 (29) | SB2 未计算公式保留 (7) |
 |---|---:|---:|---:|---:|---:|---:|
 | **Markitai（`025421bf`）** | **0.912** | **0.916** | 0.642 | **1.000** | 0.9862 | **0.613** |
@@ -66,6 +68,8 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 ### 单文件冷启动基准驱动与热态耗时 {#latency-and-memory}
 
 单文件冷启动测自真实进程拉起到退出的端到端墙钟时间（`5` 轮交替，`p50` ms 与峰值 RSS）；Markitai 侧调用的是专用纯库 Rust 基准驱动（`markitai-office-bench`，`default-features=false`），而非完整打包的 `markitai` CLI 二进制。热态耗时来自单线程常驻进程（`3` 轮交替 `p50` ms）及全量运行峰值内存。
+
+<BenchmarkChart id="office-cold-start" />
 
 | 工具 | 冷启动 DOCX (ms / MiB) ↓ | 冷启动 PPTX (ms) ↓ | 冷启动 XLSX (ms) ↓ | 热态 SB2 p50 / p95 (ms) ↓ | 热态 Pandoc DOCX p50 (ms) ↓ | 进程峰值内存 (MiB) ↓ |
 |---|---:|---:|---:|---:|---:|---:|
@@ -89,6 +93,8 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 - **国际货币格式与 FactSet `veryHidden` 缓存过滤：** 非引号 Unicode 货币符号（`¥#,##0`、`€`、`£`、`₩`、`₹`）现可完整保留货币符与千分位（`canon_xlsx_09_cjk_headers_data`：`0.7500 → 1.0000`，标准 XLSX 整体 `0.906 → 0.924`，`Tbl-Cell` `0.932 → 0.951`）；跳过企业插件写入的 `veryHidden` 二进制缓存工作表（`__FDSCACHE__`、`XLinkMeta`）并发出告警，将 `sb2_052_Task_126_input` 从 `0.0192` 提升至 `0.7210`（`SpreadsheetBench V2` 整体 `0.630 → 0.642`，`Head-F1` `0.962 → 0.980`）。
 - **旧版 `.doc` 样本链接说明：** `canon_doc_02_textedit_table_links.doc` 由 macOS `textutil` 生成，该工具在导出 Word 97 `.doc` 时会完全剥离 `<a href>` URL 字节（仅留蓝色下划线 `sprmCKul=1`，不含 `HYPERLINK` 域或 `Data` 流），因此 `Link-R = 0.000` 反映的是 macOS 导出器限制；真实 Word 97 `HYPERLINK` 域与 `Data` 流超链接记录由 `vendor/anydoc` 单元测试直接验证。
 - **轻微耗时增量与混合冷启动变化：** 元数据解析与样式合并在热态标准 OOXML/ODF/RTF 上逐篇中位耗时增加 `+0.019–0.045 ms`（`SpreadsheetBench V2` `+0.009 ms`、Pandoc DOCX `+0.013 ms`、`.xls` `+0.006 ms`，`.doc` 反向提速 `-0.016 ms`，Pandoc ODT 持平 `-0.000 ms`）；单文件冷启动基准驱动上，`ODT` 由 `8.18 ms` **改善**至 `7.57 ms`（`-0.61 ms`），而 `DOCX`/`PPTX`/`XLSX`/`RTF` 增幅约 `+0.06–1.1 ms`（`7.73–10.1 ms` 对 `7.37–9.01 ms`）。
+
+<BenchmarkChart id="office-meta-delta" />
 
 <details>
 <summary>完整 84fdad67 → 025421bf 逐篇配对审计表（全部 12 个切片）</summary>

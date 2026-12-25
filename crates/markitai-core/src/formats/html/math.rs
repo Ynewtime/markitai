@@ -465,6 +465,35 @@ fn strip_outer_tag_parens(raw: &str) -> String {
     s.to_owned()
 }
 
+fn has_unescaped_dollar(s: &str) -> bool {
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '$' {
+            return true;
+        }
+    }
+    false
+}
+
+/// KaTeX parses `\tag{...}` in text mode, rejecting math commands (`\star`),
+/// subscripts (`_`), and superscripts (`^`) unless wrapped in `$...$`.
+/// MathJax accepts `\tag{$...$}` identically, so wrap math-mode tag payloads
+/// while keeping plain numeric/text tags (`1`, `A.2`) bare.
+fn wrap_math_tag_payload(tag: &str) -> String {
+    if !has_unescaped_dollar(tag) && (tag.contains('\\') || tag.contains('_') || tag.contains('^'))
+    {
+        format!("${tag}$")
+    } else {
+        tag.to_owned()
+    }
+}
+
 fn format_labeled_row(
     label: &str,
     content_cells: &[String],
@@ -498,20 +527,23 @@ fn format_labeled_row(
             non_empty.join(" & ")
         }
     };
-    let tag = strip_outer_tag_parens(label);
+    let raw_tag = strip_outer_tag_parens(label);
     if content.is_empty() {
-        return Ok(tag);
+        return Ok(raw_tag);
     }
-    if tag.is_empty() {
+    if raw_tag.is_empty() {
         return Ok(content);
     }
-    let tag_overhead = r" \tag{}".len();
+    let tag = wrap_math_tag_payload(&raw_tag);
+    let tag_overhead = r" \tag{}"
+        .len()
+        .saturating_add(tag.len().saturating_sub(raw_tag.len()));
     budget.reserve_bytes(tag_overhead)?;
     budget.check_len(
         content
             .len()
             .saturating_add(tag.len())
-            .saturating_add(tag_overhead),
+            .saturating_add(r" \tag{}".len()),
     )?;
     Ok(format!(r"{content} \tag{{{tag}}}"))
 }
@@ -3071,12 +3103,32 @@ mod tests {
         </main>"#;
         let doc = extract_html(html, None).unwrap();
         let md = &doc.markdown;
-        assert!(md.contains(r"$$a = b + c \tag{\star}$$"), "{md}");
+        assert!(md.contains(r"$$a = b + c \tag{$\star$}$$"), "{md}");
         assert!(md.contains(r"$$E = m c^{2} \tag{1}$$"), "{md}");
         assert!(
             md.contains(r"$$\begin{aligned}x & = & y \\ u & = & v\end{aligned}$$"),
             "{md}"
         );
+    }
+
+    #[test]
+    fn equation_tag_wraps_math_mode_tokens_only() {
+        use super::wrap_math_tag_payload;
+        assert_eq!(wrap_math_tag_payload("1"), "1");
+        assert_eq!(wrap_math_tag_payload("A.2"), "A.2");
+        assert_eq!(wrap_math_tag_payload(r"\star"), r"$\star$");
+        assert_eq!(wrap_math_tag_payload(r"A_{1}"), r"$A_{1}$");
+        assert_eq!(wrap_math_tag_payload(r"x^{2}"), r"$x^{2}$");
+        assert_eq!(wrap_math_tag_payload(r"$\star$"), r"$\star$");
+
+        let html = r#"<main>
+            <math display="block"><mtable><mlabeledtr><mtd><mtext>(A.2)</mtext></mtd><mtd><mi>f</mi><mo>=</mo><mn>1</mn></mtd></mlabeledtr></mtable></math>
+            <math display="block"><mtable><mlabeledtr><mtd><mtext>(</mtext><msub><mi>A</mi><mn>1</mn></msub><mtext>)</mtext></mtd><mtd><mi>g</mi><mo>=</mo><mn>2</mn></mtd></mlabeledtr></mtable></math>
+        </main>"#;
+        let doc = extract_html(html, None).unwrap();
+        let md = &doc.markdown;
+        assert!(md.contains(r"$$f = 1 \tag{A.2}$$"), "{md}");
+        assert!(md.contains(r"$$g = 2 \tag{$A_{1}$}$$"), "{md}");
     }
 
     #[test]

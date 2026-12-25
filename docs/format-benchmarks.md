@@ -30,6 +30,8 @@ Markitai converts **EPUB**, **Email** (`.eml` and Outlook `.msg`), **Apple `.num
 
 Each table shows current clean `markitai` (`025421bf`) against peers measured in the same session. `↓` means lower is better; `↑` means higher is better. See [What Improved Since Baseline](#before-vs-after) for `84fdad67 → 025421bf` verification checks, and expand [Full Results](#full-results) for all 12 format tables.
 
+<BenchmarkChart id="format-epub-numbers" />
+
 ### EPUB (`n=43`) & Email (`.eml` `n=92` [`12` synth + `80` SA], `.msg` `n=10`) {#hero-epub-email}
 
 | Format & Tool | OK / Err | Neg Rej | Primary Quality | CID / Meta / Attach | Sec Clean (synth) | p50 (ms) ↓ | Peak RSS (MiB) ↓ |
@@ -79,6 +81,8 @@ Paired interleaved comparison inside the same session across all `317` fixtures:
 - **Apple `.numbers` `88/93 → 92/93` valid, `1/4 → 4/4` directory packages, `44/52 → 52/52` merges:** Fixed two-corner `Some(36)` merge-range ASTs in `vendor/iwork` (`12/14 → 14/14` merge files) and added bounded nested `Index.zip` container support (`neg_rejected` also rose `11/14 → 12/14` by rejecting missing `Metadata/Properties.plist`).
 - **Markup & Structured fidelity jumps:** Stripped Org `:PROPERTIES:` drawers (`Sec 1/2 → 2/2`, F1 `0.8068 → 0.8222`), rendered RST `.. list-table::` / `.. csv-table::` into GFM tables (`0.8734 → 0.8915`), rendered spanned/booktabs TeX tables as clean HTML `<table>` (`0.6355 → 0.7215`), converted IPYNB `text/html` DataFrame outputs (`TR 0.9500 → 1.0000`, F1 `0.7251 → 0.7478`), and stopped over-escaping intraword underscores in XML (`Product_0`: `0.00 → 1.00`).
 - **Flat latency:** Multi-fixture and larger corpora stayed within `0.93×–1.01×` matched median latency (`ipynb 0.93×`, `eml 0.96×`, `epub 1.00×`, `msg 1.00×`, `numbers 1.01×`, `csv 1.01×`), while micro-fixtures under `0.1 ms` added `0.001–0.025 ms` from richer table/drawer parsing.
+
+<BenchmarkChart id="format-before-after" />
 
 <details>
 <summary>Full matched-fixture 84fdad67 → 025421bf audit table (all 12 formats)</summary>

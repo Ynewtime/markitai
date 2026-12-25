@@ -33,6 +33,8 @@ Markitai 直接在 Rust 内核中离线运行本地 OCR，不依赖 Python 或 P
 
 Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`columns` × `300-DPI PNG` 与 `150-DPI` 退化扫描，2 轮交替）与 Suite 5（`150` 张 ICDAR 2019 票据，含 24 张 `600-DPI` A4 扫描图 `34.8 MP`）。
 
+<BenchmarkChart id="ocr-cer-comparison" />
+
 | 引擎 | 执行设备标签 | 合成 CER ↓ | 合成 NID ↑ | 合成批处理 s/p ↓ | SROIE 报错 ↓ | SROIE CER_ci ↓ | SROIE 4 字段 ↑ | SROIE s/张 ↓ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-qppocr-metal`** | Apple Silicon **Metal GPU** | **0.0022** | **0.9984** | **0.050** | **0** | **0.1092** | **98.8%** | **0.097** |
@@ -58,6 +60,8 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 ### 冷启动 / E5RT 编译与磁盘占用 {#hero-startup-footprint}
 
 探针样本为单页退化扫描图（`prose-01-scan.jpg`）与单页历史 PDF（`old_scans/1.pdf`）。磁盘占用按精确十进制 MB（`10^6` 字节）统计，排除软链接重复计数。
+
+<BenchmarkChart id="ocr-sroie-footprint" />
 
 | 技术栈 | 设备标签 | 真冷启动（含首次编译） ↓ | 缓存后冷启动 ↓ | 热态单页 ↓ | 磁盘占用（含 Python） ↓ |
 |---|---|---:|---:|---:|---:|

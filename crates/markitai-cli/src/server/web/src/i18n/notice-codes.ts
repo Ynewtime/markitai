@@ -118,6 +118,11 @@ const TITLES: Record<string, Record<Locale, Title>> = {
     zh: () => "已用 LibreOffice 核对数量",
     ja: () => "数を LibreOffice で確認しました",
   },
+  "spreadsheet.cache_sheet": {
+    en: (c) => n(c, "A hidden add-in cache sheet was skipped", "{n} hidden add-in cache sheets were skipped"),
+    zh: () => "已跳过隐藏的加载项缓存工作表",
+    ja: () => "非表示のアドインキャッシュシートをスキップしました",
+  },
   "spreadsheet.screenshot_scope": {
     en: () => "A note about what workbook screenshots cover",
     zh: () => "关于工作簿截图范围的说明",
@@ -152,6 +157,11 @@ const TITLES: Record<string, Record<Locale, Title>> = {
     en: (c) => n(c, "A table in the source is malformed", "{n} tables in the source are malformed"),
     zh: () => "源文件中有格式不正确的表格",
     ja: () => "元の文書に形式の崩れた表があります",
+  },
+  "markup.preserved_source": {
+    en: (c) => n(c, "Part of the source markup was kept verbatim as source", "{n} parts of the source markup were kept verbatim as source"),
+    zh: () => "部分标记语法按原样保留在代码块或原文中",
+    ja: () => "一部のマークアップ構文を原文のまま保持しました",
   },
   "fetch.x_mirror_fallback": {
     en: () => "X required signing in; this post was read via the public X mirror (api.vxtwitter.com)",

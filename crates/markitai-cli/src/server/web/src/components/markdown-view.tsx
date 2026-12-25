@@ -314,6 +314,9 @@ export function MarkdownView({
       fallbackAlt: t.figureFrom(readable(item.name)),
       tableLabel: t.tableAria,
       codeLabel: t.codeAria,
+      taskCheckedLabel: t.taskChecked,
+      taskUncheckedLabel: t.taskUnchecked,
+      calloutTitle: t.calloutTitle,
       seenAnchors: new Set<string>(),
     };
     // The section being read: the last heading at or above the top of the reading area. The
@@ -923,6 +926,9 @@ export function MarkdownView({
         fallbackAlt: t.figureFrom(readable(item.name)),
         tableLabel: t.tableAria,
         codeLabel: t.codeAria,
+        taskCheckedLabel: t.taskChecked,
+        taskUncheckedLabel: t.taskUnchecked,
+        calloutTitle: t.calloutTitle,
       });
       if (!tbody.isConnected) return;
       const rows = fragment.querySelector("tbody");

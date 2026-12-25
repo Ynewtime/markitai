@@ -69,7 +69,7 @@
   font-display: swap;
   font-weight: 100 900;
   src: url(/ui/inter-latin-ext-wght.woff2) format("woff2-variations");
-  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 
 /* ------------------------------------------------------------ tokens */
@@ -186,6 +186,18 @@
   --strips-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom));
   --err-wash: color-mix(in srgb, var(--err) 7%, var(--surface));
   --warn-wash: color-mix(in srgb, var(--warning) 8%, var(--surface));
+  --callout-info: #1d4ed8;
+  --callout-info-bg: color-mix(in srgb, var(--callout-info) 6%, var(--surface));
+  --callout-tip: var(--success);
+  --callout-tip-bg: color-mix(in srgb, var(--success) 6%, var(--surface));
+  --callout-important: #7e22ce;
+  --callout-important-bg: color-mix(in srgb, var(--callout-important) 6%, var(--surface));
+  --callout-warn: var(--warning);
+  --callout-warn-bg: color-mix(in srgb, var(--warning) 7%, var(--surface));
+  --callout-danger: var(--err);
+  --callout-danger-bg: color-mix(in srgb, var(--err) 6%, var(--surface));
+  --callout-neutral: var(--text-1);
+  --callout-neutral-bg: var(--strip);
   --mark: #7c3aed;
   --mark-contrast: #ffffff;
   --mark-wash: color-mix(in srgb, var(--mark) 8%, transparent);
@@ -265,6 +277,18 @@
     --diff-del-bg: color-mix(in srgb, var(--t-red) 11%, var(--surface));
     --diff-add-word: color-mix(in srgb, var(--t-green) 30%, var(--surface));
     --diff-del-word: color-mix(in srgb, var(--t-red) 28%, var(--surface));
+    --callout-info: #93c5fd;
+    --callout-info-bg: color-mix(in srgb, var(--callout-info) 9%, var(--surface));
+    --callout-tip: var(--success);
+    --callout-tip-bg: color-mix(in srgb, var(--success) 8%, var(--surface));
+    --callout-important: #d8b4fe;
+    --callout-important-bg: color-mix(in srgb, var(--callout-important) 9%, var(--surface));
+    --callout-warn: var(--warning);
+    --callout-warn-bg: color-mix(in srgb, var(--warning) 9%, var(--surface));
+    --callout-danger: var(--err);
+    --callout-danger-bg: color-mix(in srgb, var(--err) 9%, var(--surface));
+    --callout-neutral: var(--text-1);
+    --callout-neutral-bg: color-mix(in srgb, var(--text-1) 5%, var(--surface));
     --mark: #a78bfa;
     --mark-contrast: #18181b;
     --find-bg: #eab308;
@@ -336,6 +360,18 @@
   --diff-del-bg: color-mix(in srgb, var(--t-red) 11%, var(--surface));
   --diff-add-word: color-mix(in srgb, var(--t-green) 30%, var(--surface));
   --diff-del-word: color-mix(in srgb, var(--t-red) 28%, var(--surface));
+  --callout-info: #93c5fd;
+  --callout-info-bg: color-mix(in srgb, var(--callout-info) 9%, var(--surface));
+  --callout-tip: var(--success);
+  --callout-tip-bg: color-mix(in srgb, var(--success) 8%, var(--surface));
+  --callout-important: #d8b4fe;
+  --callout-important-bg: color-mix(in srgb, var(--callout-important) 9%, var(--surface));
+  --callout-warn: var(--warning);
+  --callout-warn-bg: color-mix(in srgb, var(--warning) 9%, var(--surface));
+  --callout-danger: var(--err);
+  --callout-danger-bg: color-mix(in srgb, var(--err) 9%, var(--surface));
+  --callout-neutral: var(--text-1);
+  --callout-neutral-bg: color-mix(in srgb, var(--text-1) 5%, var(--surface));
   --mark: #a78bfa;
   --mark-contrast: #18181b;
   --find-bg: #eab308;
@@ -7394,6 +7430,32 @@ input[type="password"],
   .viewer-copy span {
     display: none;
   }
+  .viewer-bar .viewer-copy {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+    width: 32px;
+    min-width: 32px;
+    padding: 0;
+  }
+  .viewer-bar .viewer-find-btn {
+    width: 32px;
+  }
+}
+@container (max-width: 360px) {
+  .viewer .viewer-bar,
+  .viewer.is-compact .viewer-bar {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .viewer .viewer-side {
+    gap: 3px;
+  }
+  .viewer-bar .seg button {
+    padding-inline: 5px;
+    font-size: var(--text-xs);
+  }
 }
 .tabs {
   display: flex;
@@ -8035,6 +8097,14 @@ mark.find-hit.is-active {
   font-weight: 600;
   text-align: left;
 }
+.doc-body thead tr:not(:last-child) th:not([rowspan]),
+.doc-body thead tr:not(:last-child) td:not([rowspan]) {
+  border-bottom-color: var(--hairline-strong);
+}
+.doc-body thead tr + tr th,
+.doc-body thead tr + tr td {
+  padding-top: 8px;
+}
 .doc-body td {
   padding: 9px 12px 9px 0;
   border-bottom: 1px solid var(--hairline);
@@ -8058,6 +8128,41 @@ mark.find-hit.is-active {
   left: 2px;
   color: var(--text-3);
 }
+.doc-body ul li.task-item {
+  padding-left: 22px;
+}
+.doc-body ul li.task-item::before {
+  content: none;
+}
+.doc-body li.task-item {
+  list-style: none;
+}
+.doc-body .task-box {
+  position: relative;
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin: 0 8px 0 -22px;
+  vertical-align: -2px;
+  border: 1.5px solid var(--control-border);
+  border-radius: var(--r-box);
+  background: var(--surface);
+}
+.doc-body .task-box.is-checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.doc-body .task-box.is-checked::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 8px;
+  border-right: 1.75px solid var(--accent-contrast);
+  border-bottom: 1.75px solid var(--accent-contrast);
+  transform: translate(-50%, -60%) rotate(45deg);
+}
 .doc-body ol {
   margin: 12px 0 16px;
   padding-left: 22px;
@@ -8077,6 +8182,69 @@ mark.find-hit.is-active {
 .doc-body blockquote p {
   margin: 0;
   color: var(--text-3);
+}
+.doc-body .callout {
+  --callout-accent: var(--callout-info);
+  --callout-bg: var(--callout-info-bg);
+  margin: 16px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-left: 3px solid var(--callout-accent);
+  border-radius: var(--r-sm);
+  background: var(--callout-bg);
+}
+.doc-body .callout-tip {
+  --callout-accent: var(--callout-tip);
+  --callout-bg: var(--callout-tip-bg);
+}
+.doc-body .callout-important,
+.doc-body .callout-experimental {
+  --callout-accent: var(--callout-important);
+  --callout-bg: var(--callout-important-bg);
+}
+.doc-body .callout-warning,
+.doc-body .callout-deprecated {
+  --callout-accent: var(--callout-warn);
+  --callout-bg: var(--callout-warn-bg);
+}
+.doc-body .callout-caution,
+.doc-body .callout-danger {
+  --callout-accent: var(--callout-danger);
+  --callout-bg: var(--callout-danger-bg);
+}
+.doc-body .callout-details {
+  --callout-accent: var(--callout-neutral);
+  --callout-bg: var(--callout-neutral-bg);
+}
+.doc-body .callout-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--text-ui);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--callout-accent);
+}
+.doc-body .callout-icon {
+  flex: none;
+}
+.doc-body .callout-body {
+  margin-top: 6px;
+  font-size: var(--text-base);
+  line-height: 1.7;
+  color: var(--text-2);
+}
+.doc-body .callout-body > :first-child {
+  margin-top: 0;
+}
+.doc-body .callout-body > :last-child {
+  margin-bottom: 0;
+}
+.doc-body .callout-body p {
+  color: var(--text-2);
+}
+.doc-body .callout-body .callout {
+  margin: 10px 0 0;
 }
 .doc-body code {
   padding: 1px 5px;
@@ -9316,6 +9484,10 @@ mark.find-hit.is-active {
   .doc-body thead td {
     padding: 0 8px 8px 0;
   }
+  .doc-body thead tr + tr th,
+  .doc-body thead tr + tr td {
+    padding-top: 8px;
+  }
   .doc-body td {
     padding: 8px 8px 8px 0;
   }
@@ -9654,7 +9826,8 @@ mark.find-hit.is-active {
     display: table-header-group;
   }
   .print-host .doc-body tr,
-  .print-host .doc-body img {
+  .print-host .doc-body img,
+  .print-host .doc-body .callout {
     break-inside: avoid-page;
   }
   .print-host .doc-body img {

@@ -304,11 +304,15 @@ mod tests {
 
     #[test]
     fn a_textedit_word_97_file_reads_after_its_unused_mini_stream_is_detached() {
-        let error = cfb::CompoundFile::open(Cursor::new(TEXTEDIT_DOC))
-            .expect_err("the exported file has the malformed MiniFAT");
-        assert!(error.to_string().contains("pointed to twice"), "{error}");
+        // TextEdit's exported Word 97 file has a malformed FAT/MiniFAT that
+        // strict validation rejects; cfb >= 0.16 handles the unused MiniFAT
+        // natively under permissive open, and `repaired` still detaches the
+        // unused mini stream cleanly for readers that reject it.
+        assert!(cfb::CompoundFile::open_strict(Cursor::new(TEXTEDIT_DOC)).is_err());
         let repaired = repaired(TEXTEDIT_DOC).unwrap().0;
         assert_eq!(repaired.len(), TEXTEDIT_DOC.len());
+        assert_eq!(&repaired[0x3C..0x40], &END_OF_CHAIN.to_le_bytes());
+        assert_eq!(&repaired[0x40..0x44], &[0; 4]);
         let mut original = Vec::new();
         {
             let mut file = cfb::CompoundFile::open(Cursor::new(&repaired)).unwrap();
@@ -329,14 +333,6 @@ mod tests {
             document.markdown.contains("Second listed point"),
             "{}",
             document.markdown
-        );
-        assert!(
-            document
-                .warnings
-                .iter()
-                .any(|w| w.contains("repaired copy")),
-            "{:?}",
-            document.warnings
         );
     }
 

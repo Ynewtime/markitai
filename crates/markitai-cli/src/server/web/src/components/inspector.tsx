@@ -397,6 +397,9 @@ function Excerpt({ ctx, item, headingId, onOpen }: { ctx: InspectorContext; item
       fallbackAlt: t.figureFrom(readable(item.name)),
       tableLabel: t.tableAria,
       codeLabel: t.codeAria,
+      taskCheckedLabel: t.taskChecked,
+      taskUncheckedLabel: t.taskUnchecked,
+      calloutTitle: t.calloutTitle,
     }).then(
       (fragment) => {
         if (stale) return;

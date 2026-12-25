@@ -4,15 +4,17 @@ import type { Theme } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
 import MarkitaiFeatures from './MarkitaiFeatures.vue'
 import StrategyChain from './StrategyChain.vue'
+import BenchmarkChart from './BenchmarkChart.vue'
 import './custom.css'
 
 export default {
   extends: DefaultTheme,
-  // Registered globally so both locales can drop <StrategyChain /> straight
-  // into a Markdown body. The component reads its own locale, so the fetch
-  // order lives in one file instead of being hand-copied into en + zh pages.
+  // Registered globally so both locales can drop <StrategyChain /> and
+  // <BenchmarkChart id="..." /> straight into a Markdown body. Both components
+  // read VitePress locale automatically so EN and ZH pages share one source.
   enhanceApp({ app }) {
     app.component('StrategyChain', StrategyChain)
+    app.component('BenchmarkChart', BenchmarkChart)
   },
   // Home-page feature grid, shared by both locales (see MarkitaiFeatures.vue).
   // Rendered through the layout's home-features-before slot — right after the

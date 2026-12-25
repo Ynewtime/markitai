@@ -243,26 +243,95 @@ export function syncTableWrapNeed(frame: HTMLElement): void {
   frame.classList.toggle("can-wrap", needsWrapToggle(wrapW, wrapH, nowrapW, nowrapH));
 }
 
-/** Mark the columns whose filled cells are all numeric (header included in the mark). */
-export function markNumericColumns(table: HTMLTableElement, sample = 200): void {
-  const rows = [...table.tBodies].flatMap((body) => [...body.rows]).slice(0, sample);
-  if (!rows.length) return;
-  const width = Math.max(...rows.map((row) => row.cells.length));
-  const numeric: boolean[] = [];
-  for (let column = 0; column < width; column++) {
-    let filled = 0;
-    let numbers = 0;
-    for (const row of rows) {
-      const text = row.cells[column]?.textContent?.trim() ?? "";
-      if (!text) continue;
-      filled++;
-      if (NUMERIC.test(text)) numbers++;
+interface PlacedCell {
+  cell: HTMLTableCellElement;
+  col: number;
+  colSpan: number;
+}
+
+function readSpan(cell: HTMLTableCellElement, attr: "colspan" | "rowspan", allowZero: boolean): number {
+  const rawAttr = typeof cell.getAttribute === "function" ? cell.getAttribute(attr) : null;
+  if (rawAttr !== null) {
+    const parsed = Number.parseInt(rawAttr, 10);
+    if (Number.isFinite(parsed)) {
+      if (allowZero && parsed === 0) return 0;
+      if (parsed >= 1) return parsed;
     }
-    numeric[column] = filled > 0 && numbers === filled;
   }
-  const mark = (row: HTMLTableRowElement) => {
-    for (let column = 0; column < row.cells.length; column++) if (numeric[column]) row.cells[column]?.classList.add("num");
+  const prop = attr === "colspan" ? cell.colSpan : cell.rowSpan;
+  if (typeof prop === "number" && Number.isFinite(prop)) {
+    if (allowZero && prop === 0) return 0;
+    if (prop >= 1) return Math.floor(prop);
+  }
+  return 1;
+}
+
+/** Map each row's cells to their true visual grid column range across `rowspan`/`colspan`. */
+function placeSection(rows: readonly HTMLTableRowElement[]): { placed: PlacedCell[][]; width: number } {
+  const occupied: boolean[][] = [];
+  const placed: PlacedCell[][] = [];
+  let width = 0;
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r]!;
+    const gridRow = (occupied[r] ??= []);
+    const rowPlaced: PlacedCell[] = [];
+    let col = 0;
+    for (const cell of [...row.cells]) {
+      while (gridRow[col]) col++;
+      const colSpan = readSpan(cell, "colspan", false);
+      const rawRowSpan = readSpan(cell, "rowspan", true);
+      const rowSpan = rawRowSpan === 0 ? rows.length - r : Math.min(rawRowSpan, rows.length - r);
+      rowPlaced.push({ cell, col, colSpan });
+      for (let dr = 0; dr < rowSpan; dr++) {
+        const occ = (occupied[r + dr] ??= []);
+        for (let dc = 0; dc < colSpan; dc++) occ[col + dc] = true;
+      }
+      col += colSpan;
+    }
+    if (col > width) width = col;
+    placed.push(rowPlaced);
+  }
+  return { placed, width };
+}
+
+/** Mark the visual columns whose filled data cells are all numeric (respecting `rowspan`/`colspan`). */
+export function markNumericColumns(table: HTMLTableElement, sample = 200): void {
+  const bodySections = [...table.tBodies].map((body) => placeSection([...body.rows]));
+  const bodyRows = bodySections.flatMap((section) => section.placed);
+  if (!bodyRows.length) return;
+  const sampled = bodyRows.slice(0, sample);
+  const width = Math.max(0, ...bodySections.map((section) => section.width));
+  const filled = new Array<number>(width).fill(0);
+  const numbers = new Array<number>(width).fill(0);
+  for (const row of sampled) {
+    for (const { cell, col, colSpan } of row) {
+      if (colSpan !== 1 || cell.tagName === "TH") continue;
+      const text = cell.textContent?.trim() ?? "";
+      if (!text) continue;
+      filled[col] = (filled[col] ?? 0) + 1;
+      if (NUMERIC.test(text)) numbers[col] = (numbers[col] ?? 0) + 1;
+    }
+  }
+  const numeric = filled.map((count, col) => count > 0 && numbers[col] === count);
+  const allNumeric = (col: number, colSpan: number): boolean => {
+    for (let c = col; c < col + colSpan; c++) {
+      if (!numeric[c]) return false;
+    }
+    return colSpan > 0;
   };
-  for (const row of table.tHead?.rows ?? []) mark(row);
-  for (const body of table.tBodies) for (const row of body.rows) mark(row);
+  const markPlaced = (rows: readonly PlacedCell[][], isHeaderSection: boolean) => {
+    for (const row of rows) {
+      for (const { cell, col, colSpan } of row) {
+        if (!allNumeric(col, colSpan)) continue;
+        if (!isHeaderSection && colSpan > 1 && cell.tagName !== "TH") {
+          const text = cell.textContent?.trim() ?? "";
+          if (text && !NUMERIC.test(text)) continue;
+        }
+        cell.classList.add("num");
+      }
+    }
+  };
+  if (table.tHead?.rows.length) markPlaced(placeSection([...table.tHead.rows]).placed, true);
+  for (const section of bodySections) markPlaced(section.placed, false);
+  if (table.tFoot?.rows.length) markPlaced(placeSection([...table.tFoot.rows]).placed, false);
 }

@@ -383,6 +383,18 @@ export default defineConfig({
       label: '简体中文',
       lang: 'zh-CN',
       description: '开箱即用的 Markdown 转换器，原生支持 LLM 增强',
+      markdown: {
+        container: {
+          noteLabel: '说明',
+          tipLabel: '提示',
+          infoLabel: '信息',
+          warningLabel: '注意',
+          importantLabel: '重要',
+          cautionLabel: '警告',
+          dangerLabel: '危险',
+          detailsLabel: '详情',
+        },
+      },
       themeConfig: {
         nav: [
           { text: '指南', link: '/zh/guide/getting-started' },

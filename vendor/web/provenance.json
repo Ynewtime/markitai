@@ -2,19 +2,19 @@
   {
     "file": "marked.js",
     "package": "marked",
-    "version": "18.0.14",
-    "source": "https://registry.npmjs.org/marked/-/marked-18.0.14.tgz",
-    "package_integrity": "sha512-mBHK6FBHuBAlhgRe88w9F0O1AbwwXJUcQibUbC/QcdTbVGAD7aWza+xt3N6oT/jCZx3/OMeS+8rnuiHZcQ9s7A==",
+    "version": "18.4.4",
+    "source": "https://registry.npmjs.org/marked/-/marked-18.4.4.tgz",
+    "package_integrity": "sha512-ckL5Z3LCJOwBqkBvc8CyXeLTQEuudO3UPs7aqAt//ffRQX8vsX/T5aIHmyl4ppMXUwQbZCRzGCQVtlYRgPbGkA==",
     "member": "package/lib/marked.esm.js",
-    "bytes": 46011,
-    "sha256": "528a1b88bef88fc27277e06036ce7f4afb6a220b18110ba57c09e292b24a7ce0"
+    "bytes": 66333,
+    "sha256": "a11b69ef5879d859679ce390dad18a481e57bbb34095d6b4634781add058fad9"
   },
   {
     "file": "marked-LICENSE",
     "package": "marked",
-    "version": "18.0.14",
-    "source": "https://registry.npmjs.org/marked/-/marked-18.0.14.tgz",
-    "package_integrity": "sha512-mBHK6FBHuBAlhgRe88w9F0O1AbwwXJUcQibUbC/QcdTbVGAD7aWza+xt3N6oT/jCZx3/OMeS+8rnuiHZcQ9s7A==",
+    "version": "18.4.4",
+    "source": "https://registry.npmjs.org/marked/-/marked-18.4.4.tgz",
+    "package_integrity": "sha512-ckL5Z3LCJOwBqkBvc8CyXeLTQEuudO3UPs7aqAt//ffRQX8vsX/T5aIHmyl4ppMXUwQbZCRzGCQVtlYRgPbGkA==",
     "member": "package/LICENSE",
     "bytes": 2942,
     "sha256": "8e3a3f82f59a60958f56ca08f445647c32a4733dc7ca6c2c46f6eb898471ab9c"
@@ -22,19 +22,19 @@
   {
     "file": "purify.js",
     "package": "dompurify",
-    "version": "3.4.16",
-    "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.16.tgz",
-    "package_integrity": "sha512-sqo+pNp3qRhCIpbgRi1y8Tgk27Bo2Ry7w0dC1NBeNTdZChWjz9Xb/KOoZbRP/R6pQZ80Qw8YhXw13hWWBbMRnQ==",
+    "version": "3.5.2",
+    "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.5.2.tgz",
+    "package_integrity": "sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg==",
     "member": "package/dist/purify.es.mjs",
-    "bytes": 84443,
-    "sha256": "c44274a7959cfdd4da871fa78a5d5fbbef55db68d118c5c0833bc4b5cf9633ad"
+    "bytes": 94693,
+    "sha256": "aa3b20de26dbda544430da8270bb0dae20ca999d5d0fd8217631f0aeaef476c4"
   },
   {
     "file": "DOMPurify-LICENSE",
     "package": "dompurify",
-    "version": "3.4.16",
-    "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.16.tgz",
-    "package_integrity": "sha512-sqo+pNp3qRhCIpbgRi1y8Tgk27Bo2Ry7w0dC1NBeNTdZChWjz9Xb/KOoZbRP/R6pQZ80Qw8YhXw13hWWBbMRnQ==",
+    "version": "3.5.2",
+    "source": "https://registry.npmjs.org/dompurify/-/dompurify-3.5.2.tgz",
+    "package_integrity": "sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg==",
     "member": "package/LICENSE",
     "bytes": 11358,
     "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
@@ -42,90 +42,90 @@
   {
     "file": "inter-latin-wght-normal.woff2",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/files/inter-latin-wght-normal.woff2",
-    "bytes": 48256,
-    "sha256": "3100e775e8616cd2611beecfa23a4263d7037586789b43f035236a2e6fbd4c62",
-    "obtained": "copied from the reference webapp installation (~/work/markitai/webapp/node_modules), integrity as recorded in its bun.lock"
+    "bytes": 48368,
+    "sha256": "7607354f1c7c3affaa83d5efbc70b35528d5f4a9d2976f5537c21a5ffc9caa90",
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "inter-latin-ext-wght-normal.woff2",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/files/inter-latin-ext-wght-normal.woff2",
-    "bytes": 85068,
-    "sha256": "34b9c504cab7a73e37b746343a449132e56cf7b5481af2cb81dc74dcff25c956",
-    "obtained": "downloaded with `npm pack @fontsource-variable/inter@5.3.0`; package integrity verified against the value above"
+    "bytes": 85164,
+    "sha256": "8bfb02595f5ea5b0869793008207c2b3cd9f8bebb4760c53f761c23c5d80b110",
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "inter-cyrillic-wght-normal.woff2",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/files/inter-cyrillic-wght-normal.woff2",
-    "bytes": 18748,
-    "sha256": "71d5ee93cc1e9f1d520a3a8b66456de18c7879d8df09d57fcd2eaff75fef0075",
-    "obtained": "downloaded with `npm pack @fontsource-variable/inter@5.3.0`; package integrity verified against the value above"
+    "bytes": 18780,
+    "sha256": "1edcfd00add24ab7d3d5615c581ebcfcb05f18490679092d25ed39551dba086c",
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "inter-cyrillic-ext-wght-normal.woff2",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/files/inter-cyrillic-ext-wght-normal.woff2",
-    "bytes": 25960,
-    "sha256": "ca157063339ac4ad418f214f3abfed119b0798ab4d377386ce5c9e5a7a435ebd",
-    "obtained": "downloaded with `npm pack @fontsource-variable/inter@5.3.0`; package integrity verified against the value above"
+    "bytes": 25988,
+    "sha256": "3dbdfc81234bd786067d769931f1d0906c68d28680f642b5a3f2de7b46abb0fe",
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "inter-greek-wght-normal.woff2",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/files/inter-greek-wght-normal.woff2",
-    "bytes": 18996,
-    "sha256": "1be3448e292fbf05ffe176fe1e43f135013d50b1e7d324ad1a558f623d3bb6f6",
-    "obtained": "downloaded with `npm pack @fontsource-variable/inter@5.3.0`; package integrity verified against the value above"
+    "bytes": 18908,
+    "sha256": "3200c2fa36ae1ea9bf3090889e9c3fb97cab4422df551400eb46c2dca3c93ae3",
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "inter-greek-ext-wght-normal.woff2",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/files/inter-greek-ext-wght-normal.woff2",
-    "bytes": 11232,
-    "sha256": "6e9e020a25f9b56d418f2c085b1d3c09725a4da23fe693a5b463064606732190",
-    "obtained": "downloaded with `npm pack @fontsource-variable/inter@5.3.0`; package integrity verified against the value above"
+    "bytes": 11332,
+    "sha256": "9f4d457df581f97116a801ebbb317f42fd18c15362ac63622dcd783d757de798",
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "inter-vietnamese-wght-normal.woff2",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/files/inter-vietnamese-wght-normal.woff2",
-    "bytes": 10252,
-    "sha256": "5c66f9e07e90c6d4ac4922cc68d60de26c17b1858e677fb5e603fce3952b3ff2",
-    "obtained": "downloaded with `npm pack @fontsource-variable/inter@5.3.0`; package integrity verified against the value above"
+    "bytes": 10300,
+    "sha256": "b3d4ae8f6a279afbc6693def1554dfdd725aa35e3fef0ded09e227c644a858be",
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "Inter-OFL.txt",
     "package": "@fontsource-variable/inter",
-    "version": "5.3.0",
-    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.0.tgz",
-    "package_integrity": "sha512-OupL48va4JNofb97w6NYeF9S7W/kHNKM0Er8Dem5nqi4jeOLrVJDoE8tZEpnMJmtkvNbB1EIPPwHcdkF6b1oUA==",
+    "version": "5.3.2",
+    "source": "https://registry.npmjs.org/@fontsource-variable/inter/-/inter-5.3.2.tgz",
+    "package_integrity": "sha512-uCZvVMkXSHx/ZIfx4ahVFFH1iyI+Lm2utPI5X12NXXfoAjWBm50tC6N9clm5vBrAl0Fm0sa5Vrnr1qYGcEs67A==",
     "member": "package/LICENSE",
     "bytes": 4477,
     "sha256": "3b0a5fca3d17942cde889069889dedbbbd075e9b599968c82a95f4d944e9b345",
-    "obtained": "copied from the reference webapp installation (~/work/markitai/webapp/node_modules), integrity as recorded in its bun.lock"
+    "obtained": "downloaded from the official npm registry (@fontsource-variable/inter@5.3.2); package integrity verified against the value above"
   },
   {
     "file": "phosphor-LICENSE",
@@ -520,24 +520,24 @@
   {
     "file": "lobehub-icons-LICENSE",
     "package": "@lobehub/icons-static-svg",
-    "version": "1.95.1",
-    "source": "https://raw.githubusercontent.com/lobehub/lobe-icons/49a2130df7bfa5eb1b088261bff20a37e2967789/LICENSE",
-    "package_integrity": "sha512-Hw7EPPgVnC4NZLXBfTNJG6hyQgqECfUPC11VVXodPSr1aebKcFxDZlSpxhWwYNdCc6bhxps/x5TtXoPmfKH2ag==",
+    "version": "1.107.0",
+    "source": "https://raw.githubusercontent.com/lobehub/lobe-icons/979a584b5e04a0354532c3ec296092ce57d9a9c9/LICENSE",
+    "package_integrity": "sha512-eCcev8PGmtOMm67S/bzLHM/XH9XOMbdv5PW8h2gfpT7O81DbD+dz+91+I5P9YPS1HdLXViXFsHZH/jUBBvJNcA==",
     "member": "LICENSE",
     "bytes": 1064,
     "sha256": "add9d7531d1b21646317a8958e38fc727506fa39d24bdecb44154d943c82753a",
-    "obtained": "the npm package declares MIT (package.json `license`) but ships no licence text; this is the repository's LICENSE at the package's gitHead 49a2130df7bfa5eb1b088261bff20a37e2967789 as the registry metadata records it"
+    "obtained": "the npm package declares MIT (package.json `license`) but ships no licence text; this is the repository's LICENSE at the package's gitHead 979a584b5e04a0354532c3ec296092ce57d9a9c9 as the registry metadata records it"
   },
   {
     "file": "../../crates/markitai-cli/src/server/web/src/components/brand-marks.ts",
     "package": "@lobehub/icons-static-svg",
-    "version": "1.95.1",
-    "source": "https://registry.npmjs.org/@lobehub/icons-static-svg/-/icons-static-svg-1.95.1.tgz",
-    "package_integrity": "sha512-Hw7EPPgVnC4NZLXBfTNJG6hyQgqECfUPC11VVXodPSr1aebKcFxDZlSpxhWwYNdCc6bhxps/x5TtXoPmfKH2ag==",
+    "version": "1.107.0",
+    "source": "https://registry.npmjs.org/@lobehub/icons-static-svg/-/icons-static-svg-1.107.0.tgz",
+    "package_integrity": "sha512-eCcev8PGmtOMm67S/bzLHM/XH9XOMbdv5PW8h2gfpT7O81DbD+dz+91+I5P9YPS1HdLXViXFsHZH/jUBBvJNcA==",
     "member": "package/icons/<key>.svg (the path data of the listed monochrome marks)",
-    "bytes": 64629,
-    "sha256": "58b52e76fb57cd986760114f674c97f83b180ac031b54ad38bbf0696cde3b498",
-    "obtained": "generated: the path data of 60 monochrome marks (no colour variants) was extracted from the members below, dropping titles and one unused gradient; each member's mark and brand site are lobehub's page for it at gitHead 49a2130; bundled into dist/app.js",
+    "bytes": 64116,
+    "sha256": "4d710f6a844dba6fff70e6c147b9d47488d3f2d092e21ecbb6302be9edac4f28",
+    "obtained": "generated: the path data of 60 monochrome marks (no colour variants) was extracted from the members below, dropping titles; each member's mark and brand site are lobehub's page for it at gitHead 979a584; bundled into dist/app.js",
     "derived_from": [
       {
         "member": "package/icons/ai21.svg",
@@ -545,7 +545,7 @@
         "sha256": "6c80f2c0d8b11d1bee179666049b00e0ab7f58f5ee8c307ca0dd3327bb49f282",
         "mark": "Ai21Labs (Jamba)",
         "brand_site": "https://huggingface.co/ai21labs",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Ai21/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Ai21/index.mdx"
       },
       {
         "member": "package/icons/aihubmix.svg",
@@ -553,7 +553,7 @@
         "sha256": "41ad4cc30733cde03b3b08efd0c873936b66c54ee42efaa3033cd9e101006089",
         "mark": "AiHubMix (\u63a8\u7406\u65f6\u4ee3)",
         "brand_site": "https://aihubmix.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/AiHubMix/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/AiHubMix/index.mdx"
       },
       {
         "member": "package/icons/anthropic.svg",
@@ -561,7 +561,7 @@
         "sha256": "e833fdfa7e7187a86a05b870925067556a506dcd4239089aed73e1e58c9366a3",
         "mark": "Anthropic",
         "brand_site": "https://anthropic.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Anthropic/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Anthropic/index.mdx"
       },
       {
         "member": "package/icons/apertis.svg",
@@ -569,7 +569,7 @@
         "sha256": "7e98c1d7ff54bfa567d9a5577f68b10bbe933a62d23b8c742e9895a3a5cdd58b",
         "mark": "Apertis",
         "brand_site": "https://apertis.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Apertis/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Apertis/index.mdx"
       },
       {
         "member": "package/icons/assemblyai.svg",
@@ -577,7 +577,7 @@
         "sha256": "f8de76658b69139eef9bcdeffd3ebb37a77f7459a623215dbbbcf593bd4c5b1f",
         "mark": "AssemblyAI",
         "brand_site": "https://assemblyai.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/AssemblyAI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/AssemblyAI/index.mdx"
       },
       {
         "member": "package/icons/azure.svg",
@@ -585,7 +585,7 @@
         "sha256": "a48fa106b32093acac4cb858df39c4ee6bf1049d2ecec92ad556190f7c4d9a0e",
         "mark": "Microsoft Azure",
         "brand_site": "https://azure.microsoft.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Azure/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Azure/index.mdx"
       },
       {
         "member": "package/icons/azureai.svg",
@@ -593,7 +593,7 @@
         "sha256": "86369e6bb5862eb88b0bb9dc873bc0025d21f343c7a158b05c8689ba77445272",
         "mark": "AzureAI",
         "brand_site": "https://ai.azure.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/AzureAI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/AzureAI/index.mdx"
       },
       {
         "member": "package/icons/bailian.svg",
@@ -601,7 +601,7 @@
         "sha256": "e9a43dd5ed7a39e01f8be3cc7e875ac195ba276e4832d2a906e9fcdf94e21063",
         "mark": "Bailian (\u963f\u91cc\u4e91\u767e\u70bc)",
         "brand_site": "https://bailian.console.aliyun.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Bailian/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Bailian/index.mdx"
       },
       {
         "member": "package/icons/baseten.svg",
@@ -609,7 +609,7 @@
         "sha256": "d560883f6df500c1290b2fb2018836d853c72697c1fc252793538fabf53ff28d",
         "mark": "Baseten",
         "brand_site": "https://baseten.co",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Baseten/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Baseten/index.mdx"
       },
       {
         "member": "package/icons/bedrock.svg",
@@ -617,7 +617,7 @@
         "sha256": "b07f07bb6b77a1ee83916430250dc9adfc799ec43fbc5932947af099bcfcb9f9",
         "mark": "Bedrock (AWS)",
         "brand_site": "https://aws.amazon.com/bedrock",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Bedrock/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Bedrock/index.mdx"
       },
       {
         "member": "package/icons/cerebras.svg",
@@ -625,15 +625,15 @@
         "sha256": "05af9593eca3fefdb30c5ad042040f008beea2b27e0a6b7315c319492f7a44ff",
         "mark": "Cerebras",
         "brand_site": "https://cerebras.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Cerebras/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Cerebras/index.mdx"
       },
       {
         "member": "package/icons/chutes.svg",
-        "bytes": 772,
-        "sha256": "b1827890cee5c1e68caba645e60c1b263e9993b266739100efba6458a980a37f",
+        "bytes": 815,
+        "sha256": "0fe386fe669b0902b97122d370f7031ac52d714f1ec841b3158242a2c341e0ca",
         "mark": "Chutes",
         "brand_site": "https://chutes.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Chutes/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Chutes/index.mdx"
       },
       {
         "member": "package/icons/claude.svg",
@@ -641,7 +641,7 @@
         "sha256": "365a70a7eb3956d9b9a96086058ebe04e1dbd8e291a756ad964e8a283fbd6d38",
         "mark": "Claude",
         "brand_site": "https://claude.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Claude/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Claude/index.mdx"
       },
       {
         "member": "package/icons/cohere.svg",
@@ -649,7 +649,7 @@
         "sha256": "72851dd36d6ab017f535202744765eead8f99cfb5ced77e1840bfdb70db7a85c",
         "mark": "Cohere",
         "brand_site": "https://cohere.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Cohere/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Cohere/index.mdx"
       },
       {
         "member": "package/icons/cometapi.svg",
@@ -657,15 +657,15 @@
         "sha256": "841ac39e46df8ec3f5d1d786c0d085e4d0749875a3a8af6c18f432f02c9c1b7d",
         "mark": "Comet API",
         "brand_site": "https://cometapi.com/",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/CometAPI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/CometAPI/index.mdx"
       },
       {
         "member": "package/icons/crusoe.svg",
-        "bytes": 609,
-        "sha256": "8885a6e2ed4d9f11612d68cab36e4083e6dc8eadeeb511b84a77e4c8aff0c2b2",
+        "bytes": 306,
+        "sha256": "25c13c3138d897e055b43fe92e64748bfd28200f5358a6c2eb0eb262f819c536",
         "mark": "Crusoe",
         "brand_site": "https://crusoe.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Crusoe/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Crusoe/index.mdx"
       },
       {
         "member": "package/icons/deepinfra.svg",
@@ -673,7 +673,7 @@
         "sha256": "2a20be86e90b3c2085d5b3213f52c75e4f0041b239d6140475f5809863d45392",
         "mark": "DeepInfra",
         "brand_site": "https://deepinfra.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/DeepInfra/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/DeepInfra/index.mdx"
       },
       {
         "member": "package/icons/deepseek.svg",
@@ -681,7 +681,7 @@
         "sha256": "8f9443e351b6dacce71871790201b799d92e8bf96a45ef79aeb5e9bf4db423e2",
         "mark": "DeepSeek",
         "brand_site": "https://deepseek.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/DeepSeek/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/DeepSeek/index.mdx"
       },
       {
         "member": "package/icons/digitalocean.svg",
@@ -689,7 +689,7 @@
         "sha256": "33e12e29c0cdacd1539863407d7911a82f7a5896af2d7cb9d062f1ddae5373d9",
         "mark": "DigitalOcean",
         "brand_site": "https://digitalocean.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/DigitalOcean/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/DigitalOcean/index.mdx"
       },
       {
         "member": "package/icons/featherless.svg",
@@ -697,7 +697,7 @@
         "sha256": "22f864afda9bf71b9295825d0f737fdf99b74574e1ce0c219f296260341dac69",
         "mark": "Featherless.ai",
         "brand_site": "https://featherless.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Featherless/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Featherless/index.mdx"
       },
       {
         "member": "package/icons/fireworks.svg",
@@ -705,7 +705,7 @@
         "sha256": "9991ab2a8331096d3f408e07a5f2e1cb54c369143dd9fc7a97f6458478b33fe3",
         "mark": "Fireworks",
         "brand_site": "https://fireworks.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Fireworks/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Fireworks/index.mdx"
       },
       {
         "member": "package/icons/friendli.svg",
@@ -713,7 +713,7 @@
         "sha256": "0ea6e5b955988d330951c463ea99babb3292e9859008cf8b66c85bf853d4a4aa",
         "mark": "Friendli",
         "brand_site": "https://friendli.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Friendli/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Friendli/index.mdx"
       },
       {
         "member": "package/icons/gemini.svg",
@@ -721,7 +721,7 @@
         "sha256": "87d5b3c4be75a66f54c1936482a263df68185545b741129badd1b7c2449c18d3",
         "mark": "Gemini (Google)",
         "brand_site": "https://deepmind.google/technologies/gemini",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Gemini/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Gemini/index.mdx"
       },
       {
         "member": "package/icons/githubcopilot.svg",
@@ -729,7 +729,7 @@
         "sha256": "bbc7fddc13448236e5edea8c399d2072dc40aa5da5bca07f7a2f412405c500a3",
         "mark": "Github Copilot",
         "brand_site": "https://github.com/features/copilot",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/GithubCopilot/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/GithubCopilot/index.mdx"
       },
       {
         "member": "package/icons/gmicloud.svg",
@@ -737,7 +737,7 @@
         "sha256": "22b0d7150d3d04fc8a498ab5de03c130b25127910c356660df913f2f769d4f61",
         "mark": "GMI Cloud",
         "brand_site": "https://gmicloud.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/GmiCloud/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/GmiCloud/index.mdx"
       },
       {
         "member": "package/icons/groq.svg",
@@ -745,7 +745,7 @@
         "sha256": "078d5cf6e7a54905040c15ddacf5ea33c13042fe7739e820cedc2096e4406651",
         "mark": "Groq",
         "brand_site": "https://wow.groq.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Groq/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Groq/index.mdx"
       },
       {
         "member": "package/icons/huggingface.svg",
@@ -753,7 +753,7 @@
         "sha256": "de7f2c60f974b75b385116ef0dc6a9fa62f2fd7bf58156b5623301a5436b91c4",
         "mark": "HuggingFace",
         "brand_site": "https://huggingface.co",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/HuggingFace/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/HuggingFace/index.mdx"
       },
       {
         "member": "package/icons/inception.svg",
@@ -761,7 +761,7 @@
         "sha256": "aa491f544e8b77f520e7d7d1dc2362a2212dc6cd1a9373b97bb447c3f848d213",
         "mark": "Inception Labs",
         "brand_site": "https://inceptionlabs.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Inception/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Inception/index.mdx"
       },
       {
         "member": "package/icons/kimi.svg",
@@ -769,7 +769,7 @@
         "sha256": "ed08131b46acf70e6e2144eceb775e74098b58ea65fa21eaee04be7b05cfe63b",
         "mark": "Kimi",
         "brand_site": "https://kimi.moonshot.cn",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Kimi/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Kimi/index.mdx"
       },
       {
         "member": "package/icons/lmstudio.svg",
@@ -777,7 +777,7 @@
         "sha256": "4a575e8382b52ce742ac5d21d361a7d2a08cea7c12390ee1bbb755ef7d3cc25b",
         "mark": "LM Studio",
         "brand_site": "https://lmstudio.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/LmStudio/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/LmStudio/index.mdx"
       },
       {
         "member": "package/icons/meta.svg",
@@ -785,7 +785,7 @@
         "sha256": "805ef9a35305393eb5a89be46b0708c9b119b3308ca44aaedd1457ff04857060",
         "mark": "Meta",
         "brand_site": "https://llama.meta.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Meta/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Meta/index.mdx"
       },
       {
         "member": "package/icons/minimax.svg",
@@ -793,7 +793,7 @@
         "sha256": "bb96e2005081494716de6af5fd030701ae551ee68393ad61b325c07325607848",
         "mark": "Minimax",
         "brand_site": "https://api.minimax.chat",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Minimax/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Minimax/index.mdx"
       },
       {
         "member": "package/icons/mistral.svg",
@@ -801,7 +801,7 @@
         "sha256": "a06cfa54e7deff7f7544175b006b7f8a03fbc5624c44f7d553a44d07ea96e629",
         "mark": "Mistral",
         "brand_site": "https://mistral.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Mistral/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Mistral/index.mdx"
       },
       {
         "member": "package/icons/modelscope.svg",
@@ -809,7 +809,7 @@
         "sha256": "e2f89ef46b3fd764c1847b6d1f6390d1c5a9f5b012c9d3dec373e804fd3d7c23",
         "mark": "ModelScope (\u9b54\u642d)",
         "brand_site": "https://modelscope.cn",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/ModelScope/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/ModelScope/index.mdx"
       },
       {
         "member": "package/icons/moonshot.svg",
@@ -817,7 +817,7 @@
         "sha256": "435f41b74e6a87639b6bf860e9628f20cbe7d6229bece412d548f4cea3081852",
         "mark": "Moonshot (\u6708\u4e4b\u6697\u9762)",
         "brand_site": "https://moonshot.cn",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Moonshot/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Moonshot/index.mdx"
       },
       {
         "member": "package/icons/morph.svg",
@@ -825,7 +825,7 @@
         "sha256": "0ea3a68085c7eeec7869aba92cc61a85ba1a84b68fe8bb1ee4dedc62c8ee231c",
         "mark": "Morph",
         "brand_site": "https://morphllm.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Morph/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Morph/index.mdx"
       },
       {
         "member": "package/icons/nebius.svg",
@@ -833,15 +833,15 @@
         "sha256": "4213ea25ec4c782688a7dafdad4bb828096151639077001c4df9c10a315f1af1",
         "mark": "Nebius",
         "brand_site": "https://nebius.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Nebius/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Nebius/index.mdx"
       },
       {
         "member": "package/icons/nova.svg",
-        "bytes": 1302,
-        "sha256": "20cebca353897d5ef61c6617b2b128e128e73044961c53756cf87c499e404088",
+        "bytes": 1494,
+        "sha256": "e40ce8c78056db1b0fe3ed2849a895b5bb8b9bba2fbc83fb8a5fcf915c24a37d",
         "mark": "Nova (AWS)",
         "brand_site": "https://nova.amazon.com/",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Nova/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Nova/index.mdx"
       },
       {
         "member": "package/icons/novita.svg",
@@ -849,7 +849,7 @@
         "sha256": "118af2fde0c68b129f85d28154eedd52f9c0456ecc4870823424c81c7f7bc523",
         "mark": "Novita",
         "brand_site": "https://novita.ai/",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Novita/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Novita/index.mdx"
       },
       {
         "member": "package/icons/nvidia.svg",
@@ -857,7 +857,7 @@
         "sha256": "5a419b99e0ffdbfbe8caa7ec25581054eae03024da59cb860c54ea55ac8e7e73",
         "mark": "Nvidia (Nemotron)",
         "brand_site": "https://nvidia.com/en-us/ai-on-rtx/chat-with-rtx-generative-ai/",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Nvidia/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Nvidia/index.mdx"
       },
       {
         "member": "package/icons/ollama.svg",
@@ -865,7 +865,7 @@
         "sha256": "3a268218fb2e6e81fa31df70f70b51331625047794db81db21d35359428fae7a",
         "mark": "Ollama",
         "brand_site": "https://ollama.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Ollama/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Ollama/index.mdx"
       },
       {
         "member": "package/icons/openai.svg",
@@ -873,7 +873,7 @@
         "sha256": "a595df6b423920c67a7f8f73c063e4bfb72d415948097b6cac063a2366bb5186",
         "mark": "OpenAI (ChatGPT)",
         "brand_site": "https://openai.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/OpenAI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/OpenAI/index.mdx"
       },
       {
         "member": "package/icons/openrouter.svg",
@@ -881,7 +881,7 @@
         "sha256": "ae671cc83de9bd45db97a47ed5e38a4e1bd9f93a12be495ba4b4f8b284026bca",
         "mark": "OpenRouter",
         "brand_site": "https://openrouter.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/OpenRouter/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/OpenRouter/index.mdx"
       },
       {
         "member": "package/icons/parasail.svg",
@@ -889,7 +889,7 @@
         "sha256": "0083857f48835c3c4f83bc4263331cfdbebdb6e4768e200e0279c1d152972231",
         "mark": "Parasail",
         "brand_site": "https://parasail.io/",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Parasail/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Parasail/index.mdx"
       },
       {
         "member": "package/icons/perplexity.svg",
@@ -897,7 +897,7 @@
         "sha256": "c66c64e9e3c273ef6c235f743808d67ffa7d482e8cbe4a79496a42b60333e1fe",
         "mark": "Perplexity",
         "brand_site": "https://perplexity.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Perplexity/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Perplexity/index.mdx"
       },
       {
         "member": "package/icons/poe.svg",
@@ -905,15 +905,15 @@
         "sha256": "d427b1abf53b3d52b30e9bf2a5756577a588fbde04640e8e1f9c688ecd4e9b51",
         "mark": "Poe",
         "brand_site": "https://poe.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Poe/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Poe/index.mdx"
       },
       {
         "member": "package/icons/qwen.svg",
-        "bytes": 1790,
-        "sha256": "dcb3ba2f2b55ccbacbade0ca0bf98921fbaf8a07848972974b4a9bf8077376cf",
+        "bytes": 1041,
+        "sha256": "b2c16efc3bd32b88a941842d41222e1e1e0e40441222218b725afc0aef6d9a36",
         "mark": "Qwen (\u5343\u95ee)",
         "brand_site": "https://huggingface.co/Qwen",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Qwen/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Qwen/index.mdx"
       },
       {
         "member": "package/icons/sambanova.svg",
@@ -921,7 +921,7 @@
         "sha256": "4f82732325bba2496cb91f2e72636d05c03276763562b75795c37f764ae4357f",
         "mark": "SambaNova",
         "brand_site": "https://sambanova.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/SambaNova/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/SambaNova/index.mdx"
       },
       {
         "member": "package/icons/tencentcloud.svg",
@@ -929,7 +929,7 @@
         "sha256": "0563b1dbaa01aff4f20352bc9eb49bec17debeb3901a9ee80b044ac4d792c97d",
         "mark": "TencentCloud (\u817e\u8baf\u4e91)",
         "brand_site": "https://cloud.tencent.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/TencentCloud/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/TencentCloud/index.mdx"
       },
       {
         "member": "package/icons/together.svg",
@@ -937,7 +937,7 @@
         "sha256": "b3ec218e7e0b0432a2ce07f5ec98a1dcd24f808c74d5fee624ab31e4947feef3",
         "mark": "together.ai",
         "brand_site": "https://together.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Together/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Together/index.mdx"
       },
       {
         "member": "package/icons/venice.svg",
@@ -945,7 +945,7 @@
         "sha256": "2199c468fef49ebadfdabd4280461d700c290daaf9ab03fbf94564f9230538ee",
         "mark": "Venice",
         "brand_site": "https://venice.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Venice/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Venice/index.mdx"
       },
       {
         "member": "package/icons/vercel.svg",
@@ -953,7 +953,7 @@
         "sha256": "4874d52d8b2ce7c309cbd10c424fee123b2c9483e76d76ad0dca41794483eb24",
         "mark": "Vercel",
         "brand_site": "https://sdk.vercel.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Vercel/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Vercel/index.mdx"
       },
       {
         "member": "package/icons/vertexai.svg",
@@ -961,7 +961,7 @@
         "sha256": "3a78043e65f2dad8a6278f5eaf7b5d636810a7b901efe03430ef2f40f3b38b2e",
         "mark": "VertexAI (Google)",
         "brand_site": "https://cloud.google.com/generative-ai-studio",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/VertexAI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/VertexAI/index.mdx"
       },
       {
         "member": "package/icons/vllm.svg",
@@ -969,7 +969,7 @@
         "sha256": "5b025970b51c270775d0528a68ad96583372c94a2a94c4d92b40b74cbe9f7153",
         "mark": "vLLM",
         "brand_site": "https://github.com/vllm-project",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Vllm/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Vllm/index.mdx"
       },
       {
         "member": "package/icons/volcengine.svg",
@@ -977,7 +977,7 @@
         "sha256": "f29d0bdc284b33d8664ef221add7fbf06a5b370ef92767fa33f6020c914d3d33",
         "mark": "Volcengine (\u706b\u5c71\u5f15\u64ce)",
         "brand_site": "https://volcengine.com",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Volcengine/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Volcengine/index.mdx"
       },
       {
         "member": "package/icons/wandb.svg",
@@ -985,7 +985,7 @@
         "sha256": "6e8af96d0cb208468c2a6bfdcefda688262a5c59257bdbe72e093e408498bf97",
         "mark": "Weights & Biases",
         "brand_site": "https://wandb.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Wandb/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Wandb/index.mdx"
       },
       {
         "member": "package/icons/workersai.svg",
@@ -993,7 +993,7 @@
         "sha256": "dd630bc6ad3d584ebeacbff07a50976485cc300e069e3ec9b7012263cd58643d",
         "mark": "WorkersAI (Cloudflare)",
         "brand_site": "https://developers.cloudflare.com/workers-ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/WorkersAI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/WorkersAI/index.mdx"
       },
       {
         "member": "package/icons/xai.svg",
@@ -1001,7 +1001,7 @@
         "sha256": "89eb7de9f0d02a41cfecd9109e253d7fd3529e27467dee4254faa67f3ac21451",
         "mark": "xAI",
         "brand_site": "https://x.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/XAI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/XAI/index.mdx"
       },
       {
         "member": "package/icons/xinference.svg",
@@ -1009,7 +1009,7 @@
         "sha256": "cfe962cb02a55aaee029c9ea74ce97f440ca1ba42fc0aa39afb976b35e44374b",
         "mark": "Xinference",
         "brand_site": "https://github.com/xorbitsai/inference",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/Xinference/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/Xinference/index.mdx"
       },
       {
         "member": "package/icons/zai.svg",
@@ -1017,7 +1017,7 @@
         "sha256": "e748cb5108ce37b116d7a5ba97d37e0ae97eadf6849b0de11afb248e244a01e1",
         "mark": "Z.ai",
         "brand_site": "https://z.ai",
-        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/49a2130df7bfa5eb1b088261bff20a37e2967789/src/ZAI/index.mdx"
+        "upstream_page": "https://github.com/lobehub/lobe-icons/blob/979a584b5e04a0354532c3ec296092ce57d9a9c9/src/ZAI/index.mdx"
       }
     ]
   },

@@ -154,7 +154,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=3751)
     parser.add_argument("--ui", type=Path, help="serve the workbench from this build output")
     parser.add_argument("--shots", type=Path)
-    parser.add_argument("--browser", choices=["chromium", "webkit"], default="chromium")
+    parser.add_argument("--browser", choices=["chromium", "chrome", "webkit"], default="chromium")
     args = parser.parse_args()
     if args.shots:
         args.shots.mkdir(parents=True, exist_ok=True)
@@ -163,7 +163,11 @@ def main() -> None:
         origin = f"http://127.0.0.1:{args.port}"
         try:
             with sync_playwright() as playwright:
-                browser = getattr(playwright, args.browser).launch()
+                browser = (
+                    playwright.chromium.launch(channel="chrome")
+                    if args.browser == "chrome"
+                    else getattr(playwright, args.browser).launch()
+                )
                 for width in (1280, 390):
                     touch = width < 600
                     page = open_page(browser, origin, token, width, args.ui)

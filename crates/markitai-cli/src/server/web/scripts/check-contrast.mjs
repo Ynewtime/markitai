@@ -200,6 +200,18 @@ export const PAIRS = [
   ["var(--surface)", ["var(--chart-1)"], G, "gantt task label on the accent"],
   ["var(--surface)", ["var(--err)"], G, "gantt critical task label"],
   ["var(--surface)", ["var(--text-2)"], G, "sequence diagram step numbers"],
+  ["var(--callout-info)", ["var(--callout-info-bg)"], T, "note and info callout header"],
+  ["var(--text-2)", ["var(--callout-info-bg)"], T, "note and info callout body"],
+  ["var(--callout-tip)", ["var(--callout-tip-bg)"], T, "tip callout header"],
+  ["var(--text-2)", ["var(--callout-tip-bg)"], T, "tip callout body"],
+  ["var(--callout-important)", ["var(--callout-important-bg)"], T, "important and experimental callout header"],
+  ["var(--text-2)", ["var(--callout-important-bg)"], T, "important and experimental callout body"],
+  ["var(--callout-warn)", ["var(--callout-warn-bg)"], T, "warning and deprecated callout header"],
+  ["var(--text-2)", ["var(--callout-warn-bg)"], T, "warning and deprecated callout body"],
+  ["var(--callout-danger)", ["var(--callout-danger-bg)"], T, "caution and danger callout header"],
+  ["var(--text-2)", ["var(--callout-danger-bg)"], T, "caution and danger callout body"],
+  ["var(--callout-neutral)", ["var(--callout-neutral-bg)"], T, "details callout header"],
+  ["var(--text-2)", ["var(--callout-neutral-bg)"], T, "details callout body"],
 ];
 
 export function check(source) {

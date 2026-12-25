@@ -331,8 +331,8 @@ _PINNED_PACKAGES = {
         "package_manifest_sha256": "13c6e8d5ec2e75ae6b66542498e049e1100e71ef25e29ccb9cb083b40d6279ea",
         "vcs_sha256": "2bfc044805e0e75273a7e4d06c9d72f4e029a6cb926e4645c382bde160ecfd95",
     },
-    ("jni", "0.22.4"): {
-        "commit": "5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7",
+    ("jni", "0.22.5"): {
+        "commit": "f396f5a9d21583e62df38d78bb66b705167bdde3",
         "path_in_vcs": "crates/jni",
         "repository": "jni-rs/jni-rs",
         "declared_license": "MIT OR Apache-2.0",
@@ -341,11 +341,11 @@ _PINNED_PACKAGES = {
             "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
         },
         "license_inherited_from_workspace": True,
-        "package_manifest_sha256": "420d0c6c04c3579946386ceea541bf5dd5f564b6b190e76568cce83bad0b9db3",
-        "vcs_sha256": "0619bb2725fac7b26a1935d1379d5eea7427eb987731a982500389de5efd5b8b",
+        "package_manifest_sha256": "156017793077baafc1ad2b78a5c6192a775ee20687a4f670f292417e15034c23",
+        "vcs_sha256": "7099de9e0baeaf0306c474e3e5ad75313495e578ba29bdab2c341587cd14c040",
     },
-    ("jni-macros", "0.22.4"): {
-        "commit": "33045a124105c939d1e2cbdcb5a39e5d868ffa03",
+    ("jni-macros", "0.22.5"): {
+        "commit": "f396f5a9d21583e62df38d78bb66b705167bdde3",
         "path_in_vcs": "crates/jni-macros",
         "repository": "jni-rs/jni-rs",
         "declared_license": "MIT OR Apache-2.0",
@@ -353,8 +353,8 @@ _PINNED_PACKAGES = {
             "LICENSE-MIT": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
             "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
         },
-        "package_manifest_sha256": "cfa3ca54bc23baa582a42df863f397debe8c4312a80ead221e8e049b834f93b5",
-        "vcs_sha256": "5b271175fb5d736bf6e71f696a8829f37c6c00391065111526d7e43fdeb537e1",
+        "package_manifest_sha256": "326078676ba2bb3f3aed933dd7e21e41c5d8d96f8424850ecf56b2ea879a4887",
+        "vcs_sha256": "3170e0667511877af5715f810b62c0595c3caeb627c238efe7708a394457c924",
     },
     ("jni-sys-macros", "0.4.1"): {
         "commit": "64d77b7a5f119d7b55b4e2c169a4668067ff59e6",

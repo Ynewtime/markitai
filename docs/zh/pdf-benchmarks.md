@@ -37,6 +37,8 @@ Markitai 直接在 Rust 内核中将原生数字 PDF 与扫描 PDF 转为干净�
 
 `OpenDataLoader-200`（`Apache-2.0`）与 `Upstage DP-Bench`（`MIT`）共享完全相同的 `200` 份逐字节一致单页 PDF，但采用不同的参考答案与评分器（纯 Markdown 抽取器在 `DP-Bench` 下使用 `filter_by_gt_area=False`）。
 
+<BenchmarkChart id="pdf-odl-frontier" />
+
 | 工具 | 分层 / 设备 | ODL Overall | ODL NID | ODL TEDS | ODL MHS | DP Tab-F1 | 均值 s/pg ↓ | RSS (MiB) ↓ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-ocr-paddle`** | B（Metal GPU） | **0.874** | **0.915** | **0.840** | 0.771 | 0.864 | 0.0276 | 956 |
@@ -56,6 +58,8 @@ Markitai 直接在 Rust 内核中将原生数字 PDF 与扫描 PDF 转为干净�
 
 `100` 份多页 MIT PDF（`50` 份 GitHub 文档 `332` 页 + `50` 份 arXiv 论文 `549` 页；`2` 轮交替测试）。全部 `100` 份参考文档中仅 `1` 份包含可评 TEDS 的表格（`n=1`）。
 
+<BenchmarkChart id="pdf-readoc-speed" />
+
 | 工具 | 全部 NID | BoW-F1 | 全部 MHS | TEDS（`n=1`） | 吞吐 (p/s) ↑ | 热态 p50 (ms/pg) ↓ | RSS (MiB) ↓ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-native`** | 0.834 | 0.906 | 0.485 | 0.227 | **376.3** | **1.28** | 1,850 |
@@ -70,6 +74,8 @@ Markitai 直接在 Rust 内核中将原生数字 PDF 与扫描 PDF 转为干净�
 ### 分层 3：完整 `olmOCR-Bench`（`1,403` PDF）与分层 `Digital-200` {#stratum-3-hero}
 
 全部 `1,403` 份官方 PDF（7 个切分 + 含 `1,394` 条断言的 `baseline` 切分，共 `8,413` 条单元断言，对含 LaTeX 定界符的候选文档执行 Playwright+KaTeX 渲染），另附 SHA-256 锁定的 `Digital-200`（`40 × 5` 数字切分）与 Tier B `docling-mps` 匹配对比。
+
+<BenchmarkChart id="pdf-olmocr-cpu" />
 
 | 工具 | 总分 (8) | 数字宏均 (5) | `multi_column` | `headers_footers` | `table_tests` | `long_tiny_text` | `arxiv_math` | `baseline` (1,394) | Digital-200 | 均值 s/pg ↓ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

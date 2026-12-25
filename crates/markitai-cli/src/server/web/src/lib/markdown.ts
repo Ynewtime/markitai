@@ -80,6 +80,12 @@ export interface RenderContext {
   fallbackAlt: string;
   tableLabel: string;
   codeLabel: string;
+  /** Localized accessible label for a checked GFM task-list box (defaults to "Checked"). */
+  taskCheckedLabel?: string;
+  /** Localized accessible label for an unchecked GFM task-list box (defaults to "Unchecked"). */
+  taskUncheckedLabel?: string;
+  /** Localized default title for a bare `[!type]` callout without a custom heading. */
+  calloutTitle?: (kind: string) => string;
   /** Shared across chunks of one document so duplicate `<a id="pdf-...">` anchors are deduplicated. */
   seenAnchors?: Set<string>;
 }
@@ -99,7 +105,7 @@ type TokenList = Token[] & { links?: unknown };
 
 export interface Libraries {
   marked: {
-    use(options: { extensions: readonly unknown[] }): void;
+    use(options: { extensions?: readonly unknown[]; renderer?: Record<string, unknown> }): void;
     /** The options `use` has changed: the static lexer and parser take only the options they are given. */
     defaults?: Record<string, unknown>;
     parse(markdown: string, options: { async: false; gfm: boolean }): string;
@@ -107,6 +113,30 @@ export interface Libraries {
     parser(tokens: TokenList, options: { async: false; gfm: boolean }): string;
   };
   purify: Purify;
+}
+
+/** GFM task-list renderer: emits non-interactive `span.task-box` markers inside `li.task-item`
+ * so `<input>` stays strictly forbidden in `FORBID_TAGS` while checked/unchecked state survives. */
+export const taskListRenderer = {
+  listitem(this: { parser: { parse(tokens: unknown[]): string } }, token: { task?: boolean; tokens: unknown[] }): string | false {
+    if (!token.task) return false;
+    return `<li class="task-item">${this.parser.parse(token.tokens)}</li>\n`;
+  },
+  checkbox({ checked }: { checked?: boolean }): string {
+    return `<span class="${checked ? "task-box is-checked" : "task-box"}"></span>`;
+  },
+};
+
+/** Register all workbench Markdown extensions and renderers on a `marked` instance. */
+export function configureMarked(instance: Pick<Libraries["marked"], "use">): void {
+  // Formulas are read as `.math` elements (drawn later, by lib/math.ts), GFM footnotes
+  // become clickable `#fn-…` / `#fnref-…` jump links, CJK strong emphasis handles
+  // `**“…”**` / `**（…）**` adjacent to CJK characters where CommonMark flanking fails,
+  // and GFM task lists render read-only `.task-box` markers without permitting `<input>`.
+  instance.use({
+    extensions: [...mathExtensions, ...footnoteExtensions, ...cjkEmphasisExtensions],
+    renderer: taskListRenderer,
+  });
 }
 
 interface AttributeHook {
@@ -126,10 +156,7 @@ let libraries: Promise<Libraries> | null = null;
 /** marked and DOMPurify are separate same-origin files, fetched the first time a preview opens. */
 export function loadLibraries(): Promise<Libraries> {
   libraries ??= Promise.all([import("/ui/marked.js"), import("/ui/purify.js")]).then(([markedModule, purifyModule]) => {
-    // Formulas are read as `.math` elements (drawn later, by lib/math.ts), GFM footnotes
-    // become clickable `#fn-…` / `#fnref-…` jump links, and CJK strong emphasis handles
-    // `**“…”**` / `**（…）**` adjacent to CJK characters where CommonMark flanking fails.
-    markedModule.marked.use({ extensions: [...mathExtensions, ...footnoteExtensions, ...cjkEmphasisExtensions] });
+    configureMarked(markedModule.marked);
     return { marked: markedModule.marked, purify: purifyModule.default };
   });
   libraries.catch(() => {
@@ -269,14 +296,36 @@ export function splitMarkdown(markdown: string, { first = FIRST_CHUNK, size = CH
   return pieces;
 }
 
-/** Tables in a document, counted from their delimiter rows (outside fenced code). */
+const HTML_TABLE_OPEN = /<table(?=[\s>])/gi;
+const INLINE_CODE_SPAN = /(`+)[\s\S]*?\1/g;
+
+function countHtmlTables(line: string): number {
+  if (!line.includes("<")) return 0;
+  const cleaned = line.includes("`") ? line.replace(INLINE_CODE_SPAN, "") : line;
+  return cleaned.match(HTML_TABLE_OPEN)?.length ?? 0;
+}
+
+/** Tables in a document, counted from pipe delimiter rows and HTML `<table>` tags (outside fenced code). */
 export function countTableRows(markdown: string): number {
   let count = 0;
-  let fence = false;
+  let fence: string | null = null;
   let previous = "";
   for (const line of markdown.split("\n")) {
-    if (FENCE_LINE.test(line)) fence = !fence;
-    else if (!fence && previous.includes("|") && line.includes("-") && TABLE_DELIMITER.test(line)) count++;
+    const opened = FENCE_LINE.exec(line);
+    if (fence !== null) {
+      if (opened && opened[1]?.[0] === fence[0] && (opened[1]?.length ?? 0) >= fence.length && !line.trim().slice(opened[1]?.length ?? 0).trim()) {
+        fence = null;
+      }
+      previous = "";
+      continue;
+    }
+    if (opened) {
+      fence = opened[1] ?? "```";
+      previous = "";
+      continue;
+    }
+    if (previous.includes("|") && line.includes("-") && TABLE_DELIMITER.test(line)) count++;
+    count += countHtmlTables(line);
     previous = line;
   }
   return count;
@@ -325,6 +374,7 @@ export function headingLabel(token: Token): string {
 
 function countTables(token: Token): number {
   if (token.type === "table") return 1;
+  if (token.type === "html") return (token.text ?? token.raw).match(HTML_TABLE_OPEN)?.length ?? 0;
   let count = 0;
   for (const child of token.tokens ?? []) count += countTables(child);
   for (const item of token.items ?? []) count += countTables(item);
@@ -598,6 +648,157 @@ export function pdfImagePage(alt: string, path: string): number | null {
   return page >= 1 ? page : null;
 }
 
+const CALLOUT_DEFAULTS: Record<string, string> = {
+  note: "Note",
+  tip: "Tip",
+  important: "Important",
+  warning: "Warning",
+  caution: "Caution",
+  danger: "Danger",
+  info: "Info",
+  details: "Details",
+  deprecated: "Deprecated",
+  experimental: "Experimental",
+};
+const CALLOUT_PREFIX = /^[ \t]*\[!([A-Za-z]+)\]([+-])?(?:[ \t]+|(?=\r?\n|$))/;
+
+function calloutIcon(doc: Document, kind: string): SVGSVGElement | null {
+  if (typeof doc.createElementNS !== "function") return null;
+  const svg = doc.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "callout-icon");
+  svg.setAttribute("width", "15");
+  svg.setAttribute("height", "15");
+  svg.setAttribute("viewBox", "0 0 256 256");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "20");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  const add = (tag: string, attrs: Record<string, string>) => {
+    const el = doc.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    svg.append(el);
+  };
+  if (kind === "warning" || kind === "deprecated") {
+    add("path", { d: "M128 36 L224 204 H32 Z" });
+    add("line", { x1: "128", y1: "100", x2: "128", y2: "148" });
+    add("circle", { cx: "128", cy: "176", r: "4", fill: "currentColor" });
+  } else if (kind === "caution" || kind === "danger") {
+    add("polygon", { points: "92 32 164 32 224 92 224 164 164 224 92 224 32 164 32 92" });
+    add("line", { x1: "128", y1: "88", x2: "128", y2: "140" });
+    add("circle", { cx: "128", cy: "174", r: "4", fill: "currentColor" });
+  } else if (kind === "tip") {
+    add("path", { d: "M96 196 H160 M104 224 H152 M88 158 C68 142 60 116 68 90 C78 58 106 38 138 42 C170 46 192 74 192 106 C192 128 182 146 168 158 C160 165 156 174 156 184 H100 C100 174 96 165 88 158 Z" });
+  } else if (kind === "important" || kind === "experimental") {
+    add("circle", { cx: "128", cy: "128", r: "92" });
+    add("line", { x1: "128", y1: "80", x2: "128", y2: "136" });
+    add("circle", { cx: "128", cy: "172", r: "4", fill: "currentColor" });
+  } else if (kind === "details") {
+    add("rect", { x: "36", y: "44", width: "184", height: "168", rx: "16" });
+    add("line", { x1: "80", y1: "96", x2: "176", y2: "96" });
+    add("line", { x1: "80", y1: "132", x2: "176", y2: "132" });
+    add("line", { x1: "80", y1: "168", x2: "140", y2: "168" });
+  } else {
+    // note, info
+    add("circle", { cx: "128", cy: "128", r: "92" });
+    add("circle", { cx: "128", cy: "86", r: "4", fill: "currentColor" });
+    add("line", { x1: "128", y1: "118", x2: "128", y2: "176" });
+  }
+  return svg;
+}
+
+/** Convert GFM / Docusaurus / VitePress / MDN `[!type]` callout blockquotes into styled `.callout` containers. */
+function transformCallouts(fragment: DocumentFragment, context: RenderContext): void {
+  const doc = fragment.ownerDocument;
+  // Inner-first so nested callouts (e.g. `[!tip]` inside `[!details]`) transform cleanly.
+  const quotes = [...fragment.querySelectorAll("blockquote")].reverse();
+  for (const quote of quotes) {
+    const first = quote.firstElementChild;
+    if (!first || first.tagName !== "P") continue;
+    const lead = first.firstChild;
+    if (!lead || lead.nodeType !== 3) continue;
+    const rawLead = lead.nodeValue ?? "";
+    const match = CALLOUT_PREFIX.exec(rawLead);
+    if (!match) continue;
+    const kind = (match[1] ?? "").toLowerCase();
+    if (!Object.hasOwn(CALLOUT_DEFAULTS, kind)) continue;
+
+    lead.nodeValue = rawLead.slice(match[0].length);
+    const titleNodes: Node[] = [];
+    while (first.firstChild) {
+      const child = first.firstChild;
+      if (child.nodeType === 3) {
+        const text = child.nodeValue ?? "";
+        const nl = text.search(/\r?\n/);
+        if (nl >= 0) {
+          const before = text.slice(0, nl);
+          if (before) titleNodes.push(doc.createTextNode(before));
+          const after = text.slice(nl).replace(/^\r?\n/, "");
+          if (after) child.nodeValue = after;
+          else child.remove();
+          break;
+        }
+        titleNodes.push(child);
+        child.remove();
+      } else if (child.nodeType === 1 && (child as Element).tagName === "BR") {
+        child.remove();
+        if (first.firstChild?.nodeType === 3) {
+          const nextVal = (first.firstChild.nodeValue ?? "").replace(/^\r?\n/, "");
+          if (nextVal) first.firstChild.nodeValue = nextVal;
+          else first.firstChild.remove();
+        }
+        break;
+      } else {
+        titleNodes.push(child);
+        child.remove();
+      }
+    }
+    while (titleNodes.length && titleNodes[0]?.nodeType === 3) {
+      const trimmed = (titleNodes[0].nodeValue ?? "").replace(/^[ \t]+/, "");
+      if (trimmed) {
+        titleNodes[0].nodeValue = trimmed;
+        break;
+      }
+      titleNodes.shift();
+    }
+    while (titleNodes.length && titleNodes[titleNodes.length - 1]?.nodeType === 3) {
+      const last = titleNodes[titleNodes.length - 1]!;
+      const trimmed = (last.nodeValue ?? "").replace(/[ \t]+$/, "");
+      if (trimmed) {
+        last.nodeValue = trimmed;
+        break;
+      }
+      titleNodes.pop();
+    }
+    if (!first.firstChild || (!first.firstElementChild && !(first.textContent ?? "").trim())) {
+      first.remove();
+    }
+
+    const callout = doc.createElement("div");
+    callout.className = `callout callout-${kind}`;
+    callout.setAttribute("data-callout", kind);
+    const header = doc.createElement("div");
+    header.className = "callout-title";
+    const icon = calloutIcon(doc, kind);
+    if (icon) header.append(icon);
+    const label = doc.createElement("span");
+    label.className = "callout-title-text";
+    if (titleNodes.length > 0) label.append(...titleNodes);
+    else label.textContent = context.calloutTitle?.(kind) ?? CALLOUT_DEFAULTS[kind] ?? kind;
+    header.append(label);
+    callout.append(header);
+    if (quote.childNodes.length > 0) {
+      const body = doc.createElement("div");
+      body.className = "callout-body";
+      body.append(...quote.childNodes);
+      callout.append(body);
+    }
+    quote.replaceWith(callout);
+  }
+}
+
 /** Pin every reference to the result's own files; everything else is inert.
  * Tables are named among `numbering.total` from `numbering.offset` on (a chunk
  * of a longer document); returns how many tables the fragment holds. */
@@ -606,6 +807,13 @@ export function rewrite(fragment: DocumentFragment, context: RenderContext, numb
   const allowed = new Set(context.artifacts.map((artifact) => artifact.relpath));
   const images = context.artifacts.map((artifact) => artifact.relpath).filter((path) => RASTER.test(path));
   pinDrawings(fragment);
+  for (const box of [...fragment.querySelectorAll("span.task-box")]) {
+    const checked = typeof box.classList?.contains === "function" && box.classList.contains("is-checked");
+    box.setAttribute("role", "img");
+    box.setAttribute("aria-label", checked ? (context.taskCheckedLabel ?? "Checked") : (context.taskUncheckedLabel ?? "Unchecked"));
+    const item = typeof box.closest === "function" ? box.closest("li") : null;
+    item?.classList?.add("task-item");
+  }
   for (const image of [...fragment.querySelectorAll("img")]) {
     const source = image.getAttribute("src") ?? "";
     const path = artifactPath(source, context.documentPath, allowed) ?? imageByName(source, images);
@@ -714,6 +922,7 @@ export function rewrite(fragment: DocumentFragment, context: RenderContext, numb
     table.replaceWith(wrap);
     wrap.append(table);
   }
+  transformCallouts(fragment, context);
   for (const block of [...fragment.querySelectorAll("pre")]) {
     block.tabIndex = 0;
     block.setAttribute("aria-label", context.codeLabel);

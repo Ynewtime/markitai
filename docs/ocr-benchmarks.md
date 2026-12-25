@@ -33,6 +33,8 @@ Every table states the exact execution device tag. `↓` means lower is better; 
 
 Suite 1 (`8` scanned PDFs, `48` pages across `prose`, `numbers`, `cjk`, `columns` × `300-DPI PNG` & `150-DPI scan`, 2 interleaved rounds) and Suite 5 (`150` ICDAR 2019 receipts including 24 `600-DPI` A4 scans at `34.8 MP`).
 
+<BenchmarkChart id="ocr-cer-comparison" />
+
 | Engine | Execution Device Tag | Synth CER ↓ | Synth NID ↑ | Synth Batch s/p ↓ | SROIE Errs ↓ | SROIE CER_ci ↓ | SROIE 4-Field ↑ | SROIE s/img ↓ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-qppocr-metal`** | Apple Silicon **Metal GPU** | **0.0022** | **0.9984** | **0.050** | **0** | **0.1092** | **98.8%** | **0.097** |
@@ -58,6 +60,8 @@ Suite 1 (`8` scanned PDFs, `48` pages across `prose`, `numbers`, `cjk`, `columns
 ### Cold Startup / E5RT Compile vs. On-Disk Footprint {#hero-startup-footprint}
 
 Probe inputs: 1-page degraded scan (`prose-01-scan.jpg`) and 1-page historical PDF (`old_scans/1.pdf`). Footprints are exact decimal MB (`10^6` bytes) without symlink double-counting.
+
+<BenchmarkChart id="ocr-sroie-footprint" />
 
 | Stack | Device Tag | True Cold (Fresh Compile) ↓ | Cached Cold ↓ | Warm 1p ↓ | Disk Footprint (Incl. Python) ↓ |
 |---|---|---:|---:|---:|---:|

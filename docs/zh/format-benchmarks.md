@@ -30,6 +30,8 @@ Markitai 直接在 Rust 内核中转换 **EPUB**、**邮件**（`.eml` 与 Outlo
 
 以下三张表对比同一次会话中的新版 `markitai`（`025421bf`）与同类工具。`↓` 越低越好，`↑` 越高越好。`84fdad67 → 025421bf` 复核对比见[相比基线版本的改进](#before-vs-after)，展开[完整结果](#full-results)可查看全部 12 种格式的完整明细表。
 
+<BenchmarkChart id="format-epub-numbers" />
+
 ### EPUB（`n=43`）与邮件（`.eml` `n=92` [`12` 合成 + `80` SA]，`.msg` `n=10`） {#hero-epub-email}
 
 | 格式与工具 | 通过/报错 | 负例拒绝 | 核心质量 | CID / 元数据 / 附件 | 安全清洗（合成） | p50 (ms) ↓ | 峰值内存 (MiB) ↓ |
@@ -79,6 +81,8 @@ Markitai 直接在 Rust 内核中转换 **EPUB**、**邮件**（`.eml` 与 Outlo
 - **Apple `.numbers` `88/93 → 92/93` 有效、`1/4 → 4/4` 目录包、`44/52 → 52/52` 合并单元格：** 在 `vendor/iwork` 中修复双角点 `Some(36)` 合并区间 AST（合并文件 `12/14 → 14/14`），新增受限嵌套 `Index.zip` 容器解包（同时负例拒绝由 `11/14` 升至 `12/14`，正确拦截缺失 `Metadata/Properties.plist`）。
 - **标记与结构化格式精度全面跃升：** 剥离 Org `:PROPERTIES:` 属性抽屉（安全 `1/2 → 2/2`，F1 `0.8068 → 0.8222`），将 RST `.. list-table::` / `.. csv-table::` 转为 GFM 表格（`0.8734 → 0.8915`），将跨列/booktabs TeX 表格渲染为干净 HTML `<table>`（`0.6355 → 0.7215`），在 IPYNB 中转换 `text/html` DataFrame 输出（`TR 0.9500 → 1.0000`，F1 `0.7251 → 0.7478`），并取消 XML 词内下划线过度转义（`Product_0`：`0.00 → 1.00`）。
 - **耗时基本持平：** 多样本与较大语料组逐份中位耗时比维持在 `0.93×–1.01×`（`ipynb 0.93×`、`eml 0.96×`、`epub 1.00×`、`msg 1.00×`、`numbers 1.01×`、`csv 1.01×`）；`<0.1 ms` 的小型标记与 XML 样本因新增表格/抽屉解析增加 `0.001–0.025 ms`。
+
+<BenchmarkChart id="format-before-after" />
 
 <details>
 <summary>完整 84fdad67 → 025421bf 逐样本配对审计表（全部 12 种格式）</summary>

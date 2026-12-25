@@ -50,6 +50,8 @@ Programmatic CC0 round-trip suite (`16 DOCX`, `14 PPTX`, `14 XLSX`, `8 ODT`, `6 
 
 On Pandoc Torture, reference Markdown derives from Pandoc's own golden `.native` ASTs (`pandoc*` is ceiling reference only). On `SpreadsheetBench V2`, `openpyxl(data_only=True)` ground truth emits raw IEEE-754 floats capped at `400` rows × `40` columns per sheet (`13/60` workbooks contain a sheet exceeding `400` rows, while extractors emit complete sheets); `Disp-Num` shows document-wide tolerant cached-number presence (`n=29` cached-only numeric workbooks; non-consuming matching — consuming 1-to-1 multiset recall is `0.9856` for Markitai and `anydoc-stock`, `1.0000` for `kreuzberg`, `0.9998` for `markitdown`, and `0.9962` for `docling`).
 
+<BenchmarkChart id="office-docx-quality" />
+
 | Tool | Pandoc DOCX S3-F1 (82) | Pandoc ODT S3-F1 (45) | SB2 S3-F1 (60) | SB2 Sheet-Comp | SB2 Disp-Num (29) | SB2 Uncalc-Formula (7) |
 |---|---:|---:|---:|---:|---:|---:|
 | **Markitai (`025421bf`)** | **0.912** | **0.916** | 0.642 | **1.000** | 0.9862 | **0.613** |
@@ -66,6 +68,8 @@ On Pandoc Torture, reference Markdown derives from Pandoc's own golden `.native`
 ### Cold Single-File Benchmark-Driver Startup and Warm Latency {#latency-and-memory}
 
 Cold single-file startup measures full process spawn-to-exit wall time (`5` interleaved runs; `p50` ms and peak RSS). For Markitai, this invokes the dedicated library-only Rust benchmark driver (`markitai-office-bench`, `default-features=false`), not the full packaged `markitai` CLI binary. Warm library timings show `p50` ms across single-thread persistent workers (`3` interleaved rounds) and worker peak RSS across the full run.
+
+<BenchmarkChart id="office-cold-start" />
 
 | Tool | Cold DOCX (ms / MiB) ↓ | Cold PPTX (ms) ↓ | Cold XLSX (ms) ↓ | Warm SB2 p50 / p95 (ms) ↓ | Warm Pandoc DOCX p50 (ms) ↓ | Worker RSS (MiB) ↓ |
 |---|---:|---:|---:|---:|---:|---:|
@@ -89,6 +93,8 @@ Paired interleaved comparison inside the exact same session between clean baseli
 - **International currency & FactSet `veryHidden` cache protection:** Unquoted Unicode currency symbols (`¥#,##0`, `€`, `£`, `₩`, `₹`) now format with symbol and grouping (`canon_xlsx_09_cjk_headers_data`: `0.7500 → 1.0000`, lifting canonical XLSX `0.906 → 0.924` and `Tbl-Cell` `0.932 → 0.951`). Skipping enterprise `veryHidden` add-in cache sheets (`__FDSCACHE__`, `XLinkMeta`) with an explicit warning lifted `sb2_052_Task_126_input` from `0.0192 → 0.7210` (`SpreadsheetBench V2` overall `0.630 → 0.642`, `Head-F1` `0.962 → 0.980`).
 - **Legacy `.doc` fixture provenance note:** `canon_doc_02_textedit_table_links.doc` was produced via macOS `textutil`, which strips `<a href>` URL bytes when exporting Word 97 `.doc` (emitting only blue underline `sprmCKul=1` with no `HYPERLINK` fields or `Data` stream). `Link-R = 0.000` reflects the macOS exporter; real Word 97 `HYPERLINK` fields and `Data`-stream hyperlink records are verified directly by `vendor/anydoc` unit tests.
 - **Small latency cost & mixed cold deltas:** Adding metadata parsing and style coalescing added `+0.019–0.045 ms` matched warm median on canonical OOXML/ODF/RTF (`+0.009 ms` on `SpreadsheetBench V2`, `+0.013 ms` on Pandoc DOCX, `+0.006 ms` on `.xls`, `-0.016 ms` faster on `.doc`, and flat `-0.000 ms` on Pandoc ODT). On cold single-file benchmark-driver startup, `ODT` **improved** from `8.18 ms` to `7.57 ms` (`-0.61 ms`), while `DOCX`/`PPTX`/`XLSX`/`RTF` added `+0.06–1.1 ms` (`7.73–10.1 ms` vs `7.37–9.01 ms`).
+
+<BenchmarkChart id="office-meta-delta" />
 
 <details>
 <summary>Full matched-document 84fdad67 → 025421bf audit table (all 12 slices)</summary>

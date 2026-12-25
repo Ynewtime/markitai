@@ -37,6 +37,8 @@ Each table below shows current clean `markitai` (`2c318922`) alongside peers mea
 
 `OpenDataLoader-200` (`Apache-2.0`) and `Upstage DP-Bench` (`MIT`) share the exact same `200` byte-identical single-page PDFs with distinct ground truths and scorers (`DP-Bench` scored with `filter_by_gt_area=False` for Markdown-only extractors).
 
+<BenchmarkChart id="pdf-odl-frontier" />
+
 | Tool | Tier / Device | ODL Overall | ODL NID | ODL TEDS | ODL MHS | DP Tab-F1 | Mean s/pg ↓ | RSS (MiB) ↓ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-ocr-paddle`** | B (Metal GPU) | **0.874** | **0.915** | **0.840** | 0.771 | 0.864 | 0.0276 | 956 |
@@ -56,6 +58,8 @@ Each table below shows current clean `markitai` (`2c318922`) alongside peers mea
 
 `100` multi-page MIT PDFs (`50` GitHub docs, `332`p + `50` arXiv papers, `549`p; `2` interleaved rounds). Only `1` of the `100` ground-truth documents contains an HTML/Markdown table eligible for TEDS (`n=1`).
 
+<BenchmarkChart id="pdf-readoc-speed" />
+
 | Tool | All NID | BoW-F1 | All MHS | TEDS (`n=1`) | Throughput (p/s) ↑ | Warm p50 (ms/pg) ↓ | RSS (MiB) ↓ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-native`** | 0.834 | 0.906 | 0.485 | 0.227 | **376.3** | **1.28** | 1,850 |
@@ -70,6 +74,8 @@ Each table below shows current clean `markitai` (`2c318922`) alongside peers mea
 ### Stratum 3: Full `olmOCR-Bench` (`1,403` PDFs) & Stratified `Digital-200` {#stratum-3-hero}
 
 All `1,403` official PDFs (`8,413` unit assertions across 7 splits + `1,394`-assertion `baseline` split, with Playwright+KaTeX math rendering on LaTeX-delimiter candidates) plus SHA-256-pinned `Digital-200` (`40 × 5` digital splits) matched against Tier B `docling-mps`.
+
+<BenchmarkChart id="pdf-olmocr-cpu" />
 
 | Tool | Overall (8) | Digital (5) | `multi_column` | `headers_footers` | `table_tests` | `long_tiny_text` | `arxiv_math` | `baseline` (1,394) | Digital-200 | Mean s/pg ↓ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|

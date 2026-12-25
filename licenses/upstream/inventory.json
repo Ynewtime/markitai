@@ -4,12 +4,12 @@
     {
       "path": "README.md",
       "bytes": 2574,
-      "sha256": "3b3a3cf7176801aa775485fc43a7cef461bd9d3d3b9a1f8f874c038d193bb709"
+      "sha256": "11a1a4ac2cf308be465426963b7f6424b7a359db5a10815699c4dd7c0b1237af"
     },
     {
       "path": "manifest.json",
       "bytes": 43036,
-      "sha256": "930bc7c35c510d13278cadb0783f667b1b4f7f9b298290b4ed192c2a64cc034b"
+      "sha256": "d6a3fdf0c2fa513bb7ae54147d163e613db0cabd629fb44a168bf4be2b24864e"
     },
     {
       "path": "overlay/licenses/alloc-stdlib-0.2.4/LICENSE",
@@ -52,22 +52,22 @@
       "sha256": "fea27f8faa7a178621d21d677ff89532776b7ba9292939085914bb6639f33fb1"
     },
     {
-      "path": "overlay/licenses/jni-0.22.4/LICENSE-APACHE",
+      "path": "overlay/licenses/jni-0.22.5/LICENSE-APACHE",
       "bytes": 10847,
       "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
     },
     {
-      "path": "overlay/licenses/jni-0.22.4/LICENSE-MIT",
+      "path": "overlay/licenses/jni-0.22.5/LICENSE-MIT",
       "bytes": 1104,
       "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960"
     },
     {
-      "path": "overlay/licenses/jni-macros-0.22.4/LICENSE-APACHE",
+      "path": "overlay/licenses/jni-macros-0.22.5/LICENSE-APACHE",
       "bytes": 10847,
       "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
     },
     {
-      "path": "overlay/licenses/jni-macros-0.22.4/LICENSE-MIT",
+      "path": "overlay/licenses/jni-macros-0.22.5/LICENSE-MIT",
       "bytes": 1104,
       "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960"
     },

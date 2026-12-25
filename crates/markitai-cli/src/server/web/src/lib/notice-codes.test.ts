@@ -83,3 +83,24 @@ test("fetch.x_mirror_fallback warning is localized in every language", () => {
   );
   assert.deepEqual(group!.samples, [warning]);
 });
+
+test("spreadsheet.cache_sheet, markup.preserved_source, and per-page pdf.hidden_text localize in every language", () => {
+  const cacheWarn = 'Skipped veryHidden add-in cache sheet "_xlnm.Cache" containing internal XML/binary cache data.';
+  const markupWarn = "TeX table with spans or unsupported structure preserved as source.";
+  const pdfHiddenWarn =
+    "PDF page 3: hidden-text inspection could not determine visibility for pattern fill; some hidden text may remain. This bounded inspection does not establish PDF security sanitization.";
+  const groups = groupNotices(
+    noticeEntries(item([cacheWarn, markupWarn, pdfHiddenWarn], ["spreadsheet.cache_sheet", "markup.preserved_source", "pdf.hidden_text"])),
+  );
+  assert.deepEqual(
+    groups.map((g) => g.kind).sort(),
+    ["code:markup.preserved_source", "code:pdf.hidden_text", "code:spreadsheet.cache_sheet"],
+  );
+  for (const group of groups) {
+    for (const dict of [en, zh, ja]) {
+      const title = dict.noticeTitle(group.kind, group.count, group.models, group.sample, group.pages);
+      assert.notEqual(title, group.sample, `${group.kind} must use localized title`);
+      assert.ok(!/[–—]/.test(title), `${group.kind} title must not contain dash separators`);
+    }
+  }
+});

@@ -31,6 +31,8 @@ Note: WCXB failure clusters were inspected while improving Markitai, and WCXB sh
 
 Each table below shows one representative configuration per tool (current Markitai, Python `trafilatura-py`, and default `readability-stock-linkedom`). `↓` means lower is better. Expand [Full Results](#primary-benchmarks) for all 10 configurations.
 
+<BenchmarkChart id="html-frontier" />
+
 ### Keeping Content vs. Clutter {#body-coverage}
 
 Measured on independent multi-genre WebMainBench (`545` pages; end coverage uses `544` eligible pages).
@@ -109,6 +111,8 @@ Paired interleaved comparison between baseline `v2.11.0` (`afa7a161`) and the up
 - **Stronger code and math on modern fixtures:** On Defuddle's suite, code similarity rose from `0.905` to `0.954` (`n=41`) and math from `0.843` to `0.900` (`n=20`), while overall body F1 improved on all 5 primary corpora.
 - **Fewer errors and preserved structure:** Extraction errors across the 5 primary corpora fell from `6` to `4`, with zero new errors, zero newly lost ground-truth headings, and zero lost or degraded code, table, or formula blocks.
 - **Small trade-offs vs. `v2.11.0`:** Uncredited-author emissions rose slightly from `0.0%` to `0.8%` (`2/256` consensus-filtered; `0.0%` to `2.1%` on the `291`-page HTML-meta-only check), two individual pages lost `>= 5pp` of recall, and matched-page median latency added `+0.004–0.045 ms` (`+4.0%` marginal on AEB and `+10.0%`, or `+7 µs`, on small Defuddle fixtures).
+
+<BenchmarkChart id="html-meta-delta" />
 
 <details>
 <summary>Full v2.11.0 vs. 38e539e8 audit tables (body, latency, metadata, and regression flags)</summary>

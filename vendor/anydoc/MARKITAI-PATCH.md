@@ -41,8 +41,8 @@ upstream files:
   CJK. `src/shared/code.rs` compares PostScript families without allocating
   a new spelling for every candidate on each run.
 
-- `Cargo.toml` and `src/shared/binary.rs` use the workspace's CFB 0.15
-  reader. DOC and PPT check the stream length against the same 128 MiB
+- `Cargo.toml` and `src/shared/binary.rs` use the workspace's CFB 0.17
+  and quick-xml 0.43 readers. DOC and PPT check the stream length against the same 128 MiB
   limit before a direct read. The reservation also respects the physical
   chain capacity. Tests cover short chains, the limit and both stream sizes.
 
