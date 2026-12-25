@@ -11,7 +11,9 @@
 //!   deadlines whenever `ENFORCE_ADVERSARIAL_SCALING` is `true` or
 //!   `MARKITAI_STRICT_PERF_GATE=1` is set in the environment.
 
-use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{
+    SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, calibrate_scaling_batch_iters, measure_thread_cpu,
+};
 use markitai_core::Document;
 use markitai_core::formats::extract_html;
 use std::sync::mpsc;
@@ -189,17 +191,65 @@ fn run_bounded_trial(
     (doc, elapsed)
 }
 
+/// Run `extract_html` `iters` times on an isolated worker thread with a hard
+/// wall-clock deadline, returning the last document and total thread CPU time.
+fn run_bounded_batch(
+    label: &str,
+    html: &str,
+    url: Option<&str>,
+    iters: usize,
+    max_output_bytes: usize,
+    deadline: Duration,
+) -> Duration {
+    let html_owned = html.to_owned();
+    let url_owned = url.map(str::to_owned);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name(format!("perf-{label}"))
+        .spawn(move || {
+            let (result, elapsed) = measure_thread_cpu(|| {
+                let mut last_len = 0usize;
+                for _ in 0..iters {
+                    match extract_html(&html_owned, url_owned.as_deref()) {
+                        Ok(doc) => last_len = doc.markdown.len(),
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(last_len)
+            });
+            let _ = tx.send((result, elapsed));
+        })
+        .expect("spawn perf worker thread");
+
+    match rx.recv_timeout(deadline) {
+        Ok((Ok(out_len), elapsed)) => {
+            assert!(
+                out_len <= max_output_bytes,
+                "output byte cap exceeded on {label}: {out_len} bytes > cap {max_output_bytes} bytes (input {} bytes)",
+                html.len()
+            );
+            elapsed
+        }
+        Ok((Err(err), elapsed)) => {
+            panic!("extract_html errored on {label} after {elapsed:?}: {err}");
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("extract_html exceeded hard worker deadline {deadline:?} on {label}");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("perf worker thread panicked on {label}");
+        }
+    }
+}
+
 /// Assert that doubling input size from `N` to `2N` stays within a linear
 /// growth ceiling, obeys explicit output-byte caps on both sizes, and finishes
 /// inside per-trial worker deadlines.
 ///
-/// Uses a warmup `(N, 2N)` pair followed by `SCALING_ABBA_PAIRS` (7)
-/// interleaved ABBA pairs `(N, 2N), (2N, N), ...` and checks the
-/// steal-resistant `t_2n / t_n` CPU-ratio estimator in
-/// [`assert_linear_cpu_ratios`]. Interleaving cancels monotonic or stepped CPU
-/// contention under parallel `cargo nextest` runs while the lower-order
-/// estimator absorbs one-sided hypervisor steal spikes on `2N` trials and
-/// remains sensitive to genuine `O(N^2)` (~4x) regressions.
+/// Uses a warmup `(N, 2N)` pair, calibrates a shared batch iteration count via
+/// [`calibrate_scaling_batch_iters`] so `t_n` clears the platform denominator
+/// floor without clipping, then collects `SCALING_ABBA_PAIRS` (7) interleaved
+/// ABBA pairs `(N, 2N), (2N, N), ...` validated via [`assert_linear_cpu_ratios`].
 fn assert_linear_scaling(
     label: &str,
     html_n: &str,
@@ -215,18 +265,49 @@ fn assert_linear_scaling(
     let _ = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
     let _ = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
 
+    let batch_iters = calibrate_scaling_batch_iters(|iters| {
+        run_bounded_batch(&label_n, html_n, url, iters, max_output_bytes, deadline)
+    });
+
     // Measure `SCALING_ABBA_PAIRS` interleaved ABBA pairs with per-thread CPU
-    // time and a platform-aware denominator floor (8 ms on Unix, 20 ms on
-    // Windows).
+    // time using the calibrated batch iteration count for both N and 2N.
     let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
     for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
-            let (_, t_n) = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
-            let (_, t_2n) = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
+            let t_n = run_bounded_batch(
+                &label_n,
+                html_n,
+                url,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_2n = run_bounded_batch(
+                &label_2n,
+                html_2n,
+                url,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         } else {
-            let (_, t_2n) = run_bounded_trial(&label_2n, html_2n, url, max_output_bytes, deadline);
-            let (_, t_n) = run_bounded_trial(&label_n, html_n, url, max_output_bytes, deadline);
+            let t_2n = run_bounded_batch(
+                &label_2n,
+                html_2n,
+                url,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_n = run_bounded_batch(
+                &label_n,
+                html_n,
+                url,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         };
         samples.push(pair);

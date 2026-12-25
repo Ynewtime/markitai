@@ -6,14 +6,16 @@ use crate::model::{
     AnchorId, Block, CellSlot, Document, ImageSource, Inline, LinkTarget, Note,
     inlines_to_plain_text,
 };
+use crate::package::limits;
 use crate::package::xml::Element;
 use crate::package::{Package, path};
 use crate::shared::assets::{AssetSink, media_type_for};
 use crate::shared::html::{HtmlCtx, Stylesheet};
 use crate::shared::text::{clean_text, collapse_ws};
 use crate::shared::uri::is_absolute_uri;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let pkg = RefCell::new(Package::open(bytes)?);
@@ -73,6 +75,7 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let notes = RefCell::new(Vec::new());
     let cover_at = doc.blocks.len();
     let mut css_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut svg_budget = SvgBudget::default();
     let mut converted = 0usize;
     for chapter_path in &spine_paths {
         let Some(tree) = pkg.borrow_mut().optional_xml_part(chapter_path)? else {
@@ -100,11 +103,13 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         }
         if let Some(svg) = tree.child_elems().find(|e| e.local == "svg") {
             let css = chapter_stylesheet(&tree, chapter_path, &pkg, &mut css_cache)?;
-            let svg_blocks = svg_chapter_blocks(svg, &css, &ctx)?;
+            let svg_chapter = svg_chapter_blocks(svg, &css, &ctx, &mut svg_budget)?;
             doc.blocks.push(Block::Paragraph(vec![Inline::Anchor(chapter_path.clone())]));
-            if svg_blocks.is_empty() {
-                // Pure vector SVG spine item with no extractable text or embedded
-                // image: retain the SVG document itself as an image asset.
+            if !svg_chapter.has_visible_content {
+                // Pure vector SVG spine item with no extractable visible text,
+                // embedded image, or foreignObject content (metadata-only
+                // `<title>`/`<desc>` does not suppress fallback): retain the SVG
+                // document itself as an image asset.
                 if let Some(bytes) = pkg.borrow_mut().optional_part(chapter_path)? {
                     let id = assets.borrow_mut().add(
                         "image/svg+xml".into(),
@@ -112,12 +117,14 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
                         &bytes,
                     )?;
                     doc.blocks.push(Block::Paragraph(vec![Inline::Image {
-                        alt: String::new(),
+                        alt: svg_chapter.metadata_labels.join(" "),
                         source: ImageSource::Asset(id),
                     }]));
+                } else {
+                    doc.blocks.extend(svg_chapter.blocks);
                 }
             } else {
-                doc.blocks.extend(svg_blocks);
+                doc.blocks.extend(svg_chapter.blocks);
             }
             converted += 1;
             continue;
@@ -195,6 +202,180 @@ fn select_opf_rootfile(container: &Element) -> Option<&str> {
     fallback
 }
 
+/// markitai: cumulative cap on duplicated inherited link-target bytes across
+/// SVG spine chapters so a single `<a>` with a large URL enclosing tens of
+/// thousands of `<text>` elements cannot amplify into gigabytes of link clones.
+const MAX_SVG_DUPLICATED_LINK_BYTES: u64 = 1024 * 1024;
+
+#[derive(Default)]
+struct SvgBudget {
+    emitted_bytes: u64,
+    duplicated_link_bytes: u64,
+    warned_link_cap: bool,
+}
+
+impl SvgBudget {
+    fn charge_text(&mut self, bytes: usize) -> Result<(), ConvertError> {
+        self.emitted_bytes = self.emitted_bytes.saturating_add(bytes as u64);
+        if self.emitted_bytes > limits::MAX_EXPANSION_TEXT_BYTES {
+            return Err(ConvertError::ResourceLimit {
+                limit: "max_expansion_text_bytes",
+                detail: format!(
+                    "EPUB SVG content exceeds {} bytes",
+                    limits::MAX_EXPANSION_TEXT_BYTES
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn charge_blocks(&mut self, blocks: &[Block]) -> Result<(), ConvertError> {
+        let bytes = svg_blocks_byte_len(blocks);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(bytes);
+        if self.emitted_bytes > limits::MAX_EXPANSION_TEXT_BYTES {
+            return Err(ConvertError::ResourceLimit {
+                limit: "max_expansion_text_bytes",
+                detail: format!(
+                    "EPUB SVG content exceeds {} bytes",
+                    limits::MAX_EXPANSION_TEXT_BYTES
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn try_materialize_link(&mut self, link: &SvgLink) -> Option<LinkTarget> {
+        let len = link.href.len() as u64;
+        let uses = link.uses.get();
+        if uses > 0
+            && self.duplicated_link_bytes.saturating_add(len) > MAX_SVG_DUPLICATED_LINK_BYTES
+        {
+            if !self.warned_link_cap {
+                log::warn!(
+                    "SVG link duplication budget ({MAX_SVG_DUPLICATED_LINK_BYTES} bytes) exhausted; preserving remaining text without link wrappers"
+                );
+                self.warned_link_cap = true;
+            }
+            return None;
+        }
+        if self.emitted_bytes.saturating_add(len) > limits::MAX_EXPANSION_TEXT_BYTES {
+            if !self.warned_link_cap {
+                log::warn!(
+                    "SVG output budget ({} bytes) reached for link targets; preserving remaining text without link wrappers",
+                    limits::MAX_EXPANSION_TEXT_BYTES
+                );
+                self.warned_link_cap = true;
+            }
+            return None;
+        }
+        link.uses.set(uses.saturating_add(1));
+        self.emitted_bytes = self.emitted_bytes.saturating_add(len);
+        if uses > 0 {
+            self.duplicated_link_bytes = self.duplicated_link_bytes.saturating_add(len);
+        }
+        Some(link.to_link_target())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SvgLinkKind {
+    External,
+    Relative,
+    Anchor,
+}
+
+/// markitai: shared inherited SVG `<a>` link target (`Rc<str>`), allocated once
+/// per `<a>` element and materialized into an owned `LinkTarget` only when the
+/// cumulative SVG link/output budget permits.
+struct SvgLink {
+    kind: SvgLinkKind,
+    href: Rc<str>,
+    uses: Cell<usize>,
+}
+
+impl SvgLink {
+    fn from_target(target: LinkTarget) -> Rc<Self> {
+        let (kind, href) = match target {
+            LinkTarget::External(s) => (SvgLinkKind::External, Rc::<str>::from(s)),
+            LinkTarget::Relative(s) => (SvgLinkKind::Relative, Rc::<str>::from(s)),
+            LinkTarget::Anchor(s) => (SvgLinkKind::Anchor, Rc::<str>::from(s)),
+        };
+        Rc::new(Self { kind, href, uses: Cell::new(0) })
+    }
+
+    fn to_link_target(&self) -> LinkTarget {
+        let owned = self.href.as_ref().to_owned();
+        match self.kind {
+            SvgLinkKind::External => LinkTarget::External(owned),
+            SvgLinkKind::Relative => LinkTarget::Relative(owned),
+            SvgLinkKind::Anchor => LinkTarget::Anchor(owned),
+        }
+    }
+}
+
+fn svg_inlines_byte_len(inlines: &[Inline]) -> u64 {
+    inlines
+        .iter()
+        .map(|inline| match inline {
+            Inline::Text { text, .. }
+            | Inline::Math(text)
+            | Inline::NoteRef(text)
+            | Inline::Anchor(text) => text.len() as u64,
+            Inline::Link { content, target } => {
+                let target_len = match target {
+                    LinkTarget::External(s) | LinkTarget::Relative(s) | LinkTarget::Anchor(s) => {
+                        s.len() as u64
+                    }
+                };
+                svg_inlines_byte_len(content).saturating_add(target_len)
+            }
+            Inline::Image { alt, source } => {
+                let src_len = match source {
+                    ImageSource::External(s) => s.len() as u64,
+                    ImageSource::Asset(_) | ImageSource::Unavailable => 0,
+                };
+                (alt.len() as u64).saturating_add(src_len)
+            }
+            Inline::LineBreak | Inline::Checkbox(_) => 1,
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+fn svg_blocks_byte_len(blocks: &[Block]) -> u64 {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Heading { content, .. } | Block::Paragraph(content) => {
+                svg_inlines_byte_len(content)
+            }
+            Block::List(list) => list
+                .items
+                .iter()
+                .map(|item| svg_blocks_byte_len(&item.blocks))
+                .fold(0u64, u64::saturating_add),
+            Block::Table(table) => table
+                .grid
+                .iter()
+                .flatten()
+                .map(|slot| match slot {
+                    CellSlot::Origin(cell) => svg_blocks_byte_len(&cell.blocks),
+                    CellSlot::Covered { .. } => 0,
+                })
+                .fold(0u64, u64::saturating_add),
+            Block::BlockQuote(inner) => svg_blocks_byte_len(inner),
+            Block::CodeBlock { text, .. } | Block::Math(text) => text.len() as u64,
+            Block::Rule => 1,
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+#[derive(Default)]
+struct SvgChapter {
+    blocks: Vec<Block>,
+    metadata_labels: Vec<String>,
+    has_visible_content: bool,
+}
+
 /// markitai: extract readable blocks from an EPUB 3 SVG spine content document
 /// (`image/svg+xml`): `<title>`, `<desc>`, `<text>` (with `<tspan>` / `<a>`),
 /// embedded `<image>` elements, and `<foreignObject>` XHTML, skipping
@@ -203,18 +384,20 @@ fn svg_chapter_blocks(
     svg: &Element,
     css: &Stylesheet,
     ctx: &ChapterCtx<'_, '_>,
-) -> Result<Vec<Block>, ConvertError> {
-    let mut blocks = Vec::new();
-    collect_svg_blocks(svg, css, ctx, None, &mut blocks)?;
-    Ok(blocks)
+    budget: &mut SvgBudget,
+) -> Result<SvgChapter, ConvertError> {
+    let mut chapter = SvgChapter::default();
+    collect_svg_blocks(svg, css, ctx, None, budget, &mut chapter)?;
+    Ok(chapter)
 }
 
 fn collect_svg_blocks(
     elem: &Element,
     css: &Stylesheet,
     ctx: &ChapterCtx<'_, '_>,
-    link: Option<&LinkTarget>,
-    blocks: &mut Vec<Block>,
+    link: Option<&Rc<SvgLink>>,
+    budget: &mut SvgBudget,
+    chapter: &mut SvgChapter,
 ) -> Result<(), ConvertError> {
     for child in elem.child_elems() {
         match child.local.as_str() {
@@ -223,14 +406,17 @@ fn collect_svg_blocks(
             "title" | "desc" => {
                 let text = collapse_ws(&clean_text(&child.text())).trim().to_string();
                 if !text.is_empty() {
-                    blocks.push(Block::Paragraph(vec![Inline::plain(text)]));
+                    budget.charge_text(text.len())?;
+                    chapter.metadata_labels.push(text.clone());
+                    chapter.blocks.push(Block::Paragraph(vec![Inline::plain(text)]));
                 }
             }
             "text" => {
                 let mut inlines = Vec::new();
-                collect_svg_text_inlines(child, ctx, link, &mut inlines);
+                collect_svg_text_inlines(child, ctx, link, budget, &mut inlines)?;
                 if !crate::model::inlines_are_empty(&inlines) {
-                    blocks.push(Block::Paragraph(inlines));
+                    chapter.has_visible_content = true;
+                    chapter.blocks.push(Block::Paragraph(inlines));
                 }
             }
             "image" => {
@@ -238,25 +424,37 @@ fn collect_svg_blocks(
                 let src = child.attr_any("href").or_else(|| child.attr_any("src")).unwrap_or("");
                 let source = ctx.image_source(src)?;
                 if source.is_some() || !alt.is_empty() {
-                    let image =
-                        Inline::Image { alt, source: source.unwrap_or(ImageSource::Unavailable) };
-                    let inline = match link {
-                        Some(target) => {
-                            Inline::Link { content: vec![image], target: target.clone() }
-                        }
+                    let source = source.unwrap_or(ImageSource::Unavailable);
+                    let src_len = match &source {
+                        ImageSource::External(url) => url.len(),
+                        ImageSource::Asset(_) | ImageSource::Unavailable => 0,
+                    };
+                    budget.charge_text(alt.len().saturating_add(src_len))?;
+                    let image = Inline::Image { alt, source };
+                    let inline = match link.and_then(|l| budget.try_materialize_link(l)) {
+                        Some(target) => Inline::Link { content: vec![image], target },
                         None => image,
                     };
-                    blocks.push(Block::Paragraph(vec![inline]));
+                    chapter.has_visible_content = true;
+                    chapter.blocks.push(Block::Paragraph(vec![inline]));
                 }
             }
             "foreignObject" => {
-                blocks.extend(crate::shared::html::to_blocks(child, css, ctx)?);
+                let foreign = crate::shared::html::to_blocks(child, css, ctx)?;
+                if !foreign.is_empty() {
+                    budget.charge_blocks(&foreign)?;
+                    chapter.has_visible_content = true;
+                    chapter.blocks.extend(foreign);
+                }
             }
             "a" => {
-                let target = child.attr_any("href").and_then(|href| ctx.link_target(href));
-                collect_svg_blocks(child, css, ctx, target.as_ref().or(link), blocks)?;
+                let target = child
+                    .attr_any("href")
+                    .and_then(|href| ctx.link_target(href))
+                    .map(SvgLink::from_target);
+                collect_svg_blocks(child, css, ctx, target.as_ref().or(link), budget, chapter)?;
             }
-            _ => collect_svg_blocks(child, css, ctx, link, blocks)?,
+            _ => collect_svg_blocks(child, css, ctx, link, budget, chapter)?,
         }
     }
     Ok(())
@@ -275,68 +473,182 @@ fn svg_accessible_label(elem: &Element) -> String {
     parts.join(" ")
 }
 
+/// markitai: true when a `<tspan>` explicitly repositions text (`x`/`y` or
+/// non-zero `dx`/`dy`), indicating visual separation between adjacent spans.
+fn svg_tspan_has_positioning(elem: &Element) -> bool {
+    let has_abs = |name: &str| elem.attr_any(name).is_some_and(|v| !v.trim().is_empty());
+    let has_nonzero_rel = |name: &str| {
+        elem.attr_any(name).is_some_and(|v| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let numeric = trimmed.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+            !matches!(numeric.parse::<f64>(), Ok(n) if n == 0.0)
+        })
+    };
+    has_abs("x") || has_abs("y") || has_nonzero_rel("dx") || has_nonzero_rel("dy")
+}
+
+fn inlines_end_with_whitespace(inlines: &[Inline]) -> bool {
+    match inlines.last() {
+        Some(Inline::Text { text, .. }) => text.ends_with(char::is_whitespace),
+        Some(Inline::Link { content, .. }) => inlines_end_with_whitespace(content),
+        _ => false,
+    }
+}
+
+fn trim_trailing_inline_ws(inlines: &mut [Inline]) {
+    match inlines.last_mut() {
+        Some(Inline::Text { text, .. }) => {
+            let trimmed = text.trim_end();
+            if trimmed.len() != text.len() {
+                *text = trimmed.to_string();
+            }
+        }
+        Some(Inline::Link { content, .. }) => trim_trailing_inline_ws(content),
+        _ => {}
+    }
+}
+
 fn collect_svg_text_inlines(
     elem: &Element,
     ctx: &ChapterCtx<'_, '_>,
-    inherited_link: Option<&LinkTarget>,
+    inherited_link: Option<&Rc<SvgLink>>,
+    budget: &mut SvgBudget,
     out: &mut Vec<Inline>,
-) {
-    use crate::package::xml::Node;
+) -> Result<(), ConvertError> {
     let mut buf = String::new();
-    let flush_buf = |buf: &mut String, out: &mut Vec<Inline>, link: Option<&LinkTarget>| {
-        let text = collapse_ws(&clean_text(buf));
-        let text = if out.is_empty() { text.trim_start() } else { text.as_str() };
-        if !text.is_empty() {
-            let inline = Inline::plain(text.to_string());
-            match link {
-                Some(target) => {
-                    out.push(Inline::Link { content: vec![inline], target: target.clone() })
-                }
-                None => out.push(inline),
-            }
+    let mut pending_sep = false;
+    collect_svg_text_nodes(elem, ctx, inherited_link, budget, &mut buf, &mut pending_sep, out)?;
+    flush_svg_text_buf(&mut buf, out, inherited_link, budget)?;
+    trim_trailing_inline_ws(out);
+    Ok(())
+}
+
+fn flush_svg_text_buf(
+    buf: &mut String,
+    out: &mut Vec<Inline>,
+    link: Option<&Rc<SvgLink>>,
+    budget: &mut SvgBudget,
+) -> Result<(), ConvertError> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let collapsed = collapse_ws(&clean_text(buf));
+    let text = if out.is_empty() { collapsed.trim_start() } else { collapsed.as_str() };
+    if !text.is_empty() {
+        budget.charge_text(text.len())?;
+        let inline = Inline::plain(text.to_string());
+        match link.and_then(|l| budget.try_materialize_link(l)) {
+            Some(target) => out.push(Inline::Link { content: vec![inline], target }),
+            None => out.push(inline),
         }
-        buf.clear();
-    };
+    }
+    buf.clear();
+    Ok(())
+}
+
+fn collect_svg_text_nodes(
+    elem: &Element,
+    ctx: &ChapterCtx<'_, '_>,
+    inherited_link: Option<&Rc<SvgLink>>,
+    budget: &mut SvgBudget,
+    buf: &mut String,
+    pending_sep: &mut bool,
+    out: &mut Vec<Inline>,
+) -> Result<(), ConvertError> {
+    use crate::package::xml::Node;
     for node in &elem.children {
         match node {
-            Node::Text(t) => buf.push_str(t),
+            Node::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                if *pending_sep {
+                    let starts_ws = t.starts_with(char::is_whitespace);
+                    let prev_ends_ws = if !buf.is_empty() {
+                        buf.ends_with(char::is_whitespace)
+                    } else {
+                        inlines_end_with_whitespace(out)
+                    };
+                    if !starts_ws && !prev_ends_ws && (!buf.is_empty() || !out.is_empty()) {
+                        buf.push(' ');
+                    }
+                    *pending_sep = false;
+                }
+                buf.push_str(t);
+            }
             Node::Elem(child) => match child.local.as_str() {
                 "title" | "desc" | "defs" | "style" | "script" | "metadata" => {}
                 "a" => {
-                    flush_buf(&mut buf, out, inherited_link);
-                    let target = child.attr_any("href").and_then(|href| ctx.link_target(href));
+                    if *pending_sep {
+                        let prev_ends_ws = if !buf.is_empty() {
+                            buf.ends_with(char::is_whitespace)
+                        } else {
+                            inlines_end_with_whitespace(out)
+                        };
+                        if !prev_ends_ws && (!buf.is_empty() || !out.is_empty()) {
+                            buf.push(' ');
+                        }
+                        *pending_sep = false;
+                    }
+                    flush_svg_text_buf(buf, out, inherited_link, budget)?;
+                    let target = child
+                        .attr_any("href")
+                        .and_then(|href| ctx.link_target(href))
+                        .map(SvgLink::from_target);
+                    let effective = target.as_ref().or(inherited_link);
                     let mut inner = Vec::new();
-                    collect_svg_text_inlines(child, ctx, None, &mut inner);
+                    let mut inner_buf = String::new();
+                    let mut inner_sep = false;
+                    collect_svg_text_nodes(
+                        child,
+                        ctx,
+                        None,
+                        budget,
+                        &mut inner_buf,
+                        &mut inner_sep,
+                        &mut inner,
+                    )?;
+                    flush_svg_text_buf(&mut inner_buf, &mut inner, None, budget)?;
                     if !crate::model::inlines_are_empty(&inner) {
-                        match target.or_else(|| inherited_link.cloned()) {
+                        match effective.and_then(|l| budget.try_materialize_link(l)) {
                             Some(target) => out.push(Inline::Link { content: inner, target }),
                             None => out.extend(inner),
                         }
                     }
                 }
                 _ => {
-                    // `<tspan>` / `<textPath>`: preserve text inline.
-                    let nested = child.text();
-                    if !nested.is_empty() {
-                        if !buf.is_empty()
-                            && !buf.ends_with(char::is_whitespace)
-                            && !nested.starts_with(char::is_whitespace)
-                        {
-                            buf.push(' ');
-                        }
-                        buf.push_str(&nested);
+                    // `<tspan>` / `<textPath>`: preserve source whitespace
+                    // inline without inserting spurious spaces unless explicit
+                    // positioning (`x`/`y`/`dx`/`dy`) separates spans.
+                    let had_preceding = !buf.is_empty() || !out.is_empty();
+                    let positioned = child.local == "tspan" && svg_tspan_has_positioning(child);
+                    let saved_sep = *pending_sep;
+                    if positioned && had_preceding {
+                        *pending_sep = true;
+                    }
+                    let before_buf = buf.len();
+                    let before_out = out.len();
+                    collect_svg_text_nodes(
+                        child,
+                        ctx,
+                        inherited_link,
+                        budget,
+                        buf,
+                        pending_sep,
+                        out,
+                    )?;
+                    // Do not leak a positioning separator from an empty tspan.
+                    if buf.len() == before_buf && out.len() == before_out {
+                        *pending_sep = saved_sep;
                     }
                 }
             },
         }
     }
-    flush_buf(&mut buf, out, inherited_link);
-    if let Some(Inline::Text { text, .. }) = out.last_mut() {
-        let trimmed = text.trim_end();
-        if trimmed.len() != text.len() {
-            *text = trimmed.to_string();
-        }
-    }
+    Ok(())
 }
 
 /// markitai: the href of the picture the package names as the book's cover:
@@ -868,5 +1180,116 @@ mod tests {
         let origins: Vec<&str> = doc.assets.iter().map(|a| a.origin_part.as_str()).collect();
         assert_eq!(origins, ["EPUB/fig.png", "EPUB/page2.svg"]);
         assert_eq!(pictures(&doc), ["Figure A", ""]);
+    }
+
+    /// markitai: helper for single-chapter SVG spine EPUBs.
+    fn svg_book(svg_body: &str) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        let parts: &[(&str, &[u8])] = &[
+            (
+                "META-INF/container.xml",
+                br#"<?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>"#,
+            ),
+            (
+                "EPUB/package.opf",
+                br#"<?xml version="1.0"?>
+                <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+                  <metadata/>
+                  <manifest>
+                    <item id="s1" href="page1.svg" media-type="image/svg+xml"/>
+                  </manifest>
+                  <spine>
+                    <itemref idref="s1"/>
+                  </spine>
+                </package>"#,
+            ),
+            ("EPUB/page1.svg", svg_body.as_bytes()),
+        ];
+        for (name, body) in parts {
+            w.start_file(*name, opts).unwrap();
+            w.write_all(body).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn svg_spine_large_link_wrapping_many_text_nodes_is_bounded_and_preserves_text() {
+        // P0-3 regression: one <a> with a 64 KiB URL enclosing thousands of
+        // <text> elements must not multiply owned LinkTarget strings into GiB.
+        let long_url = format!("https://example.test/{}", "a".repeat(65_500));
+        let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="{long_url}">"#);
+        const TEXT_COUNT: usize = 4_096;
+        for i in 0..TEXT_COUNT {
+            svg.push_str(&format!("<text>item{i}</text>"));
+        }
+        svg.push_str("</a></svg>");
+
+        let doc = parse(&svg_book(&svg)).unwrap();
+        let mut linked = 0usize;
+        let mut plain = 0usize;
+        let mut total_link_bytes = 0u64;
+        for block in &doc.blocks {
+            if let Block::Paragraph(inlines) = block {
+                for inline in inlines {
+                    match inline {
+                        Inline::Link { target: LinkTarget::External(url), .. } => {
+                            linked += 1;
+                            total_link_bytes += url.len() as u64;
+                        }
+                        Inline::Text { text, .. } if text.starts_with("item") => {
+                            plain += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(linked >= 1, "first link(s) must survive");
+        assert!(
+            total_link_bytes <= MAX_SVG_DUPLICATED_LINK_BYTES + long_url.len() as u64,
+            "link target bytes exceeded cap: {total_link_bytes}"
+        );
+        assert_eq!(linked + plain, TEXT_COUNT, "all text nodes must be preserved");
+    }
+
+    #[test]
+    fn svg_tspan_preserves_word_joins_and_positioning_separation() {
+        // P2-2 regression: adjacent <tspan> elements without positioning
+        // attributes must not inject spurious spaces (`H 2O`), while positioned
+        // `<tspan x/y/dx/dy>` keeps word separation.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg">
+          <text>H<tspan>2</tspan>O and <tspan>Re</tspan><tspan>act</tspan></text>
+          <text><tspan x="0" y="10">Line one</tspan><tspan x="0" y="25">Line two</tspan></text>
+          <text><tspan>First</tspan><tspan dy="1.2em">Second</tspan><tspan dy="0">Joined</tspan></text>
+          <text><tspan>Hello </tspan><tspan>world</tspan></text>
+        </svg>"#;
+        let doc = parse(&svg_book(svg)).unwrap();
+        let md = crate::render::markdown::document_to_markdown(&doc);
+        assert!(md.contains("H2O and React"), "{md}");
+        assert!(!md.contains("H 2O"), "{md}");
+        assert!(md.contains("Line one Line two"), "{md}");
+        assert!(md.contains("First SecondJoined"), "{md}");
+        assert!(md.contains("Hello world"), "{md}");
+    }
+
+    #[test]
+    fn svg_metadata_only_title_does_not_suppress_vector_image_asset_fallback() {
+        // P2-2 regression: <svg><title>Map</title><path .../></svg> has no
+        // visible <text>, <image>, or <foreignObject>, so the SVG itself must
+        // still be retained as an image asset with the title as alt text.
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+          <title>Map</title>
+          <desc>Regional outline</desc>
+          <path d="M0 0 L50 50 L100 0 Z"/>
+        </svg>"#;
+        let doc = parse(&svg_book(svg)).unwrap();
+        assert_eq!(doc.assets.len(), 1, "SVG vector chapter must be kept as asset");
+        assert_eq!(doc.assets[0].origin_part, "EPUB/page1.svg");
+        assert_eq!(doc.assets[0].media_type, "image/svg+xml");
+        assert_eq!(pictures(&doc), ["Map Regional outline"]);
     }
 }

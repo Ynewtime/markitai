@@ -6,7 +6,9 @@
 //! Deterministic fixture payloads are locked by SHA-256 digests so silent test
 //! generator drift is caught immediately.
 
-use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{
+    SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, calibrate_scaling_batch_iters, measure_thread_cpu,
+};
 use base64::Engine as _;
 use iwork::pb::{Field, Message, Value};
 use iwork::table::CellValue;
@@ -1033,29 +1035,38 @@ fn gate_numbers_negative_encrypted_zip_bomb_traversal_and_huge_merge_rejections(
 // 4. Interleaved ABBA N-vs-2N Linear Scaling Gate (zero-flake pattern)
 // ============================================================================
 
-fn extract_with_deadline(
+fn extract_batch_with_deadline(
     label: &str,
     path: std::path::PathBuf,
+    iters: usize,
     max_output_bytes: usize,
     deadline: Duration,
-) -> (Document, Duration) {
+) -> Duration {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name(format!("scale-{label}"))
         .spawn(move || {
-            let (result, elapsed) = measure_thread_cpu(|| formats::extract(&path));
+            let (result, elapsed) = measure_thread_cpu(|| {
+                let mut last_len = 0usize;
+                for _ in 0..iters {
+                    match formats::extract(&path) {
+                        Ok(doc) => last_len = doc.markdown.len(),
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(last_len)
+            });
             let _ = tx.send((result, elapsed));
         })
         .expect("spawn scaling worker thread");
 
     match rx.recv_timeout(deadline) {
-        Ok((Ok(doc), elapsed)) => {
+        Ok((Ok(out_len), elapsed)) => {
             assert!(
-                doc.markdown.len() <= max_output_bytes,
-                "output cap exceeded on {label}: {} > {max_output_bytes}",
-                doc.markdown.len()
+                out_len <= max_output_bytes,
+                "output cap exceeded on {label}: {out_len} > {max_output_bytes}"
             );
-            (doc, elapsed)
+            elapsed
         }
         Ok((Err(err), elapsed)) => {
             panic!("extract errored on {label} after {elapsed:?}: {err}");
@@ -1070,8 +1081,9 @@ fn extract_with_deadline(
 }
 
 /// Mirror `html_perf_stress.rs`'s zero-flake ABBA protocol:
-/// warmup `(N, 2N)` + `SCALING_ABBA_PAIRS` (7) interleaved ABBA pairs measured
-/// with per-thread CPU time and validated via [`assert_linear_cpu_ratios`].
+/// warmup `(N, 2N)`, batch calibration via [`calibrate_scaling_batch_iters`],
+/// and `SCALING_ABBA_PAIRS` (7) interleaved ABBA pairs measured with per-thread
+/// CPU time and validated via [`assert_linear_cpu_ratios`].
 fn assert_linear_scaling_abba(
     label: &str,
     ext: &str,
@@ -1090,22 +1102,46 @@ fn assert_linear_scaling_abba(
     let label_2n = format!("{label}-2N");
 
     // Warm up caches/allocators and verify correctness + output caps.
-    let _ = extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
-    let _ = extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
+    let _ = extract_batch_with_deadline(&label_n, path_n.clone(), 1, max_output_bytes, deadline);
+    let _ = extract_batch_with_deadline(&label_2n, path_2n.clone(), 1, max_output_bytes, deadline);
+
+    let batch_iters = calibrate_scaling_batch_iters(|iters| {
+        extract_batch_with_deadline(&label_n, path_n.clone(), iters, max_output_bytes, deadline)
+    });
 
     let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
     for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
-            let (_, t_n) =
-                extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
-            let (_, t_2n) =
-                extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
+            let t_n = extract_batch_with_deadline(
+                &label_n,
+                path_n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_2n = extract_batch_with_deadline(
+                &label_2n,
+                path_2n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         } else {
-            let (_, t_2n) =
-                extract_with_deadline(&label_2n, path_2n.clone(), max_output_bytes, deadline);
-            let (_, t_n) =
-                extract_with_deadline(&label_n, path_n.clone(), max_output_bytes, deadline);
+            let t_2n = extract_batch_with_deadline(
+                &label_2n,
+                path_2n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_n = extract_batch_with_deadline(
+                &label_n,
+                path_n.clone(),
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         };
         samples.push(pair);
@@ -1202,4 +1238,528 @@ fn gate_linear_scaling_abba_eml_msg_and_numbers() {
         4 * 1024 * 1024,
         deadline,
     );
+}
+
+// ============================================================================
+// 5. Wave 4 Joint Review Regression Gates (P1-9, F13, P1-10, P1-11)
+// ============================================================================
+
+/// Encode a compressible native RTF body of `repeat_a` `'A'` characters using
+/// MS-OXRTFCP LZFu back-references (~8x compression ratio).
+fn pack_lzfu_repeated_rtf(repeat_a: usize) -> Vec<u8> {
+    assert!(repeat_a >= 17);
+    let prefix = b"{\\rtf1\\ansi\\deff0\\pard ";
+    let raw_size = prefix.len() + repeat_a + 1;
+
+    // 207-byte MS-OXRTFCP preloaded dictionary length.
+    let mut write_pos = 207usize;
+    let mut payload = Vec::new();
+    let mut group_flags = 0u8;
+    let mut group_bit = 0u8;
+    let mut group_buf = Vec::with_capacity(16);
+
+    let flush_group = |payload: &mut Vec<u8>, flags: &mut u8, bit: &mut u8, buf: &mut Vec<u8>| {
+        if *bit > 0 {
+            payload.push(*flags);
+            payload.extend_from_slice(buf);
+            *flags = 0;
+            *bit = 0;
+            buf.clear();
+        }
+    };
+    let push_lit = |b: u8,
+                    write_pos: &mut usize,
+                    payload: &mut Vec<u8>,
+                    flags: &mut u8,
+                    bit: &mut u8,
+                    buf: &mut Vec<u8>| {
+        buf.push(b);
+        *write_pos = (*write_pos + 1) & 0x0FFF;
+        *bit += 1;
+        if *bit == 8 {
+            flush_group(payload, flags, bit, buf);
+        }
+    };
+    let push_ref = |len: usize,
+                    write_pos: &mut usize,
+                    payload: &mut Vec<u8>,
+                    flags: &mut u8,
+                    bit: &mut u8,
+                    buf: &mut Vec<u8>| {
+        let offset = (*write_pos + 4096 - 17) & 0x0FFF;
+        let encoded = (((offset & 0x0FFF) << 4) | ((len - 2) & 0x0F)) as u16;
+        *flags |= 1 << *bit;
+        buf.extend_from_slice(&encoded.to_be_bytes());
+        *write_pos = (*write_pos + len) & 0x0FFF;
+        *bit += 1;
+        if *bit == 8 {
+            flush_group(payload, flags, bit, buf);
+        }
+    };
+
+    for &b in prefix {
+        push_lit(
+            b,
+            &mut write_pos,
+            &mut payload,
+            &mut group_flags,
+            &mut group_bit,
+            &mut group_buf,
+        );
+    }
+    for _ in 0..17 {
+        push_lit(
+            b'A',
+            &mut write_pos,
+            &mut payload,
+            &mut group_flags,
+            &mut group_bit,
+            &mut group_buf,
+        );
+    }
+    let mut remaining = repeat_a - 17;
+    while remaining >= 17 {
+        push_ref(
+            17,
+            &mut write_pos,
+            &mut payload,
+            &mut group_flags,
+            &mut group_bit,
+            &mut group_buf,
+        );
+        remaining -= 17;
+    }
+    for _ in 0..remaining {
+        push_lit(
+            b'A',
+            &mut write_pos,
+            &mut payload,
+            &mut group_flags,
+            &mut group_bit,
+            &mut group_buf,
+        );
+    }
+    push_lit(
+        b'}',
+        &mut write_pos,
+        &mut payload,
+        &mut group_flags,
+        &mut group_bit,
+        &mut group_buf,
+    );
+    flush_group(
+        &mut payload,
+        &mut group_flags,
+        &mut group_bit,
+        &mut group_buf,
+    );
+
+    let crc = oxrtfcp_crc32(&payload);
+    let mut buf = Vec::with_capacity(16 + payload.len());
+    buf.extend_from_slice(&((payload.len() + 12) as u32).to_le_bytes());
+    buf.extend_from_slice(&(raw_size as u32).to_le_bytes());
+    buf.extend_from_slice(b"LZFu");
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf.extend_from_slice(&payload);
+    buf
+}
+
+#[test]
+fn gate_p1_9_msg_sibling_breadth_amplification_enforces_shared_32mib_budget() {
+    // 1. 20 sibling embedded messages each carrying a 2 MiB LZFu-compressed RTF
+    //    body (~256 KB compressed each, ~5 MB total on disk, well below the
+    //    128 MiB stream cap and 16 MiB per-property cap) would expand to 40 MiB
+    //    collectively; the shared 32 MiB tree budget MUST reject cleanly.
+    let compressed_2m = pack_lzfu_repeated_rtf(2 * 1024 * 1024);
+    let mut streams = vec![
+        (
+            "/__properties_version1.0".into(),
+            property_stream(32, &[(0x3fde0003, 65001)]),
+        ),
+        ("/__substg1.0_0037001F".into(), utf16("Breadth RTF Test")),
+        ("/__substg1.0_1000001F".into(), utf16("Parent body.")),
+    ];
+    for idx in 0..20usize {
+        let attach_dir = format!("/__attach_version1.0_#{idx:08X}");
+        let emb_dir = format!("{attach_dir}/__substg1.0_3701000D");
+        streams.push((
+            format!("{attach_dir}/__properties_version1.0"),
+            property_stream(8, &[(0x37050003, 5)]),
+        ));
+        streams.push((
+            format!("{attach_dir}/__substg1.0_3001001F"),
+            utf16(&format!("Sibling {idx}")),
+        ));
+        streams.push((
+            format!("{emb_dir}/__properties_version1.0"),
+            property_stream(24, &[]),
+        ));
+        streams.push((
+            format!("{emb_dir}/__substg1.0_10090102"),
+            compressed_2m.clone(),
+        ));
+    }
+    let msg_rtf_breadth = build_cfb(streams);
+    let err = extract_temp_file("msg", &msg_rtf_breadth).unwrap_err();
+    assert!(
+        err.to_string().contains("32 MiB"),
+        "expected shared 32 MiB budget error on LZFu sibling breadth, got: {err}"
+    );
+
+    // 2. 18 sibling embedded messages each carrying a 2 MiB ANSI plain body
+    //    (36 MiB total on disk < 128 MiB stream cap, each <= 16 MiB) MUST hit
+    //    the shared 32 MiB Markdown budget before assembling all siblings.
+    let plain_2m = vec![b'B'; 2 * 1024 * 1024];
+    let mut plain_streams = vec![
+        (
+            "/__properties_version1.0".into(),
+            property_stream(32, &[(0x3fde0003, 65001)]),
+        ),
+        ("/__substg1.0_0037001F".into(), utf16("Breadth Plain Test")),
+        ("/__substg1.0_1000001F".into(), utf16("Parent body.")),
+    ];
+    for idx in 0..18usize {
+        let attach_dir = format!("/__attach_version1.0_#{idx:08X}");
+        let emb_dir = format!("{attach_dir}/__substg1.0_3701000D");
+        plain_streams.push((
+            format!("{attach_dir}/__properties_version1.0"),
+            property_stream(8, &[(0x37050003, 5)]),
+        ));
+        plain_streams.push((
+            format!("{emb_dir}/__properties_version1.0"),
+            property_stream(24, &[(0x3fde0003, 65001)]),
+        ));
+        plain_streams.push((format!("{emb_dir}/__substg1.0_1000001E"), plain_2m.clone()));
+    }
+    let msg_plain_breadth = build_cfb(plain_streams);
+    let err = extract_temp_file("msg", &msg_plain_breadth).unwrap_err();
+    assert!(
+        err.to_string().contains("32 MiB"),
+        "expected shared 32 MiB Markdown budget error on plain sibling breadth, got: {err}"
+    );
+}
+
+#[test]
+fn gate_f13_msg_oversized_html_or_rtf_falls_back_to_valid_plain_body_with_warning() {
+    let oversized_len = 16 * 1024 * 1024 + 16;
+
+    // 1. Oversized PidTagHtml (0x10130102 > 16 MiB) + valid PidTagBody -> warn & fallback.
+    let msg_big_html = build_cfb(vec![
+        (
+            "/__properties_version1.0".into(),
+            property_stream(32, &[(0x3fde0003, 65001)]),
+        ),
+        (
+            "/__substg1.0_0037001F".into(),
+            utf16("Oversized HTML Fallback"),
+        ),
+        (
+            "/__substg1.0_1000001F".into(),
+            utf16("Preserved plain-text body after oversized HTML."),
+        ),
+        ("/__substg1.0_10130102".into(), vec![b'x'; oversized_len]),
+    ]);
+    let doc = extract_temp_file("msg", &msg_big_html).expect("oversized HTML falls back to plain");
+    assert!(
+        doc.markdown
+            .contains("Preserved plain-text body after oversized HTML."),
+        "{}",
+        doc.markdown
+    );
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("16 MiB") && w.contains("HTML")),
+        "{:?}",
+        doc.warnings
+    );
+
+    // 2. Oversized PidTagRtfCompressed stream (0x10090102 > 16 MiB) + valid PidTagBody -> warn & fallback.
+    let msg_big_rtf_stream = build_cfb(vec![
+        (
+            "/__properties_version1.0".into(),
+            property_stream(32, &[(0x3fde0003, 65001)]),
+        ),
+        (
+            "/__substg1.0_1000001F".into(),
+            utf16("Preserved plain-text body after oversized RTF stream."),
+        ),
+        ("/__substg1.0_10090102".into(), vec![b'r'; oversized_len]),
+    ]);
+    let doc =
+        extract_temp_file("msg", &msg_big_rtf_stream).expect("oversized RTF stream falls back");
+    assert!(
+        doc.markdown
+            .contains("Preserved plain-text body after oversized RTF stream."),
+        "{}",
+        doc.markdown
+    );
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("16 MiB") && w.contains("RTF")),
+        "{:?}",
+        doc.warnings
+    );
+
+    // 3. Small compressed RTF header declaring raw_size > 16 MiB + valid PidTagBody -> warn & fallback.
+    let mut big_raw_rtf = Vec::new();
+    big_raw_rtf.extend_from_slice(&16u32.to_le_bytes()); // comp_size
+    big_raw_rtf.extend_from_slice(&((16 * 1024 * 1024 + 1024) as u32).to_le_bytes()); // raw_size > 16 MiB
+    big_raw_rtf.extend_from_slice(b"LZFu");
+    big_raw_rtf.extend_from_slice(&0u32.to_le_bytes());
+    big_raw_rtf.extend_from_slice(&[0u8; 4]);
+    let msg_big_rtf_raw = build_cfb(vec![
+        (
+            "/__properties_version1.0".into(),
+            property_stream(32, &[(0x3fde0003, 65001)]),
+        ),
+        (
+            "/__substg1.0_1000001F".into(),
+            utf16("Preserved plain-text body after oversized RTF raw_size."),
+        ),
+        ("/__substg1.0_10090102".into(), big_raw_rtf),
+    ]);
+    let doc =
+        extract_temp_file("msg", &msg_big_rtf_raw).expect("oversized RTF raw_size falls back");
+    assert!(
+        doc.markdown
+            .contains("Preserved plain-text body after oversized RTF raw_size."),
+        "{}",
+        doc.markdown
+    );
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("16 MiB") && w.contains("RTF")),
+        "{:?}",
+        doc.warnings
+    );
+
+    // 4. Oversized PidTagHtml with NO PidTagBody still returns an explicit error.
+    let msg_html_only_big = build_cfb(vec![
+        (
+            "/__properties_version1.0".into(),
+            property_stream(32, &[(0x3fde0003, 65001)]),
+        ),
+        ("/__substg1.0_10130102".into(), vec![b'x'; oversized_len]),
+    ]);
+    assert!(extract_temp_file("msg", &msg_html_only_big).is_err());
+}
+
+#[test]
+fn gate_p1_10_eml_multipart_alternative_empty_html_falls_back_to_plain() {
+    // 1. Standard order: valid text/plain followed by empty text/html.
+    let empty_html = concat!(
+        "MIME-Version: 1.0\r\n",
+        "Subject: Payment Notice\r\n",
+        "Content-Type: multipart/alternative; boundary=\"alt-1\"\r\n\r\n",
+        "--alt-1\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "The payment was cancelled.\r\n",
+        "--alt-1\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<html><body>   </body></html>\r\n",
+        "--alt-1--\r\n"
+    );
+    let doc = extract_temp_file("eml", empty_html.as_bytes()).unwrap();
+    assert!(
+        doc.markdown.contains("The payment was cancelled."),
+        "{}",
+        doc.markdown
+    );
+
+    // 2. Reversed order with script/style-only HTML first, plain second.
+    let reversed_script_html = concat!(
+        "MIME-Version: 1.0\r\n",
+        "Subject: Reversed Alternative\r\n",
+        "Content-Type: multipart/alternative; boundary=\"alt-2\"\r\n\r\n",
+        "--alt-2\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<html><head><style>p{color:red}</style></head><body><script>noop()</script></body></html>\r\n",
+        "--alt-2\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Plain body recovered after empty HTML.\r\n",
+        "--alt-2--\r\n"
+    );
+    let doc = extract_temp_file("eml", reversed_script_html.as_bytes()).unwrap();
+    assert!(
+        doc.markdown
+            .contains("Plain body recovered after empty HTML."),
+        "{}",
+        doc.markdown
+    );
+
+    // 3. Image-only HTML with bound CID still beats plain fallback.
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(TINY_PNG);
+    let image_only_html = format!(
+        "MIME-Version: 1.0\r\n\
+Subject: Image Only HTML\r\n\
+Content-Type: multipart/alternative; boundary=\"alt-3\"\r\n\r\n\
+--alt-3\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Plain stub should yield to image HTML.\r\n\
+--alt-3\r\n\
+Content-Type: multipart/related; boundary=\"rel-3\"\r\n\r\n\
+--rel-3\r\n\
+Content-Type: text/html; charset=utf-8\r\n\r\n\
+<html><body><img alt=\"Banner\" src=\"cid:banner@img.example\"></body></html>\r\n\
+--rel-3\r\n\
+Content-Type: image/png\r\n\
+Content-ID: <banner@img.example>\r\n\
+Content-Disposition: inline; filename=\"banner.png\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\n\
+{png_b64}\r\n\
+--rel-3--\r\n\
+--alt-3--\r\n"
+    );
+    let doc = extract_temp_file("eml", image_only_html.as_bytes()).unwrap();
+    assert!(
+        doc.markdown.contains("![Banner](.markitai/assets/email-"),
+        "{}",
+        doc.markdown
+    );
+    assert!(!doc.markdown.contains("Plain stub should yield"));
+
+    // 4. Nested attached message/rfc822 with empty HTML also falls back to plain.
+    let nested_eml = concat!(
+        "MIME-Version: 1.0\r\n",
+        "Subject: Outer\r\n",
+        "Content-Type: multipart/mixed; boundary=\"mix-nested\"\r\n\r\n",
+        "--mix-nested\r\n",
+        "Content-Type: text/plain\r\n\r\n",
+        "Outer body.\r\n",
+        "--mix-nested\r\n",
+        "Content-Type: message/rfc822\r\n",
+        "Content-Disposition: attachment; filename=\"inner.eml\"\r\n\r\n",
+        "Subject: Inner\r\n",
+        "Content-Type: multipart/alternative; boundary=\"inner-alt\"\r\n\r\n",
+        "--inner-alt\r\n",
+        "Content-Type: text/html\r\n\r\n",
+        "<div></div>\r\n",
+        "--inner-alt\r\n",
+        "Content-Type: text/plain\r\n\r\n",
+        "Nested plain survives.\r\n",
+        "--inner-alt--\r\n",
+        "--mix-nested--\r\n"
+    );
+    let doc = extract_temp_file("eml", nested_eml.as_bytes()).unwrap();
+    assert!(
+        doc.markdown.contains("Nested plain survives."),
+        "{}",
+        doc.markdown
+    );
+}
+
+#[test]
+fn gate_p1_11_email_headers_neutralize_markdown_image_link_and_html_injection() {
+    use pulldown_cmark::{Event, Parser, Tag};
+
+    let assert_header_block_inert = |markdown: &str, context: &str| {
+        let header_section = markdown
+            .split_once("\n\n## Content")
+            .map_or(markdown, |(head, _)| head);
+        for event in Parser::new(header_section) {
+            match event {
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    panic!(
+                        "{context}: header injected Markdown image {dest_url:?}:\n{header_section}"
+                    )
+                }
+                Event::Start(Tag::Link { dest_url, .. }) => {
+                    panic!(
+                        "{context}: header injected Markdown link {dest_url:?}:\n{header_section}"
+                    )
+                }
+                Event::Html(raw) | Event::InlineHtml(raw) => {
+                    panic!("{context}: header injected raw HTML {raw:?}:\n{header_section}")
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // 1. EML headers containing Markdown image, link, and backslash-escaped HTML payloads.
+    let evil_eml = concat!(
+        "MIME-Version: 1.0\r\n",
+        "From: \"![tracker](https://evil.example/from.png)\" <sender@team.example>\r\n",
+        "To: \"[phish](https://evil.example/to)\" <to@team.example>\r\n",
+        "Cc: \"\\<img src=https://evil.example/cc.png>\" <cc@team.example>\r\n",
+        "Subject: ![receipt](https://evil.example/pixel.png) [verify](https://evil.example) \\\\![alt](https://evil.example/x)\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Normal body text.\r\n"
+    );
+    let eml_doc = extract_temp_file("eml", evil_eml.as_bytes()).unwrap();
+    assert_header_block_inert(&eml_doc.markdown, "EML");
+    assert!(eml_doc.markdown.contains("receipt"), "{}", eml_doc.markdown);
+    assert!(
+        eml_doc.markdown.contains("Normal body text."),
+        "{}",
+        eml_doc.markdown
+    );
+
+    // 2. MSG headers & embedded forwarded label containing Markdown image/link/HTML payloads.
+    let mut streams = vec![
+        (
+            "/__properties_version1.0".into(),
+            property_stream(32, &[(0x3fde0003, 65001)]),
+        ),
+        (
+            "/__substg1.0_0037001F".into(),
+            utf16("![receipt](https://evil.example/pixel.png) [click](https://evil.example)"),
+        ),
+        (
+            "/__substg1.0_0C1A001F".into(),
+            utf16("![avatar](https://evil.example/a.png)"),
+        ),
+        ("/__substg1.0_0C1F001F".into(), utf16("a@team.example")),
+        (
+            "/__substg1.0_0E04001F".into(),
+            utf16("[target](https://evil.example/to) <b@team.example>"),
+        ),
+        (
+            "/__substg1.0_0E03001F".into(),
+            utf16("\\<img src=https://evil.example/cc> <c@team.example>"),
+        ),
+        ("/__substg1.0_1000001F".into(), utf16("Safe MSG body.")),
+    ];
+    let attach_dir = "/__attach_version1.0_#00000000";
+    let emb_dir = format!("{attach_dir}/__substg1.0_3701000D");
+    streams.push((
+        format!("{attach_dir}/__properties_version1.0"),
+        property_stream(8, &[(0x37050003, 5)]),
+    ));
+    streams.push((
+        format!("{attach_dir}/__substg1.0_3001001F"),
+        utf16("![fwd](https://evil.example/fwd.png)"),
+    ));
+    streams.push((
+        format!("{emb_dir}/__properties_version1.0"),
+        property_stream(24, &[(0x3fde0003, 65001)]),
+    ));
+    streams.push((
+        format!("{emb_dir}/__substg1.0_0037001F"),
+        utf16("![inner](https://evil.example/inner.png)"),
+    ));
+    streams.push((
+        format!("{emb_dir}/__substg1.0_1000001F"),
+        utf16("Inner body."),
+    ));
+    let msg_doc = extract_temp_file("msg", &build_cfb(streams)).unwrap();
+    assert_header_block_inert(&msg_doc.markdown, "MSG");
+    // Also verify the whole MSG document (including forwarded heading and nested headers)
+    // produces zero Markdown images, links, or raw HTML.
+    assert_header_block_inert(&msg_doc.markdown, "MSG-full");
+    for event in Parser::new(&msg_doc.markdown) {
+        assert!(
+            !matches!(
+                event,
+                Event::Start(Tag::Image { .. } | Tag::Link { .. })
+                    | Event::Html(_)
+                    | Event::InlineHtml(_)
+            ),
+            "unexpected active Markdown/HTML in MSG output:\n{}",
+            msg_doc.markdown
+        );
+    }
 }

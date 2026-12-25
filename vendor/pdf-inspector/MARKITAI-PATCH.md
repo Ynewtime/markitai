@@ -1233,3 +1233,17 @@ Text extraction shares its page map with the marked-content reader.
   `split_synchronized_footnote_band` (with above-body figure-caption promotion
   and lowered `try_banded_layout` floor) preserve multi-column panel, card, and
   body-before-footnote reading order.
+
+### Subquadratic segmented booktabs envelope and rule-span indexing (r4)
+
+- `src/tables/detect_lines.rs` (`SingleSpanIndex`, `span_bucket_key`,
+  `logical_rules_with_segmented_envelopes`, `group_rules_by_span`): replaced
+  the unbounded `O(N^2)` linear scan in `logical_rules_with_segmented_envelopes`
+  with an exact `O(N log N)` 2D tolerance-bucket spatial index (using prefix/suffix
+  min/max binary search inside adjacent buckets so even adversarial same-bucket
+  spans stay `O(log k)` per query) and upgraded `group_rules_by_span` to an
+  exact `O(N)` 1-group-per-bucket adjacent-9 lookup preserving identical
+  tie-breaking. Added `test_segmented_envelope_index_matches_naive_and_scales_subquadratically`.
+  Run in the isolated copy (`--no-fail-fast`), before gives 1,802 passed (`--lib`)
+  and after gives 1,803 passed (`--lib`, +1 added), with the exact same 22 failed
+  test names across `--lib` (21) and `--bin pdf2md` (1).

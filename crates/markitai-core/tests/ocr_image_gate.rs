@@ -60,8 +60,117 @@ fn make_1bit_png(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
-/// Craft a minimal PNG with declared header `(width, height)` and color/depth
-/// without allocating a full pixel payload (tests pre-allocation bomb guards).
+/// Build a valid RFC 1950/1951 zlib stream decompressing to `n` zero bytes
+/// using fixed-Huffman `(length=258, distance=1)` back-references in O(n / 2064)
+/// slice copies with exact Adler-32.
+fn make_valid_zero_zlib(n: u64) -> Vec<u8> {
+    assert!(n >= 1);
+    let mut out = Vec::with_capacity(((n / 258) * 13 / 8 + 32) as usize);
+    // Zlib header: CMF=0x78 (deflate, 32 KiB window), FLG=0x01.
+    out.extend_from_slice(&[0x78, 0x01]);
+    let mut bits: u32 = 0;
+    let mut nbits: u32 = 0;
+    let push = |out: &mut Vec<u8>, bits: &mut u32, nbits: &mut u32, val: u32, width: u32| {
+        *bits |= val << *nbits;
+        *nbits += width;
+        while *nbits >= 8 {
+            out.push((*bits & 0xFF) as u8);
+            *bits >>= 8;
+            *nbits -= 8;
+        }
+    };
+    const LIT0: u32 = 0x0C; // fixed Huffman literal 0x00 (reversed 8-bit 00110000)
+    const LEN285: u32 = 0xA3; // fixed Huffman length 258 (reversed 8-bit 11000101)
+    // 8 back-to-back repeats of (LEN285, dist=0) = 104 bits = 13 bytes = 2,064 zero bytes.
+    const PAT_13: [u8; 13] = [
+        0xa3, 0x60, 0x14, 0x8c, 0x82, 0x51, 0x30, 0x0a, 0x46, 0xc1, 0x28, 0x18, 0x05,
+    ];
+    push(&mut out, &mut bits, &mut nbits, 1, 1); // BFINAL = 1
+    push(&mut out, &mut bits, &mut nbits, 1, 2); // BTYPE = 01 (fixed Huffman)
+    push(&mut out, &mut bits, &mut nbits, LIT0, 8);
+    let mut rem = n - 1;
+    if rem >= 258 {
+        push(&mut out, &mut bits, &mut nbits, LEN285, 8);
+        push(&mut out, &mut bits, &mut nbits, 0, 5);
+        rem -= 258;
+        debug_assert_eq!(nbits, 0);
+        let mut big = Vec::with_capacity(256 * PAT_13.len());
+        for _ in 0..256 {
+            big.extend_from_slice(&PAT_13);
+        }
+        const BIG_ZEROS: u64 = 256 * 8 * 258;
+        while rem >= BIG_ZEROS {
+            out.extend_from_slice(&big);
+            rem -= BIG_ZEROS;
+        }
+        while rem >= 8 * 258 {
+            out.extend_from_slice(&PAT_13);
+            rem -= 8 * 258;
+        }
+        while rem >= 258 {
+            push(&mut out, &mut bits, &mut nbits, LEN285, 8);
+            push(&mut out, &mut bits, &mut nbits, 0, 5);
+            rem -= 258;
+        }
+    }
+    while rem > 0 {
+        push(&mut out, &mut bits, &mut nbits, LIT0, 8);
+        rem -= 1;
+    }
+    push(&mut out, &mut bits, &mut nbits, 0, 7); // end-of-block (256)
+    if nbits > 0 {
+        out.push((bits & 0xFF) as u8);
+    }
+    // Adler-32 of `n` zero bytes: s1 = 1, s2 = n % 65521.
+    let s1 = 1u32;
+    let s2 = (n % 65_521) as u32;
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+/// Build a complete, non-truncated PNG of exact dimensions `(width, height)`
+/// and `(color, depth)` whose IDAT stream inflates to all `height` valid
+/// filter-0 scanlines (not a truncated stub). Any decoder without pre-decode
+/// limits would actually allocate and decode the full buffer.
+fn make_valid_zero_png(
+    width: u32,
+    height: u32,
+    color: png::ColorType,
+    depth: png::BitDepth,
+) -> Vec<u8> {
+    let channels: u64 = match color {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Indexed => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgba => 4,
+    };
+    let bits_per_sample: u64 = match depth {
+        png::BitDepth::One => 1,
+        png::BitDepth::Two => 2,
+        png::BitDepth::Four => 4,
+        png::BitDepth::Eight => 8,
+        png::BitDepth::Sixteen => 16,
+    };
+    let row_bytes = (u64::from(width) * channels * bits_per_sample).div_ceil(8);
+    let raw_len = u64::from(height) * (row_bytes + 1);
+    let zlib = make_valid_zero_zlib(raw_len);
+    let mut bytes = Vec::with_capacity(zlib.len() + 128);
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(color);
+        encoder.set_depth(depth);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, &zlib).unwrap();
+        writer.finish().unwrap();
+    }
+    bytes
+}
+
+/// Craft a minimal PNG header with declared `(width, height)` for extreme
+/// multi-gigapixel headers (`100_000 x 100_000`) whose uncompressed scanline
+/// count would be impractical to materialize in a unit test.
 fn make_png_header_bomb(
     width: u32,
     height: u32,
@@ -95,17 +204,38 @@ fn make_bmp_header_bomb(width: i32, height: i32) -> Vec<u8> {
     bmp
 }
 
-fn make_jpeg_sof0_bomb(width: u16, height: u16) -> Vec<u8> {
-    let mut jpg = Vec::new();
-    jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
-    jpg.extend_from_slice(&[0xFF, 0xC0]); // SOF0
-    jpg.extend_from_slice(&17u16.to_be_bytes()); // length = 8 + 3*3
-    jpg.push(8); // 8-bit precision
+/// Build a complete, spec-compliant baseline grayscale JPEG of exact dimensions
+/// `(width, height)` (`<= 65535`). Uses 1-bit Huffman codes (`0` for DC diff 0
+/// and `0` for AC EOB) so every 8x8 MCU is two zero bits, producing a genuinely
+/// decodable non-truncated JPEG in microseconds (~275 KiB for 9000x8000 = 72 MP).
+fn make_valid_gray_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mcus = usize::from(width).div_ceil(8) * usize::from(height).div_ceil(8);
+    let entropy_len = (mcus * 2).div_ceil(8);
+    let mut jpg = Vec::with_capacity(entropy_len + 160);
+    // SOI
+    jpg.extend_from_slice(&[0xFF, 0xD8]);
+    // DQT (table 0, 8-bit precision, all 1s)
+    jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    jpg.extend(std::iter::repeat_n(1u8, 64));
+    // SOF0 (8-bit precision, 1 grayscale component)
+    jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8]);
     jpg.extend_from_slice(&height.to_be_bytes());
     jpg.extend_from_slice(&width.to_be_bytes());
-    jpg.push(3); // 3 components
-    jpg.extend_from_slice(&[1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
-    jpg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+    jpg.extend_from_slice(&[1, 1, 0x11, 0]);
+    // DHT DC table 0: 1 code of length 1 -> symbol 0x00 (code = 0)
+    jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]);
+    jpg.extend(std::iter::repeat_n(0u8, 15));
+    jpg.push(0x00);
+    // DHT AC table 0: 1 code of length 1 -> symbol 0x00 EOB (code = 0)
+    jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1]);
+    jpg.extend(std::iter::repeat_n(0u8, 15));
+    jpg.push(0x00);
+    // SOS (1 component, DC=0, AC=0, spectral 0..63, approx 0)
+    jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0]);
+    // Entropy-coded scan: all zero bits (never contains 0xFF so no byte stuffing needed)
+    jpg.resize(jpg.len() + entropy_len, 0x00);
+    // EOI
+    jpg.extend_from_slice(&[0xFF, 0xD9]);
     jpg
 }
 
@@ -217,40 +347,167 @@ fn gate_600dpi_a4_scan_decodes_previews_and_converts_within_caps() {
         saved.width(),
         saved.height()
     );
+
+    // 8-bit RGB 600-DPI A4 scan (4961x7016 * 3 = 104,419,128 bytes ~ 99.58 MiB <= 256 MiB)
+    // must also decode, preview, and downscale cleanly within the memory ceiling.
+    let a4_rgb_bytes = make_valid_zero_png(w, h, png::ColorType::Rgb, png::BitDepth::Eight);
+    let rgb_size =
+        preview::image_size(&a4_rgb_bytes).expect("600-DPI A4 8-bit RGB must pass preview_size");
+    assert_eq!(
+        (rgb_size.width, rgb_size.height),
+        (f64::from(w), f64::from(h))
+    );
+    let rgb_thumb =
+        preview::image_png(&a4_rgb_bytes, 600).expect("600-DPI A4 8-bit RGB must render preview");
+    let rgb_thumb_img = image::load_from_memory(&rgb_thumb).unwrap();
+    assert_eq!(rgb_thumb_img.width(), 600);
+    assert!((845..=852).contains(&rgb_thumb_img.height()));
 }
 
 #[test]
 fn gate_decompression_bombs_and_over_64mp_headers_rejected_before_allocation() {
-    let png_over_64mp =
-        make_png_header_bomb(9_000, 8_000, png::ColorType::Rgb, png::BitDepth::Eight);
-    let png_huge =
-        make_png_header_bomb(100_000, 100_000, png::ColorType::Rgb, png::BitDepth::Eight);
-    // 8000x8000 = 64 MP fits MAX_INPUT_PIXELS, but 16-bit RGBA needs 512 MiB > 256 MiB MAX_DECODED.
-    let png_over_decoded =
-        make_png_header_bomb(8_000, 8_000, png::ColorType::Rgba, png::BitDepth::Sixteen);
+    // Sanity-check that `make_valid_zero_png` and `make_valid_gray_jpeg` emit
+    // genuine, fully decodable payloads (not truncated stubs that fail for
+    // unrelated reasons).
+    let valid_small_rgba16 =
+        make_valid_zero_png(64, 64, png::ColorType::Rgba, png::BitDepth::Sixteen);
+    let small_size = preview::image_size(&valid_small_rgba16).expect("valid 64x64 RGBA16 size");
+    assert_eq!((small_size.width, small_size.height), (64.0, 64.0));
+    let small_png =
+        preview::image_png(&valid_small_rgba16, 64).expect("valid 64x64 RGBA16 preview");
+    assert_eq!(
+        image::load_from_memory(&small_png).unwrap().dimensions(),
+        (64, 64)
+    );
+    let valid_small_jpg = make_valid_gray_jpeg(64, 64);
+    let jpg_small_size = preview::image_size(&valid_small_jpg).expect("valid 64x64 JPEG size");
+    assert_eq!((jpg_small_size.width, jpg_small_size.height), (64.0, 64.0));
+    let jpg_small_png = preview::image_png(&valid_small_jpg, 64).expect("valid 64x64 JPEG preview");
+    assert_eq!(
+        image::load_from_memory(&jpg_small_png)
+            .unwrap()
+            .dimensions(),
+        (64, 64)
+    );
+
+    // 1. Over-64-MP valid PNG (9000x8000 = 72 MP), BMP (10000x8000 = 80 MP),
+    // and valid JPEG (9000x8000 = 72 MP) must be rejected specifically by the
+    // 64 MP pixel cap (not by EOF / corrupt stream errors).
+    let png_over_64mp = make_valid_zero_png(
+        9_000,
+        8_000,
+        png::ColorType::Grayscale,
+        png::BitDepth::Eight,
+    );
     let bmp_over_64mp = make_bmp_header_bomb(10_000, 8_000);
-    let jpg_over_64mp = make_jpeg_sof0_bomb(9_000, 8_000);
+    let jpg_over_64mp = make_valid_gray_jpeg(9_000, 8_000);
 
     for (label, bytes) in [
         ("png-72mp", png_over_64mp.as_slice()),
-        ("png-10gp", png_huge.as_slice()),
         ("bmp-80mp", bmp_over_64mp.as_slice()),
         ("jpg-72mp", jpg_over_64mp.as_slice()),
     ] {
+        let size_err = preview::image_size(bytes)
+            .expect_err(&format!("{label}: preview::image_size must reject >64 MP"))
+            .to_string();
         assert!(
-            preview::image_size(bytes).is_err(),
-            "{label}: preview::image_size must reject oversized header"
+            size_err.contains("64 million") && size_err.contains("pixel limit"),
+            "{label}: unexpected image_size error: {size_err}"
         );
+        let decode_err = preview::image_png(bytes, 400)
+            .expect_err(&format!("{label}: preview::image_png must reject >64 MP"))
+            .to_string();
         assert!(
-            preview::image_png(bytes, 400).is_err(),
-            "{label}: preview::image_png must reject oversized header"
+            decode_err.contains("64 million") && decode_err.contains("pixel limit"),
+            "{label}: unexpected image_png error: {decode_err}"
         );
     }
-    // 16-bit RGBA 64 MP exceeds MAX_DECODED during decode before allocation.
-    assert!(
-        preview::image_png(&png_over_decoded, 400).is_err(),
-        "64 MP 16-bit RGBA must fail MAX_DECODED allocation cap"
+
+    // 2. 64 MP 16-bit RGBA (8000x8000 * 8 = 512,000,000 bytes ~ 488.28 MiB > 256 MiB
+    // MAX_DECODED) and near-boundary 5793x5793 16-bit RGBA (268,470,792 bytes ~ 256.03 MiB
+    // > 256 MiB) use complete, non-truncated IDAT payloads and must fail specifically
+    // on the 256 MiB memory cap before allocating pixels, while 5792x5792 16-bit RGBA
+    // (268,378,112 bytes ~ 255.95 MiB <= 256 MiB) still passes header validation.
+    let png_rgba16_under_cap =
+        make_valid_zero_png(5_792, 5_792, png::ColorType::Rgba, png::BitDepth::Sixteen);
+    let under_cap_size = preview::image_size(&png_rgba16_under_cap)
+        .expect("5792x5792 RGBA16 (255.95 MiB) must pass 256 MiB budget check");
+    assert_eq!(
+        (under_cap_size.width, under_cap_size.height),
+        (5792.0, 5792.0)
     );
+
+    let png_rgba16_64mp =
+        make_valid_zero_png(8_000, 8_000, png::ColorType::Rgba, png::BitDepth::Sixteen);
+    let png_rgba16_boundary =
+        make_valid_zero_png(5_793, 5_793, png::ColorType::Rgba, png::BitDepth::Sixteen);
+    for (label, bytes) in [
+        ("png-64mp-rgba16", png_rgba16_64mp.as_slice()),
+        ("png-boundary-rgba16", png_rgba16_boundary.as_slice()),
+    ] {
+        let size_err = preview::image_size(bytes)
+            .expect_err(&format!(
+                "{label}: preview::image_size must fail memory cap"
+            ))
+            .to_string();
+        assert!(
+            size_err.contains("256 MiB") && size_err.contains("memory limit"),
+            "{label}: unexpected image_size error: {size_err}"
+        );
+        let decode_err = preview::image_png(bytes, 400)
+            .expect_err(&format!("{label}: preview::image_png must fail memory cap"))
+            .to_string();
+        assert!(
+            decode_err.contains("256 MiB") && decode_err.contains("memory limit"),
+            "{label}: unexpected image_png error: {decode_err}"
+        );
+    }
+
+    // 3. Extreme single-axis dimensions (`65_536 x 1` boundary, `64_000_000 x 1`
+    // valid PNG/BMP, and `100_000 x 100_000` header) must fail cleanly on the
+    // dimension cap in <10 ms.
+    let png_dim_boundary =
+        make_valid_zero_png(65_536, 1, png::ColorType::Grayscale, png::BitDepth::Eight);
+    let png_64m_strip = make_valid_zero_png(
+        64_000_000,
+        1,
+        png::ColorType::Grayscale,
+        png::BitDepth::Eight,
+    );
+    let bmp_64m_strip = make_bmp_header_bomb(64_000_000, 1);
+    let png_huge =
+        make_png_header_bomb(100_000, 100_000, png::ColorType::Rgb, png::BitDepth::Eight);
+    for (label, bytes) in [
+        ("png-65536-by-1", png_dim_boundary.as_slice()),
+        ("png-64m-by-1", png_64m_strip.as_slice()),
+        ("bmp-64m-by-1", bmp_64m_strip.as_slice()),
+        ("png-10gp", png_huge.as_slice()),
+    ] {
+        let t0 = std::time::Instant::now();
+        let size_err = preview::image_size(bytes)
+            .expect_err(&format!(
+                "{label}: preview::image_size must reject extreme dim"
+            ))
+            .to_string();
+        let decode_err = preview::image_png(bytes, 400)
+            .expect_err(&format!(
+                "{label}: preview::image_png must reject extreme dim"
+            ))
+            .to_string();
+        let elapsed = t0.elapsed();
+        assert!(
+            size_err.contains("dimension limit") && size_err.contains("65535"),
+            "{label}: unexpected image_size error: {size_err}"
+        );
+        assert!(
+            decode_err.contains("dimension limit") && decode_err.contains("65535"),
+            "{label}: unexpected image_png error: {decode_err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(10),
+            "{label}: rejection took {elapsed:?} (expected <10ms)"
+        );
+    }
 
     // Corrupt and empty inputs fail explicitly.
     for bad in [

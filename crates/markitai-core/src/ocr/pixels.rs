@@ -8,8 +8,7 @@ use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, 
 use std::io::Write;
 
 const MAX_INPUT: usize = 64 * 1024 * 1024;
-pub(super) use crate::images::{MAX_INPUT_PIXELS, MAX_PIXELS};
-const MAX_DECODED: u64 = 256 * 1024 * 1024;
+pub(super) use crate::images::{MAX_IMAGE_DIM, MAX_PIXELS};
 const MAX_ENCODED: usize = 128 * 1024 * 1024;
 
 /// An image that cannot be prepared as given: the file's failure, not that of reading
@@ -72,23 +71,18 @@ pub(super) fn upright(bytes: &[u8]) -> Result<RgbImage> {
             ));
         }
     }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_INPUT_PIXELS as u32);
-    limits.max_image_height = Some(MAX_INPUT_PIXELS as u32);
-    limits.max_alloc = Some(MAX_DECODED);
-    reader.limits(limits);
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|_| unreadable("cannot decode image"))?;
-    let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
-        return Err(unreadable("decoded image exceeds 64 million pixel limit"));
-    }
+    let mut limits = crate::images::decode_limits();
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(|err| {
+        unreadable(crate::images::limit_error_message(&err).unwrap_or("cannot decode image"))
+    })?;
+    crate::images::validate_decoder_budget(&mut decoder, &mut limits).map_err(unreadable)?;
     let orientation = decoder
         .orientation()
         .map_err(|_| unreadable("cannot read image orientation"))?;
-    let mut image = DynamicImage::from_decoder(decoder)
-        .map_err(|_| unreadable("cannot decode image pixels"))?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|err| {
+        unreadable(crate::images::limit_error_message(&err).unwrap_or("cannot decode image pixels"))
+    })?;
     image.apply_orientation(orientation);
     let rgb = if image.color().has_alpha() {
         let rgba = image.into_rgba8();
@@ -158,7 +152,10 @@ pub(super) fn enlarge(image: &Prepared, factor: f32) -> Result<Prepared> {
     if !factor.is_finite() || factor < 1.0 {
         return Err(failure("invalid OCR enlargement factor"));
     }
-    if width * height > MAX_PIXELS as f64 {
+    if width * height > MAX_PIXELS as f64
+        || width > f64::from(MAX_IMAGE_DIM)
+        || height > f64::from(MAX_IMAGE_DIM)
+    {
         return Err(failure("enlarged OCR image exceeds 32 million pixels"));
     }
     let rgb = decode(image)?;
@@ -175,9 +172,7 @@ pub(super) fn enlarge(image: &Prepared, factor: f32) -> Result<Prepared> {
 /// The pixels of a prepared image.
 pub(super) fn decode(image: &Prepared) -> Result<RgbImage> {
     let mut reader = ImageReader::with_format(ImageBytes::new(&image.png), ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_DECODED);
-    reader.limits(limits);
+    reader.limits(crate::images::decode_limits());
     Ok(reader
         .decode()
         .map_err(|_| failure("cannot decode prepared OCR image"))?
@@ -204,7 +199,12 @@ pub(super) fn crop(rgb: &RgbImage, region: [f32; 4], factor: f32, margin: u32) -
         u64::from(w) + 2 * u64::from(margin),
         u64::from(h) + 2 * u64::from(margin),
     );
-    if outer_w * outer_h > MAX_PIXELS || w == 0 || h == 0 {
+    if outer_w * outer_h > MAX_PIXELS
+        || outer_w > u64::from(MAX_IMAGE_DIM)
+        || outer_h > u64::from(MAX_IMAGE_DIM)
+        || w == 0
+        || h == 0
+    {
         return Err(failure("enlarged OCR region exceeds 32 million pixels"));
     }
     // Rows of `width` pixels from `source` (rows `stride` bytes apart, from
@@ -440,6 +440,47 @@ mod tests {
         bmp[22..26].copy_from_slice(&8_000i32.to_le_bytes());
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-        assert!(upright(&bmp).is_err());
+        let err = upright(&bmp).unwrap_err().to_string();
+        assert!(
+            err.contains("64 million") && err.contains("pixel limit"),
+            "{err}"
+        );
+
+        // 64_000_000 x 1 extreme dimension strip is rejected by dimension cap before allocation.
+        let mut strip_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut strip_png, 64_000_000, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_chunk(png::chunk::IDAT, &[120, 156, 3, 0, 0, 0, 0, 1])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let dim_err = upright(&strip_png).unwrap_err().to_string();
+        assert!(
+            dim_err.contains("dimension limit") && dim_err.contains("65535"),
+            "{dim_err}"
+        );
+
+        // 8000 x 8000 16-bit RGBA (512,000,000 bytes ~ 488.28 MiB > 256 MiB) is rejected
+        // by the decoded-memory cap before allocating pixels.
+        let mut rgba16_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut rgba16_png, 8_000, 8_000);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_chunk(png::chunk::IDAT, &[120, 156, 3, 0, 0, 0, 0, 1])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let mem_err = upright(&rgba16_png).unwrap_err().to_string();
+        assert!(
+            mem_err.contains("256 MiB") && mem_err.contains("memory limit"),
+            "{mem_err}"
+        );
     }
 }

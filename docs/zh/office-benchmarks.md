@@ -7,20 +7,20 @@ pageClass: compact-tables
 Markitai 直接在 Rust 内核中转换 9 种 Office、OpenDocument 与 RTF 格式（`DOCX`、`PPTX`、`XLSX`、`ODT`、`ODS`、`ODP`、`RTF` 以及旧版 `DOC`、`XLS`），不依赖 Python、Node 或 LibreOffice 运行时。它优先保证结构保真、Excel 显示格式还原、显式隐藏内容告警与极速冷启动，而非直接吐出原始浮点数或拉起重型 ML 管线。
 
 > [!NOTE]
-> **测试范围：** 全部 8 组配置在 `Darwin arm64` 上通过同一次单会话交替热态运行（`WARM_ROUNDS=3`），并另行执行 5 轮交替冷启动单次 CLI 测试。Markitai 对 `PPTX` 使用自研原生 PresentationML 读取器（`crates/markitai-core/src/formats/office.rs`），对其余 8 种格式内嵌打补丁版 `anydoc 0.2.4`（`vendor/anydoc/MARKITAI-PATCH.md`）并搭配自研 Markdown 渲染、OLE2 修复与元数据提取；评测同时将未打补丁的 crates.io 原版 `anydoc-stock 0.2.4` 并列对比以量化补丁收益。
+> **测试范围：** 全部 8 组配置在 `Darwin arm64` 上通过同一次单会话交替热态运行（`WARM_ROUNDS=3`），并另行执行 5 轮交替单文件冷启动基准驱动测试（Markitai 侧调用 `default-features=false` 纯库基准驱动 `markitai-office-bench`，并非完整打包的 `markitai` CLI 二进制）。Markitai 对 `PPTX` 使用自研原生 PresentationML 读取器（`crates/markitai-core/src/formats/office.rs`），对其余 8 种格式内嵌打补丁版 `anydoc 0.2.4`（`vendor/anydoc/MARKITAI-PATCH.md`）并搭配自研 Markdown 渲染、OLE2 修复与元数据提取；评测同时将未打补丁的 crates.io 原版 `anydoc-stock 0.2.4` 并列对比以量化补丁收益。
 
 ## 先看结论 {#key-takeaways}
 
 - **全部 `263` 份文档、`9` 种格式零错误：** 唯一在合成基准（`76`）、`SpreadsheetBench V2`（`60`）与 `jgm/pandoc` 压力套件（`127`）上均实现 `0` 报错、`0` panic 的工具。`anydoc-stock` 与 `kreuzberg` 在旧版 `.doc` 上均报错 `3/3`，`kreuzberg` 在 Pandoc DOCX 上另报错 `1/82`。
 - **Pandoc DOCX 无偏同行第一（`0.912`）且合成套件全面领先：** 在 9 种标准格式中有 7 种并列或独居第一（`DOCX`/`ODT`/`ODP`/`RTF`/`DOC`/`XLS` 均达 `1.000` S3-F1，`ODS` 为 `0.892`）；全部 7 种 OOXML/ODF/RTF 格式的标题与作者精确匹配率达 `100.0%`（`70/70`）；也是唯一保留 Excel 单元格超链接（`1.000`）与未计算公式文本（`0.613`）的工具。
-- **冷启动仅 `7.6–10.1 ms`（内存 `11–15 MiB`）：** 比 `kreuzberg`（`60–64 ms`）快 `6×–8×`，比 `markitdown`（`431–477 ms`）快 `47×–55×`，比 **`docling`（`1.62–1.74 s`、`359–365 MiB`）快 `160×–220×`**。热态库调用中位数在合成格式上仅 `0.09–1.77 ms`，在真实金融工作簿上仅 `0.74 ms`。
-- **清晰的取舍边界：** 在 `SpreadsheetBench V2` 上，Markitai 按 Excel `number_format` 格式化数值（如 `$618m`、`22%`），因此严格原始浮点匹配（`0.642`）低于原样吐出 IEEE-754 浮点数的 `kreuzberg`（`0.819`）；计入显示四舍五入后，Markitai 的文本词召回达 `1.0000`、缓存数值召回达 `0.9862`。`pandoc` 在其自有 `.native` 压力套件上保持上限参考，`docling` 则默认跳过隐藏幻灯片与隐藏工作表。
+- **`7.6–10.1 ms` 单文件冷启动基准驱动耗时（内存 `11–15 MiB`）：** 测自专用纯库 Rust 基准驱动（`markitai-office-bench`，`default-features=false`，非完整打包的 `markitai` CLI 二进制），冷启动比 `kreuzberg`（`60–64 ms`）快 `6×–8×`，比 `markitdown`（`431–477 ms`）快 `47×–55×`，比 **`docling`（`1.62–1.74 s`、`359–365 MiB`）快 `160×–220×`**。热态库调用中位数在合成格式上仅 `0.09–1.77 ms`，在真实金融工作簿上仅 `0.74 ms`。
+- **清晰的取舍边界：** 在 `SpreadsheetBench V2` 上，Markitai 按 Excel `number_format` 格式化数值（如 `$618m`、`22%`），因此严格原始浮点匹配（`0.642`）低于原样吐出 IEEE-754 浮点数的 `kreuzberg`（`0.819`）；计入显示四舍五入后，Markitai 的文本词召回达 `1.0000`（`n=53`）、容差缓存数值存在率达 `0.9862`（一对一消耗多重集召回为 `0.9856`，覆盖 `n=29` 份纯缓存数值工作簿；参考答案每表上限为 `400×40` 单元格）。`pandoc` 在其自有 `.native` 压力套件上保持上限参考，`docling` 则默认跳过隐藏幻灯片与隐藏工作表。
 
 ## 该选哪款工具？ {#which-tool}
 
 | 如果你需要…… | 可以先试 |
 |---|---|
-| 覆盖全部 9 种 Office/ODF/RTF/旧版 `DOC`·`XLS`、`~8–10 ms` 冷启动、Excel 显示格式与 `100%` 标题/作者元数据 | **Markitai** |
+| 覆盖全部 9 种 Office/ODF/RTF/旧版 `DOC`·`XLS`、`~8–10 ms` 原生驱动冷启动、Excel 显示格式与 `100%` 标题/作者元数据 | **Markitai** |
 | 直接导出未按 Excel 格式四舍五入的原始 IEEE-754 浮点数 | **Kreuzberg** |
 | 可接受每文件 `~90–190 ms` Haskell CLI 开销与 GPL-2.0+ 许可时的深度 `DOCX`/`ODT` AST 转换 | **Pandoc** |
 | 默认严格剔除所有隐藏幻灯片与隐藏工作表（可接受 `~1.6–1.7 s` 冷启动） | **Docling** |
@@ -48,9 +48,9 @@ Markitai 直接在 Rust 内核中转换 9 种 Office、OpenDocument 与 RTF 格�
 
 ### 真实压力测试：Pandoc 套件（`n=127`）与 `SpreadsheetBench V2`（`n=60`） {#real-world-stress}
 
-Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pandoc*` 仅作上限参考）。`SpreadsheetBench V2` 的参考值来自 `openpyxl(data_only=True)` 原始 IEEE-754 浮点数；“显示四舍五入数值召回”统计 `28` 份纯缓存数值工作簿在计入 Excel 显示格式后的真实数值召回率。
+Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pandoc*` 仅作上限参考）。`SpreadsheetBench V2` 的参考值来自 `openpyxl(data_only=True)` 原始 IEEE-754 浮点数，每工作表扫描上限为 `400` 行 × `40` 列（`60` 份工作簿中有 `13` 份含超过 `400` 行的工作表，而抽取工具输出完整工作表）；“显示数值存在率”统计 `n=29` 份纯缓存数值工作簿的全篇容差存在匹配（不消耗已匹配词元；改用一对一消耗多重集匹配后，Markitai 与 `anydoc-stock` 均为 `0.9856`，`kreuzberg` `1.0000`，`markitdown` `0.9998`，`docling` `0.9962`）。
 
-| 工具 | Pandoc DOCX S3-F1 (82) | Pandoc ODT S3-F1 (45) | SB2 S3-F1 (60) | SB2 工作表完整 | SB2 显示数值召回 (28) | SB2 未计算公式保留 (7) |
+| 工具 | Pandoc DOCX S3-F1 (82) | Pandoc ODT S3-F1 (45) | SB2 S3-F1 (60) | SB2 工作表完整 | SB2 显示数值存在 (29) | SB2 未计算公式保留 (7) |
 |---|---:|---:|---:|---:|---:|---:|
 | **Markitai（`025421bf`）** | **0.912** | **0.916** | 0.642 | **1.000** | 0.9862 | **0.613** |
 | `anydoc-stock 0.2.4` | 0.896 | **0.916** | 0.678 | 0.583 | 0.9858 | 0.000 |
@@ -63,9 +63,9 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 - 在 `SpreadsheetBench V2` 的 `53` 份纯缓存工作簿上，Markitai 的文本词召回达到 **`1.0000`**（与 `kreuzberg` 并列第一，高于 `markitdown` `0.9894`、`anydoc-stock` `0.9176` 与 `docling` `0.9150`）。
 - 在 `7` 份含未计算公式（缺少 `<v>` 缓存值）的工作簿上，Markitai 是**唯一**保留 `=FORMULA` 文本的工具（`0.613`，其余同行均为 `0.000`），这在该 7 文件子集上会拉低严格按缓存值计算的原始 F1（`0.443`）。
 
-### 冷启动 CLI 与热态耗时 {#latency-and-memory}
+### 单文件冷启动基准驱动与热态耗时 {#latency-and-memory}
 
-单次冷启动 CLI 测自真实进程拉起到退出的端到端墙钟时间（`5` 轮交替，`p50` ms 与峰值 RSS）；热态耗时来自单线程常驻进程（`3` 轮交替 `p50` ms）及全量运行峰值内存。
+单文件冷启动测自真实进程拉起到退出的端到端墙钟时间（`5` 轮交替，`p50` ms 与峰值 RSS）；Markitai 侧调用的是专用纯库 Rust 基准驱动（`markitai-office-bench`，`default-features=false`），而非完整打包的 `markitai` CLI 二进制。热态耗时来自单线程常驻进程（`3` 轮交替 `p50` ms）及全量运行峰值内存。
 
 | 工具 | 冷启动 DOCX (ms / MiB) ↓ | 冷启动 PPTX (ms) ↓ | 冷启动 XLSX (ms) ↓ | 热态 SB2 p50 / p95 (ms) ↓ | 热态 Pandoc DOCX p50 (ms) ↓ | 进程峰值内存 (MiB) ↓ |
 |---|---:|---:|---:|---:|---:|---:|
@@ -77,7 +77,7 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 | `markitdown` | 476.6 / 159 | 434.2 | 431.2 | 23.5 / 1119.0 | 6.74 | 436.1 |
 | `docling` | 1681.2 / 365 | 1622.6 | 1736.9 | 10.6 / 764.0 | 4.06 | 588.7 |
 
-在 `ODT` 与 `RTF` 上，Markitai 冷启动耗时分别为 `7.57 ms`（`12 MiB`）与 `7.73 ms`（`11 MiB`），对比 `kreuzberg` `63.7 / 63.9 ms`、`pandoc` `172.3 / 176.2 ms`。完整批处理并发与缓存机制见[转换性能](./performance.md)。
+在 `ODT` 与 `RTF` 上，Markitai 基准驱动冷启动耗时分别为 `7.57 ms`（`12 MiB`）与 `7.73 ms`（`11 MiB`），对比 `kreuzberg` `63.7 / 63.9 ms`、`pandoc` `172.3 / 176.2 ms`。完整批处理并发与缓存机制见[转换性能](./performance.md)。
 
 ## 相比基线版本的改进（`84fdad67` → `025421bf`） {#before-vs-after}
 
@@ -88,7 +88,7 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 - **原生 PPTX 行内样式与转义（`S3-F1` `0.916 → 0.925`，`Head-F1` `0.962 → 0.986`）：** `formats/office.rs` 现已解析 `<a:rPr>` 粗体/斜体/删除线/等宽样式，并正确转义字面 `#` 标题与 `<T>` 尖括号（`canon_pptx_12_inline_styles_escapes`：`0.8718 → 1.0000`）。
 - **国际货币格式与 FactSet `veryHidden` 缓存过滤：** 非引号 Unicode 货币符号（`¥#,##0`、`€`、`£`、`₩`、`₹`）现可完整保留货币符与千分位（`canon_xlsx_09_cjk_headers_data`：`0.7500 → 1.0000`，标准 XLSX 整体 `0.906 → 0.924`，`Tbl-Cell` `0.932 → 0.951`）；跳过企业插件写入的 `veryHidden` 二进制缓存工作表（`__FDSCACHE__`、`XLinkMeta`）并发出告警，将 `sb2_052_Task_126_input` 从 `0.0192` 提升至 `0.7210`（`SpreadsheetBench V2` 整体 `0.630 → 0.642`，`Head-F1` `0.962 → 0.980`）。
 - **旧版 `.doc` 样本链接说明：** `canon_doc_02_textedit_table_links.doc` 由 macOS `textutil` 生成，该工具在导出 Word 97 `.doc` 时会完全剥离 `<a href>` URL 字节（仅留蓝色下划线 `sprmCKul=1`，不含 `HYPERLINK` 域或 `Data` 流），因此 `Link-R = 0.000` 反映的是 macOS 导出器限制；真实 Word 97 `HYPERLINK` 域与 `Data` 流超链接记录由 `vendor/anydoc` 单元测试直接验证。
-- **轻微耗时增量：** 元数据解析与样式合并在热态 OOXML/ODF/RTF 上逐篇中位耗时增加 `+0.009–0.045 ms`（`.doc` 反向提速 `-0.016 ms`，Pandoc ODT 持平），冷启动 CLI 增幅约 `0.1–1.1 ms`（`7.57–10.1 ms` 对 `7.37–9.01 ms`）。
+- **轻微耗时增量与混合冷启动变化：** 元数据解析与样式合并在热态标准 OOXML/ODF/RTF 上逐篇中位耗时增加 `+0.019–0.045 ms`（`SpreadsheetBench V2` `+0.009 ms`、Pandoc DOCX `+0.013 ms`、`.xls` `+0.006 ms`，`.doc` 反向提速 `-0.016 ms`，Pandoc ODT 持平 `-0.000 ms`）；单文件冷启动基准驱动上，`ODT` 由 `8.18 ms` **改善**至 `7.57 ms`（`-0.61 ms`），而 `DOCX`/`PPTX`/`XLSX`/`RTF` 增幅约 `+0.06–1.1 ms`（`7.73–10.1 ms` 对 `7.37–9.01 ms`）。
 
 <details>
 <summary>完整 84fdad67 → 025421bf 逐篇配对审计表（全部 12 个切片）</summary>
@@ -194,7 +194,7 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 <summary>全部 60 份工作簿、纯缓存（n=53）与未计算公式（n=7）子集，及显示格式专项审计</summary>
 
 > [!NOTE]
-> **显示格式与原始浮点数披露：** `openpyxl(data_only=True)` 返回未格式化的原始 IEEE-754 浮点数（如 `151.05052187500002`、`0.21818181818181817`）。忽略 Excel `number_format` 的工具（`kreuzberg`、`markitdown`）在此直接命中原始浮点词元，但在标准套件 `canon_xlsx_05_formatted_numbers` 上仅得 `0.298`/`0.390`（Markitai 为 `1.000`）。应用 Excel 显示格式的工具（`markitai`、`anydoc-stock`、`docling` → `151.1`、`22%`、`$618m`）在严格浮点词元匹配上自然产生差异，计入显示四舍五入后数值保真度均接近 `100%`。
+> **显示格式、参考上限与数值匹配口径披露：** `openpyxl(data_only=True)` 返回未格式化的原始 IEEE-754 浮点数（如 `151.05052187500002`、`0.21818181818181817`），且参考答案提取限制在**每工作表 `400` 行 × `40` 列**（`60` 份工作簿中有 `13` 份含超过 `400` 行的工作表，而抽取工具未做截断，可能拉低精度与绝对 F1）。忽略 Excel `number_format` 的工具（`kreuzberg`、`markitdown`）在此直接命中原始浮点词元，但在标准套件 `canon_xlsx_05_formatted_numbers` 上仅得 `0.298`/`0.390`（Markitai 为 `1.000`）。应用 Excel 显示格式的工具（`markitai`、`anydoc-stock`、`docling` → `151.1`、`22%`、`$618m`）在严格浮点词元匹配上自然产生差异。下表“显示数值存在”（`n=29` 份纯缓存数值工作簿）为全篇不消耗词元的容差存在匹配（非按单元格坐标绑定）；按一对一消耗多重集重算，Markitai 与 `anydoc-stock` 均为 `0.9856`，`kreuzberg` `1.0000`，`markitdown` `0.9998`，`docling` `0.9962`。
 
 #### 全部 `SpreadsheetBench V2` 工作簿（`n=60`；缓存公式召回 `n=33`，未计算公式保留 `n=7`）
 
@@ -209,14 +209,14 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 
 #### 子集切分与显示四舍五入专项审计（`n=53` 纯缓存 对 `n=7` 含未计算公式）
 
-| 工具 | 纯缓存 S3-F1 (53) | 纯缓存 Tbl-Cell | 文本词召回 (53) | 显示四舍五入数值召回 (28) | 未计算子集 S3-F1 (7) | 未计算公式保留 (7) |
+| 工具 | 纯缓存 S3-F1 (53) | 纯缓存 Tbl-Cell | 文本词召回 (53) | 显示数值存在 / 1 对 1 (29) | 未计算子集 S3-F1 (7) | 未计算公式保留 (7) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0.668 | 0.698 | **1.0000** | 0.9862 | 0.443 | **0.613** |
-| `markitai-baseline-84fdad67` | 0.655 | 0.698 | **1.0000** | 0.9862 | 0.443 | **0.613** |
-| `anydoc-stock` | 0.677 | 0.717 | 0.9176 | 0.9858 | 0.686 | 0.000 |
-| `kreuzberg` | **0.811** | **0.823** | **1.0000** | **1.0000** | **0.879** | 0.000 |
-| `markitdown` | 0.458 | 0.509 | 0.9894 | 0.9998 | 0.276 | 0.000 |
-| `docling` | 0.655 | 0.747 | 0.9150 | 0.9962 | 0.599 | 0.000 |
+| **`markitai-025421bf`** | 0.668 | 0.698 | **1.0000** | 0.9862 / 0.9856 | 0.443 | **0.613** |
+| `markitai-baseline-84fdad67` | 0.655 | 0.698 | **1.0000** | 0.9862 / 0.9856 | 0.443 | **0.613** |
+| `anydoc-stock` | 0.677 | 0.717 | 0.9176 | 0.9858 / 0.9856 | 0.686 | 0.000 |
+| `kreuzberg` | **0.811** | **0.823** | **1.0000** | **1.0000 / 1.0000** | **0.879** | 0.000 |
+| `markitdown` | 0.458 | 0.509 | 0.9894 | 0.9998 / 0.9998 | 0.276 | 0.000 |
+| `docling` | 0.655 | 0.747 | 0.9150 | 0.9962 / 0.9962 | 0.599 | 0.000 |
 
 </details>
 
@@ -276,12 +276,14 @@ Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pand
 
 </details>
 
-### 冷启动全表与未打补丁 `anydoc-stock 0.2.4` 对比 {#cold-and-anydoc-delta}
+### 基准驱动冷启动全表与未打补丁 `anydoc-stock 0.2.4` 对比 {#cold-and-anydoc-delta}
 
 <details>
-<summary>5 格式冷启动 CLI 矩阵与 Markitai 对比原版 anydoc 0.2.4 收益</summary>
+<summary>5 格式基准驱动冷启动矩阵与 Markitai 对比原版 anydoc 0.2.4 收益</summary>
 
-#### 单次冷启动 CLI 耗时（`5` 轮交替，进程拉起到退出：`p50 / p95 ms（峰值 MiB）`）
+#### 单文件基准驱动冷启动耗时（`5` 轮交替，进程拉起到退出：`p50 / p95 ms（峰值 MiB）`）
+
+Markitai 侧冷启动测自专用纯库 Rust 基准驱动（`markitai-office-bench`，`default-features=false`），并非完整打包的 `markitai` CLI 可执行文件。
 
 | 格式 | `markitai-025421bf` | `markitai-84fdad67` | `anydoc-stock` | `kreuzberg` | `markitdown` | `docling` | `mammoth` | `pandoc` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -354,7 +356,7 @@ cargo test -p markitai-core --locked office_structural_gate
 
 第三方数据集及 GPL-2.0-or-later 同行工具（如 `pandoc` 与 `jgm/pandoc` 测试样本）绝不提交进 Markitai 仓库。如需在本地复现 Tier 2 结果，请在独立隔离的 `.venv` 中安装可选同行库，拉取下方锁定的公开语料，并对同一组输入调用 `markitai_core::formats::extract`：
 
-| 语料 | 上游公开来源 | 锁定版本 | 许可证 | 清单 / 参考摘要（前缀） |
+| 语料 | 上游公开来源 | 锁定版本 | 许可证 | 清单 / 参考 SHA-256（前缀） |
 |---|---|---|---|---|
 | 标准往返套件（`n=76`） | 程序化合成生成器（9 种格式） | 评测框架内置 | CC0-1.0 | `49c80cbb3bd6f17c`（参考） |
 | `SpreadsheetBench V2`（`n=60`） | `github.com/KAKA22/SpreadsheetBench-v2`（`spreadsheetbench-v2.zip`，种子 `20260401`） | `639f0bb8ddcc` | MIT | `17147ef9578cd57c`（压缩包） |

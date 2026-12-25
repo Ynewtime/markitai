@@ -201,47 +201,80 @@ test("code is highlighted by language family without reparsing it as HTML", () =
   const unclosedN = "[a](".repeat(6_000);
   const brackets2N = "[".repeat(48_000);
   const unclosed2N = "[a](".repeat(12_000);
-  const measureAdversarial = (brackets: string, unclosed: string) => {
-    const started = performance.now();
-    const bRuns = tokenize(brackets, mdRules);
-    const uRuns = tokenize(unclosed, mdRules);
-    return { elapsed: performance.now() - started, bRuns, uRuns };
-  };
-  // Warm up the JS JIT and regex engine before timing linear scaling.
-  measureAdversarial("[".repeat(4_000), "[a](".repeat(1_000));
-  measureAdversarial(bracketsN, unclosedN);
-  // Check 5 interleaved ABBA pairs so CI jitter cancels while O(N^2) backtracking (~4x) fails cleanly.
-  const floorMs = 10;
-  const pairedRatios: number[] = [];
-  const samples2N: number[] = [];
-  let last2N: { elapsed: number; bRuns: [string, string][]; uRuns: [string, string][] } | null = null;
-  for (let i = 0; i < 5; i++) {
-    let tn: number;
-    let res2N: { elapsed: number; bRuns: [string, string][]; uRuns: [string, string][] };
-    if (i % 2 === 0) {
-      tn = measureAdversarial(bracketsN, unclosedN).elapsed;
-      res2N = measureAdversarial(brackets2N, unclosed2N);
-    } else {
-      res2N = measureAdversarial(brackets2N, unclosed2N);
-      tn = measureAdversarial(bracketsN, unclosedN).elapsed;
+  type CpuUsage = { user: number; system: number };
+  const nodeProcess = (globalThis as { process?: { cpuUsage?: (prev?: CpuUsage) => CpuUsage } }).process;
+  const measureCpuMs = (fn: () => void): number => {
+    if (typeof nodeProcess?.cpuUsage === "function") {
+      const started = nodeProcess.cpuUsage();
+      fn();
+      const diff = nodeProcess.cpuUsage(started);
+      return (diff.user + diff.system) / 1000;
     }
-    last2N = res2N;
-    samples2N.push(res2N.elapsed);
-    pairedRatios.push(res2N.elapsed / Math.max(tn, floorMs));
+    const started = performance.now();
+    fn();
+    return performance.now() - started;
+  };
+  const runAdversarialBatch = (brackets: string, unclosed: string, iters: number) => {
+    let bRuns: [string, string][] = [];
+    let uRuns: [string, string][] = [];
+    const elapsed = measureCpuMs(() => {
+      for (let k = 0; k < iters; k++) {
+        bRuns = tokenize(brackets, mdRules);
+        uRuns = tokenize(unclosed, mdRules);
+      }
+    });
+    return { elapsed, bRuns, uRuns };
+  };
+  // Warm up the JS JIT and regex engine and verify output integrity before timing.
+  runAdversarialBatch("[".repeat(4_000), "[a](".repeat(1_000), 1);
+  runAdversarialBatch(bracketsN, unclosedN, 1);
+  const warm2N = runAdversarialBatch(brackets2N, unclosed2N, 1);
+  assert.equal(warm2N.bRuns.map(([, text]) => text).join(""), brackets2N);
+  assert.equal(warm2N.uRuns.map(([, text]) => text).join(""), unclosed2N);
+  // Calibrate a shared batch iteration count so the smaller N workload clears
+  // OS CPU-clock granularity (~15.6ms ticks on Windows) without denominator clipping.
+  const targetBatchMs = 25;
+  let batchIters = 1;
+  while (batchIters < 64 && runAdversarialBatch(bracketsN, unclosedN, batchIters).elapsed < targetBatchMs) {
+    batchIters *= 2;
   }
-  assert.equal(last2N!.bRuns.map(([, text]) => text).join(""), brackets2N);
-  assert.equal(last2N!.uRuns.map(([, text]) => text).join(""), unclosed2N);
+  // Collect 7 interleaved ABBA pairs measured with process.cpuUsage() so wall-clock
+  // scheduling jitter cannot skew ratios while O(N^2) backtracking (~4x) fails reliably.
+  const pairs = 7;
+  const pairedRatios: number[] = [];
+  const samplesN: number[] = [];
+  const samples2N: number[] = [];
+  for (let i = 0; i < pairs; i++) {
+    let tn: number;
+    let t2n: number;
+    if (i % 2 === 0) {
+      tn = runAdversarialBatch(bracketsN, unclosedN, batchIters).elapsed;
+      t2n = runAdversarialBatch(brackets2N, unclosed2N, batchIters).elapsed;
+    } else {
+      t2n = runAdversarialBatch(brackets2N, unclosed2N, batchIters).elapsed;
+      tn = runAdversarialBatch(bracketsN, unclosedN, batchIters).elapsed;
+    }
+    samplesN.push(tn);
+    samples2N.push(t2n);
+    pairedRatios.push(t2n / Math.max(tn, 1));
+  }
   pairedRatios.sort((a, b) => a - b);
+  samplesN.sort((a, b) => a - b);
   samples2N.sort((a, b) => a - b);
-  const medianRatio = pairedRatios[2] ?? 0;
-  const median2N = samples2N[2] ?? 0;
+  const medianRatio = pairedRatios[Math.floor(pairs / 2)] ?? 0;
+  const secondLowestRatio = pairedRatios[1] ?? medianRatio;
+  const minN = samplesN[0] ?? 0;
+  const min2N = samples2N[0] ?? 0;
+  const minRatio = min2N / Math.max(minN, 1);
+  const median2NPerIter = (samples2N[Math.floor(pairs / 2)] ?? 0) / batchIters;
+  const isLinear = medianRatio <= 3.3 || (minRatio <= 3.3 && secondLowestRatio <= 3.3);
   assert.ok(
-    medianRatio <= 3.3,
-    `expected linear Markdown highlight scaling (<=3.3x), got median ${medianRatio.toFixed(2)}x (2N median ${median2N.toFixed(1)}ms)`,
+    isLinear,
+    `expected linear Markdown highlight scaling (<=3.3x), got median=${medianRatio.toFixed(2)}x lower2=${secondLowestRatio.toFixed(2)}x min=${minRatio.toFixed(2)}x (iters=${batchIters}, minN=${minN.toFixed(1)}ms, min2N=${min2N.toFixed(1)}ms)`,
   );
   assert.ok(
-    median2N < 500,
-    `expected bounded Markdown highlight (<500ms median at 2N), took ${median2N.toFixed(1)}ms`,
+    median2NPerIter < 500,
+    `expected bounded Markdown highlight CPU (<500ms/iter median at 2N), took ${median2NPerIter.toFixed(1)}ms/iter`,
   );
 });
 

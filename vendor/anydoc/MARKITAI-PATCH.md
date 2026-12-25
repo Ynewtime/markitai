@@ -682,11 +682,20 @@ reference (`needless_borrows_for_generic_args`).
   etc.) alongside ASCII `$` in Excel number format codes so formats such as
   `¥#,##0` preserve their currency prefix and grouping instead of falling back
   to `General`.
-- `src/formats/sheet/xlsx.rs`: skip known internal Excel add-in `veryHidden`
-  binary-XML/PUA/base64 cache sheets (e.g. `__FDSCACHE__`, `XLinkMeta`,
-  Bloomberg/Refinitiv/Capital IQ internal caches) and emit a diagnostic warning
-  in `Document::warnings`, while strictly preserving genuine user `veryHidden`
-  and `hidden` data sheets.
+- `src/formats/sheet/xlsx.rs`: skip exact well-known internal Excel add-in
+  `veryHidden` cache sheets (e.g. `__FDSCACHE__`, `XLinkMeta`, `__BBGCACHE__`)
+  and `veryHidden` sheets verified by internal-cache content (XML/PUA/base64 or
+  corroborated vendor-prefix metadata signatures), emitting a diagnostic warning
+  in `Document::warnings`, while never dropping legitimate user `veryHidden`
+  sheets (including sheets with broad vendor-like prefixes such as
+  `__BloombergRevenue`) or ordinary `hidden` sheets.
+- `src/formats/docx/numbering.rs`: share immutable abstract numbering
+  definitions (`Rc<[Rc<LevelDef>; LEVELS]>`, `Rc<[Option<Rc<str>>; LEVELS]>`,
+  `Rc<NumberPattern>`) with copy-on-write `w:lvlOverride` budgeting so thousands
+  of `w:num` instances referencing one abstract cost O(1) memory per instance
+  instead of cloning style/pattern arrays, and memoize `numStyleLink`
+  indirection resolution with a hash-based visiting set so long chains run in
+  O(N) instead of O(N³) while still rejecting cycles.
 - `src/formats/docx/{symbols,numbering,content,mod}.rs` and
   `src/package/xml.rs`: map low-byte (`0020`–`00FF`) `<w:sym>` codes identically
   to `F0xx` private-use codes for legacy symbol fonts (`Symbol`, `Wingdings`,
@@ -705,7 +714,13 @@ reference (`needless_borrows_for_generic_args`).
   first `<rootfile>` only when none carries that media type) and support EPUB 3
   SVG-only spine content documents (`image/svg+xml`) by extracting `<title>`,
   `<desc>`, `<text>`/`<tspan>`/`<a>`, `<image>`, and `<foreignObject>` content
-  (or retaining the SVG itself as an image asset for pure vector pages).
+  (retaining the SVG itself as an image asset whenever no visible `<text>`,
+  `<image>`, or `<foreignObject>` exists, even if metadata-only
+  `<title>`/`<desc>` elements are present). Inherited SVG `<a>` link targets
+  share `Rc<str>` storage under a cumulative duplication and output-byte budget
+  (preserving plain text once exhausted), and inline `<tspan>` elements preserve
+  source whitespace without inserting spurious spaces unless explicit
+  positioning (`x`/`y`/`dx`/`dy`) separates spans.
 
 ## Its own workspace
 

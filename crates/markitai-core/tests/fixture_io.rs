@@ -16,6 +16,24 @@ const SCALING_DENOMINATOR_FLOOR: std::time::Duration = std::time::Duration::from
 #[cfg(not(windows))]
 const SCALING_DENOMINATOR_FLOOR: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// Target minimum CPU time for a single calibrated `N` batch in Tier 1
+/// linear-scaling tests so `t_n` clears both OS CPU-clock granularity and
+/// `SCALING_DENOMINATOR_FLOOR` without denominator clipping.
+#[cfg(windows)]
+const SCALING_TARGET_MIN_CPU: std::time::Duration = std::time::Duration::from_millis(35);
+#[cfg(not(windows))]
+const SCALING_TARGET_MIN_CPU: std::time::Duration = std::time::Duration::from_millis(14);
+
+/// Maximum batch repetitions used during calibration so near-instant fast paths
+/// remain fast while still scaling cleanly above clock noise.
+const MAX_SCALING_BATCH_ITERS: usize = 64;
+
+/// Tighter fast-path ceiling (`min(t_2n) <= floor * 2.4`) enforced when an
+/// uncalibrated caller observes `min(t_n) < floor`, preventing a sub-floor 4x
+/// quadratic jump (e.g. `5 ms -> 20 ms` under an `8 ms` floor) from slipping
+/// past `MAX_LINEAR_CPU_RATIO * floor`.
+const FAST_PATH_MAX_FLOOR_MULTIPLE: f64 = 2.4;
+
 /// Number of interleaved ABBA `(N, 2N), (2N, N), ...` pairs collected by Tier 1
 /// linear-scaling gates after the warmup pair.
 ///
@@ -101,16 +119,60 @@ pub(crate) fn measure_thread_cpu<T>(f: impl FnOnce() -> T) -> (T, std::time::Dur
     (out, elapsed)
 }
 
+/// Calibrate a shared batch iteration count (`1..=MAX_SCALING_BATCH_ITERS`) so
+/// the smaller `N` workload exceeds `SCALING_TARGET_MIN_CPU` (safely above
+/// `SCALING_DENOMINATOR_FLOOR` and OS timer-tick granularity). Measuring the
+/// exact same iteration count at `N` and `2N` eliminates denominator clipping so
+/// deterministic `O(N^2)` (`~4x`) regressions fail reliably even on fast inputs.
+#[allow(dead_code)]
+pub(crate) fn calibrate_scaling_batch_iters(
+    mut measure_n_batch: impl FnMut(usize) -> std::time::Duration,
+) -> usize {
+    let mut iters = 1usize;
+    loop {
+        let elapsed = measure_n_batch(iters);
+        if elapsed >= SCALING_TARGET_MIN_CPU || iters >= MAX_SCALING_BATCH_ITERS {
+            return iters;
+        }
+        let scale = if elapsed.is_zero() {
+            // Coarse clocks (e.g. Windows ~15.625 ms ticks) can report 0 ms on
+            // sub-tick probes; grow smoothly rather than jumping straight to max.
+            4usize
+        } else {
+            let elapsed_us = elapsed.as_micros().max(1);
+            let target_us = SCALING_TARGET_MIN_CPU.as_micros();
+            // Aim 25% above target so faster post-warmup trials still clear the floor.
+            ((target_us.saturating_mul(5) / 4).div_ceil(elapsed_us) as usize).clamp(2, 16)
+        };
+        iters = iters.saturating_mul(scale).min(MAX_SCALING_BATCH_ITERS);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LinearRatioSummary {
     pairs: Vec<(std::time::Duration, std::time::Duration, f64)>,
     median_ratio: f64,
     second_lowest_ratio: f64,
     min_ratio: f64,
+    min_t_n: std::time::Duration,
+    min_t_2n: std::time::Duration,
+    floor: std::time::Duration,
 }
 
 impl LinearRatioSummary {
-    /// Accept samples as linear `O(N)` when either:
+    /// Sanity bound for uncalibrated ultra-fast linear parsers whose `min(t_n)`
+    /// stays below `floor`: require `min(t_2n) <= floor * 2.4` so a deterministic
+    /// `4x` jump from below the floor (e.g. `5ms -> 20ms` vs an `8ms` floor) is
+    /// rejected rather than masked by `3.3 * floor`.
+    fn fast_path_ok(&self) -> bool {
+        if self.min_t_n >= self.floor {
+            return true;
+        }
+        self.min_t_2n.as_secs_f64() <= self.floor.as_secs_f64() * FAST_PATH_MAX_FLOOR_MULTIPLE
+    }
+
+    /// Accept samples as linear `O(N)` when the fast-path floor guard passes AND
+    /// either:
     /// 1. The paired median ratio is `<= MAX_LINEAR_CPU_RATIO` (preserving
     ///    ABBA cancellation of stepped background load / quantization shifts),
     ///    OR
@@ -124,6 +186,9 @@ impl LinearRatioSummary {
     /// trial avoid a stall, while requiring `ratios[1] <= MAX_LINEAR_CPU_RATIO`
     /// prevents a single mid-pair speed transition from masking `O(N^2)`.
     fn is_linear(&self) -> bool {
+        if !self.fast_path_ok() {
+            return false;
+        }
         let linear_by_median = self.median_ratio <= MAX_LINEAR_CPU_RATIO;
         let linear_by_lower_envelope = self.min_ratio <= MAX_LINEAR_CPU_RATIO
             && self.second_lowest_ratio <= MAX_LINEAR_CPU_RATIO;
@@ -156,13 +221,17 @@ fn evaluate_linear_cpu_ratios(
         median_ratio,
         second_lowest_ratio,
         min_ratio,
+        min_t_n,
+        min_t_2n,
+        floor,
     }
 }
 
 /// Evaluate per-pair `t_2n / max(t_n, SCALING_DENOMINATOR_FLOOR)` CPU-time
 /// ratios from interleaved `(t_n, t_2n)` samples using a steal-resistant
 /// complexity estimator (`median <= 3.30x` or both `min(t_2n) / max(min(t_n),
-/// floor) <= 3.30x` and 2nd-lowest paired ratio `<= 3.30x`).
+/// floor) <= 3.30x` and 2nd-lowest paired ratio `<= 3.30x`), plus a tighter
+/// fast-path guard (`min(t_2n) <= floor * 2.4`) whenever `min(t_n) < floor`.
 pub(crate) fn assert_linear_cpu_ratios(
     label: &str,
     bytes_n: usize,
@@ -173,16 +242,22 @@ pub(crate) fn assert_linear_cpu_ratios(
     let summary = evaluate_linear_cpu_ratios(samples, SCALING_DENOMINATOR_FLOOR);
     if std::env::var_os("MARKITAI_LOG_SCALING").is_some() {
         eprintln!(
-            "[scaling] {label}: N={bytes_n}B 2N={bytes_2n}B median={:.2}x lower2={:.2}x min={:.2}x pairs={:?}",
-            summary.median_ratio, summary.second_lowest_ratio, summary.min_ratio, summary.pairs
+            "[scaling] {label}: N={bytes_n}B 2N={bytes_2n}B median={:.2}x lower2={:.2}x min={:.2}x fast_ok={} pairs={:?}",
+            summary.median_ratio,
+            summary.second_lowest_ratio,
+            summary.min_ratio,
+            summary.fast_path_ok(),
+            summary.pairs
         );
     }
     assert!(
         summary.is_linear(),
-        "super-linear growth on {label}: N ({bytes_n} B), 2N ({bytes_2n} B), median paired CPU ratio {:.2}x, 2nd-lowest paired ratio {:.2}x, min(2N)/min(N) ratio {:.2}x (limit <= {MAX_LINEAR_CPU_RATIO:.2}x; pairs: {:?})",
+        "super-linear growth on {label}: N ({bytes_n} B), 2N ({bytes_2n} B), median paired CPU ratio {:.2}x, 2nd-lowest paired ratio {:.2}x, min(2N)/min(N) ratio {:.2}x, fast_path_ok={} (limit <= {MAX_LINEAR_CPU_RATIO:.2}x, floor {:?}; pairs: {:?})",
         summary.median_ratio,
         summary.second_lowest_ratio,
         summary.min_ratio,
+        summary.fast_path_ok(),
+        summary.floor,
         summary.pairs
     );
 }
@@ -387,4 +462,53 @@ fn thread_cpu_time_tracks_cpu_work_and_excludes_sleep() {
         sleep_cpu < std::time::Duration::from_millis(35),
         "thread_cpu_time should exclude off-CPU sleep, got {sleep_cpu:?}"
     );
+}
+
+#[test]
+fn fast_path_guard_and_batch_calibration_reject_subfloor_quadratic_regressions() {
+    use std::time::Duration;
+
+    // Sub-floor 4x regression (`5ms -> 20ms` under an 8ms Unix floor) used to
+    // slip through as `20/8 = 2.5x <= 3.3x`; the fast-path guard now rejects it.
+    let subfloor_quad_unix = [(Duration::from_millis(5), Duration::from_millis(20)); 7];
+    let s_unix = evaluate_linear_cpu_ratios(&subfloor_quad_unix, Duration::from_millis(8));
+    assert!(!s_unix.fast_path_ok());
+    assert!(!s_unix.is_linear());
+
+    // Sub-floor 4x regression (`15ms -> 60ms` under a 20ms Windows floor) fails too.
+    let subfloor_quad_win = [(Duration::from_millis(15), Duration::from_millis(60)); 7];
+    let s_win = evaluate_linear_cpu_ratios(&subfloor_quad_win, Duration::from_millis(20));
+    assert!(!s_win.fast_path_ok());
+    assert!(!s_win.is_linear());
+
+    // Genuinely ultra-fast linear parsers (`1.2ms -> 2.4ms`) remain accepted.
+    let ultrafast_linear = [(Duration::from_micros(1_200), Duration::from_micros(2_400)); 7];
+    let s_fast = evaluate_linear_cpu_ratios(&ultrafast_linear, Duration::from_millis(8));
+    assert!(s_fast.fast_path_ok());
+    assert!(s_fast.is_linear());
+
+    // Batch calibration raises a fast 2ms/iter workload above SCALING_TARGET_MIN_CPU
+    // so the exact same 4x quadratic workload (`2ms -> 8ms` per iter) runs unclipped
+    // above the denominator floor and fails reliably on both Unix and Windows.
+    let iters = calibrate_scaling_batch_iters(|n| Duration::from_millis(2 * n as u64));
+    assert!(iters >= 7, "expected batching >= 7, got {iters}");
+    let batched_n = Duration::from_millis(2 * iters as u64);
+    let batched_2n_quad = Duration::from_millis(8 * iters as u64);
+    assert!(batched_n >= SCALING_DENOMINATOR_FLOOR);
+    let quad_summary = evaluate_linear_cpu_ratios(
+        &[(batched_n, batched_2n_quad); 7],
+        SCALING_DENOMINATOR_FLOOR,
+    );
+    assert!(quad_summary.min_ratio >= 3.95);
+    assert!(!quad_summary.is_linear());
+
+    // Coarse-clock 0ms first probe grows safely without panicking or stalling.
+    let zero_iters = calibrate_scaling_batch_iters(|n| {
+        if n < 4 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(4 * n as u64)
+        }
+    });
+    assert!((4..=MAX_SCALING_BATCH_ITERS).contains(&zero_iters));
 }

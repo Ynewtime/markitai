@@ -6,21 +6,27 @@
 //! by the first reading.
 
 use super::{
-    GraphicsState, MAX_CONTENT_OPERATIONS, MAX_STREAM_BYTES, PdfPages, decoded, matrix_scale,
-    named_resource,
+    GraphicsState, MAX_CONTENT_OPERATIONS, MAX_STREAM_BYTES, PdfPages, decoded_with_limit,
+    matrix_scale, named_resource,
 };
 use crate::{Error, Result};
 use lopdf::{
     Dictionary, Document, Object, ObjectId, Stream,
     content::{Content, Operation},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
+use std::sync::Arc;
 
 #[path = "contrast.rs"]
 pub(super) mod contrast;
 
 const MAX_REWRITE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_COLOR_SPACE_DEPTH: usize = 8;
+const MAX_TYPE0_FUNCTION_BYTES: usize = 262_144;
+const MAX_TYPE4_FUNCTION_BYTES: usize = 4096;
+const MAX_COLOR_SPACE_CACHE_ENTRIES: usize = 1024;
+const MAX_COLOR_SPACE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const UNKNOWN: &str = "hidden-text inspection could not determine";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +55,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BaseSpace {
     Gray,
     Rgb,
@@ -76,339 +82,107 @@ impl BaseSpace {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum ColorSpace {
-    Gray,
-    Rgb,
-    Cmyk,
-    Separation {
-        alt: BaseSpace,
-        c0: [f32; 4],
-        c1: [f32; 4],
-        n: f32,
-    },
-    /// 1D sampled or PostScript-calculator `/Separation` tint transform
-    /// evaluated at 9 uniform knots (`t = 0/8 .. 8/8`).
-    SeparationTable {
-        alt: BaseSpace,
-        knots: [[f32; 4]; 9],
-    },
-    Unknown,
+#[derive(Debug, PartialEq)]
+pub(super) struct Type0Tint {
+    alt: BaseSpace,
+    size: usize,
+    bps: u8,
+    domain: [f32; 2],
+    encode: [f32; 2],
+    decode: [[f32; 2]; 4],
+    range: [[f32; 2]; 4],
+    bytes: Vec<u8>,
 }
 
-impl ColorSpace {
-    fn base_space(self) -> Option<BaseSpace> {
-        match self {
-            Self::Gray => Some(BaseSpace::Gray),
-            Self::Rgb => Some(BaseSpace::Rgb),
-            Self::Cmyk => Some(BaseSpace::Cmyk),
-            Self::Separation { .. } | Self::SeparationTable { .. } | Self::Unknown => None,
-        }
-    }
-
-    fn from_object(pdf: &Document, value: &Object) -> Self {
-        let Ok(value) = super::resolved(pdf, value) else {
-            return Self::Unknown;
-        };
-        if let Ok(resolved) = value.as_name() {
-            return match resolved {
-                b"DeviceGray" => Self::Gray,
-                b"DeviceRGB" => Self::Rgb,
-                b"DeviceCMYK" => Self::Cmyk,
-                _ => Self::Unknown,
-            };
-        }
-        let Ok(items) = value.as_array() else {
-            return Self::Unknown;
-        };
-        let Some(family) = items.first().and_then(|v| v.as_name().ok()) else {
-            return Self::Unknown;
-        };
-        match (family, items.len()) {
-            (b"CalGray", 2) => Self::Gray,
-            (b"CalRGB", 2) => Self::Rgb,
-            (b"ICCBased", 2) => {
-                let Ok(profile) = super::resolved(pdf, &items[1])
-                    .and_then(|v| v.as_stream().map_err(|e| e.to_string()))
-                else {
-                    return Self::Unknown;
-                };
-                match profile.dict.get(b"N").and_then(Object::as_i64) {
-                    Ok(1) => Self::Gray,
-                    Ok(3) => Self::Rgb,
-                    Ok(4) => Self::Cmyk,
-                    _ => Self::Unknown,
-                }
-            }
-            (b"Separation", 4) => {
-                if items[1].as_name().ok() == Some(b"None") {
-                    return Self::Unknown;
-                }
-                let Some(alt) = Self::from_object(pdf, &items[2]).base_space() else {
-                    return Self::Unknown;
-                };
-                let Ok(func_obj) = super::resolved(pdf, &items[3]) else {
-                    return Self::Unknown;
-                };
-                let (func_dict, func_stream) = match func_obj {
-                    Object::Dictionary(d) => (d, None),
-                    Object::Stream(s) => (&s.dict, Some(s)),
-                    _ => return Self::Unknown,
-                };
-                let comps = alt.components();
-                match func_dict.get(b"FunctionType").and_then(Object::as_i64).ok() {
-                    Some(2) => {
-                        let Ok(n) = func_dict.get(b"N").and_then(Object::as_float) else {
-                            return Self::Unknown;
-                        };
-                        if !n.is_finite() || n <= 0.0 {
-                            return Self::Unknown;
-                        }
-                        let mut c0 = [0.0f32; 4];
-                        let mut c1 = [1.0f32; 4];
-                        if let Ok(arr) = func_dict.get(b"C0").and_then(Object::as_array) {
-                            if arr.len() != comps {
-                                return Self::Unknown;
-                            }
-                            for (slot, obj) in c0.iter_mut().take(comps).zip(arr) {
-                                let Ok(v) = obj.as_float() else {
-                                    return Self::Unknown;
-                                };
-                                if !v.is_finite() {
-                                    return Self::Unknown;
-                                }
-                                *slot = v;
-                            }
-                        }
-                        if let Ok(arr) = func_dict.get(b"C1").and_then(Object::as_array) {
-                            if arr.len() != comps {
-                                return Self::Unknown;
-                            }
-                            for (slot, obj) in c1.iter_mut().take(comps).zip(arr) {
-                                let Ok(v) = obj.as_float() else {
-                                    return Self::Unknown;
-                                };
-                                if !v.is_finite() {
-                                    return Self::Unknown;
-                                }
-                                *slot = v;
-                            }
-                        }
-                        Self::Separation { alt, c0, c1, n }
-                    }
-                    Some(0) => {
-                        let Some(stream) = func_stream else {
-                            return Self::Unknown;
-                        };
-                        let Some(knots) = sample_type0_1d(stream, comps) else {
-                            return Self::Unknown;
-                        };
-                        Self::SeparationTable { alt, knots }
-                    }
-                    Some(4) => {
-                        let Some(stream) = func_stream else {
-                            return Self::Unknown;
-                        };
-                        let Some(knots) = sample_type4_1d(stream, comps) else {
-                            return Self::Unknown;
-                        };
-                        Self::SeparationTable { alt, knots }
-                    }
-                    _ => Self::Unknown,
-                }
-            }
-            _ => Self::Unknown,
-        }
-    }
-
-    pub(super) fn named(pdf: &Document, resources: &[&Dictionary], name: &[u8]) -> Self {
-        match name {
-            b"DeviceGray" => return Self::Gray,
-            b"DeviceRGB" => return Self::Rgb,
-            b"DeviceCMYK" => return Self::Cmyk,
-            _ => {}
-        }
-        let Some(value) = named_resource(pdf, resources, b"ColorSpace", name) else {
-            return Self::Unknown;
-        };
-        Self::from_object(pdf, value)
-    }
-
-    pub(super) fn white(self, operands: &[Object]) -> bool {
-        self.paint(operands).0
-    }
-
-    fn paint(self, operands: &[Object]) -> (bool, Option<[u8; 3]>) {
-        let mut array = [0.; 4];
-        let Some(values) = array.get_mut(..operands.len()) else {
-            return (false, None);
-        };
-        for (v, obj) in values.iter_mut().zip(operands) {
-            let Ok(n) = obj.as_float() else {
-                return (false, None);
-            };
-            if !n.is_finite() {
-                return (false, None);
-            }
-            *v = n;
-        }
-        match self {
-            Self::Gray => BaseSpace::Gray.paint_values(values),
-            Self::Rgb => BaseSpace::Rgb.paint_values(values),
-            Self::Cmyk => BaseSpace::Cmyk.paint_values(values),
-            Self::Separation { alt, c0, c1, n } if values.len() == 1 => {
-                let t = values[0].clamp(0.0, 1.0).powf(n);
-                let comps = alt.components();
-                let mut out = [0.0f32; 4];
-                for i in 0..comps {
-                    out[i] = (c0[i] + t * (c1[i] - c0[i])).clamp(0.0, 1.0);
-                }
-                alt.paint_values(&out[..comps])
-            }
-            Self::SeparationTable { alt, knots } if values.len() == 1 => {
-                let scaled = values[0].clamp(0.0, 1.0) * 8.0;
-                let lo = (scaled.floor() as usize).min(8);
-                let hi = (lo + 1).min(8);
-                let frac = scaled - lo as f32;
-                let comps = alt.components();
-                let mut out = [0.0f32; 4];
-                for i in 0..comps {
-                    out[i] = (knots[lo][i] + frac * (knots[hi][i] - knots[lo][i])).clamp(0.0, 1.0);
-                }
-                alt.paint_values(&out[..comps])
-            }
-            Self::Separation { .. } | Self::SeparationTable { .. } | Self::Unknown => (false, None),
-        }
-    }
-}
-
-/// Evaluate an ISO 32000-1 FunctionType 0 (1D sampled) tint transform at 9
-/// uniform knots `t = 0/8 .. 8/8`.
-fn sample_type0_1d(stream: &Stream, comps: usize) -> Option<[[f32; 4]; 9]> {
-    let size_arr = stream.dict.get(b"Size").and_then(Object::as_array).ok()?;
-    if size_arr.len() != 1 {
-        return None;
-    }
-    let size = usize::try_from(size_arr[0].as_i64().ok()?).ok()?;
-    if !(2..=65536).contains(&size) {
-        return None;
-    }
-    let bps = usize::try_from(
-        stream
-            .dict
-            .get(b"BitsPerSample")
-            .and_then(Object::as_i64)
-            .ok()?,
-    )
-    .ok()?;
-    if !matches!(bps, 1 | 2 | 4 | 8 | 12 | 16) {
-        return None;
-    }
-    let range = float_array(&stream.dict, b"Range")?;
-    if range.len() != comps * 2 {
-        return None;
-    }
-    let decode = float_array(&stream.dict, b"Decode").unwrap_or_else(|| range.clone());
-    if decode.len() != comps * 2 {
-        return None;
-    }
-    let domain = float_array(&stream.dict, b"Domain").unwrap_or_else(|| vec![0.0, 1.0]);
-    if domain.len() != 2 || domain[1] <= domain[0] {
-        return None;
-    }
-    let encode =
-        float_array(&stream.dict, b"Encode").unwrap_or_else(|| vec![0.0, (size - 1) as f32]);
-    if encode.len() != 2 {
-        return None;
-    }
-    let bytes = decoded(stream).ok()?;
-    if bytes.len() > 262_144 {
-        return None;
-    }
-    let total_bits = size.checked_mul(comps)?.checked_mul(bps)?;
-    if bytes.len() * 8 < total_bits {
-        return None;
-    }
-    let max_sample = ((1u32 << bps) - 1) as f32;
-    let read_sample = |idx: usize, comp: usize| -> f32 {
+impl Type0Tint {
+    fn read_sample(&self, idx: usize, comp: usize) -> f32 {
+        let comps = self.alt.components();
+        let bps = usize::from(self.bps);
+        let max_sample = ((1u32 << bps) - 1) as f32;
         let bit_pos = (idx * comps + comp) * bps;
         let mut raw = 0u32;
         for b in 0..bps {
-            let byte = bytes[(bit_pos + b) / 8];
+            let byte = self.bytes[(bit_pos + b) / 8];
             let bit = (byte >> (7 - ((bit_pos + b) % 8))) & 1;
             raw = (raw << 1) | u32::from(bit);
         }
-        let d0 = decode[comp * 2];
-        let d1 = decode[comp * 2 + 1];
-        let r0 = range[comp * 2];
-        let r1 = range[comp * 2 + 1];
+        let [d0, d1] = self.decode[comp];
+        let [r0, r1] = self.range[comp];
         (d0 + (raw as f32 / max_sample) * (d1 - d0)).clamp(r0, r1)
-    };
-    let mut knots = [[0.0f32; 4]; 9];
-    for (k, knot) in knots.iter_mut().enumerate() {
-        let x = (k as f32 / 8.0).clamp(domain[0], domain[1]);
-        let e = (encode[0] + (x - domain[0]) / (domain[1] - domain[0]) * (encode[1] - encode[0]))
-            .clamp(0.0, (size - 1) as f32);
-        let lo = (e.floor() as usize).min(size - 1);
-        let hi = (lo + 1).min(size - 1);
+    }
+
+    fn eval(&self, tint: f32) -> (bool, Option<[u8; 3]>) {
+        let x = tint.clamp(self.domain[0], self.domain[1]);
+        let span = self.domain[1] - self.domain[0];
+        let e = (self.encode[0] + (x - self.domain[0]) / span * (self.encode[1] - self.encode[0]))
+            .clamp(0.0, (self.size - 1) as f32);
+        let lo = (e.floor() as usize).min(self.size - 1);
+        let hi = (lo + 1).min(self.size - 1);
         let frac = e - lo as f32;
-        for (c, slot) in knot.iter_mut().take(comps).enumerate() {
-            let v0 = read_sample(lo, c);
-            let v1 = read_sample(hi, c);
+        let comps = self.alt.components();
+        let mut out = [0.0f32; 4];
+        for (c, slot) in out.iter_mut().take(comps).enumerate() {
+            let v0 = self.read_sample(lo, c);
+            let v1 = self.read_sample(hi, c);
             *slot = (v0 + frac * (v1 - v0)).clamp(0.0, 1.0);
         }
+        self.alt.paint_values(&out[..comps])
     }
-    Some(knots)
 }
 
-/// Evaluate an ISO 32000-1 FunctionType 4 (PostScript calculator) 1D tint
-/// transform at 9 uniform knots `t = 0/8 .. 8/8`. Bounded to flat arithmetic
-/// and stack operators (zero loops/recursion).
-fn sample_type4_1d(stream: &Stream, comps: usize) -> Option<[[f32; 4]; 9]> {
-    let bytes = decoded(stream).ok()?;
-    if bytes.len() > 4096 {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes).ok()?.trim();
-    let inner = text.strip_prefix('{')?.strip_suffix('}')?.trim();
-    if inner.contains(['{', '}']) {
-        return None;
-    }
-    let tokens: Vec<&str> = inner.split_whitespace().collect();
-    if tokens.is_empty() || tokens.len() > 256 {
-        return None;
-    }
-    let range = float_array(&stream.dict, b"Range");
-    let mut knots = [[0.0f32; 4]; 9];
-    for (k, knot) in knots.iter_mut().enumerate() {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PsOp {
+    Push(f32),
+    Dup,
+    Pop,
+    Exch,
+    Copy,
+    Index,
+    Roll,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    Abs,
+    Cvi,
+    Cvr,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Type4Tint {
+    alt: BaseSpace,
+    domain: [f32; 2],
+    range: Option<[[f32; 2]; 4]>,
+    ops: Vec<PsOp>,
+}
+
+impl Type4Tint {
+    fn eval(&self, tint: f32) -> Option<(bool, Option<[u8; 3]>)> {
+        let comps = self.alt.components();
         let mut stack: Vec<f32> = Vec::with_capacity(16);
-        stack.push(k as f32 / 8.0);
-        for &tok in &tokens {
+        stack.push(tint.clamp(self.domain[0], self.domain[1]));
+        for &op in &self.ops {
             if stack.len() > 64 {
                 return None;
             }
-            if let Ok(v) = tok.parse::<f32>()
-                && v.is_finite()
-            {
-                stack.push(v);
-                continue;
-            }
-            match tok {
-                "dup" => {
+            match op {
+                PsOp::Push(v) => stack.push(v),
+                PsOp::Dup => {
                     let top = *stack.last()?;
                     stack.push(top);
                 }
-                "pop" => {
+                PsOp::Pop => {
                     stack.pop()?;
                 }
-                "exch" => {
+                PsOp::Exch => {
                     let len = stack.len();
                     if len < 2 {
                         return None;
                     }
                     stack.swap(len - 1, len - 2);
                 }
-                "copy" => {
+                PsOp::Copy => {
                     let n = stack.pop()?.round() as isize;
                     if n < 0 || n as usize > stack.len() || stack.len() + n as usize > 64 {
                         return None;
@@ -419,7 +193,7 @@ fn sample_type4_1d(stream: &Stream, comps: usize) -> Option<[[f32; 4]; 9]> {
                         stack.push(v);
                     }
                 }
-                "index" => {
+                PsOp::Index => {
                     let idx = stack.pop()?.round() as isize;
                     if idx < 0 || idx as usize >= stack.len() {
                         return None;
@@ -427,7 +201,7 @@ fn sample_type4_1d(stream: &Stream, comps: usize) -> Option<[[f32; 4]; 9]> {
                     let v = stack[stack.len() - 1 - idx as usize];
                     stack.push(v);
                 }
-                "roll" => {
+                PsOp::Roll => {
                     let j = stack.pop()?.round() as isize;
                     let n = stack.pop()?.round() as isize;
                     if n < 0 || n as usize > stack.len() {
@@ -440,22 +214,22 @@ fn sample_type4_1d(stream: &Stream, comps: usize) -> Option<[[f32; 4]; 9]> {
                         stack[start..].rotate_right(shift);
                     }
                 }
-                "add" => {
+                PsOp::Add => {
                     let b = stack.pop()?;
                     let a = stack.pop()?;
                     stack.push(a + b);
                 }
-                "sub" => {
+                PsOp::Sub => {
                     let b = stack.pop()?;
                     let a = stack.pop()?;
                     stack.push(a - b);
                 }
-                "mul" => {
+                PsOp::Mul => {
                     let b = stack.pop()?;
                     let a = stack.pop()?;
                     stack.push(a * b);
                 }
-                "div" => {
+                PsOp::Div => {
                     let b = stack.pop()?;
                     let a = stack.pop()?;
                     if b == 0.0 {
@@ -463,54 +237,590 @@ fn sample_type4_1d(stream: &Stream, comps: usize) -> Option<[[f32; 4]; 9]> {
                     }
                     stack.push(a / b);
                 }
-                "neg" => {
+                PsOp::Neg => {
                     let a = stack.pop()?;
                     stack.push(-a);
                 }
-                "abs" => {
+                PsOp::Abs => {
                     let a = stack.pop()?;
                     stack.push(a.abs());
                 }
-                "cvi" => {
+                PsOp::Cvi => {
                     let a = stack.pop()?;
                     stack.push(a.trunc());
                 }
-                "cvr" => {
+                PsOp::Cvr => {
                     if stack.is_empty() {
                         return None;
                     }
                 }
-                _ => return None,
             }
         }
         if stack.len() != comps || stack.iter().any(|v| !v.is_finite()) {
             return None;
         }
+        let mut out = [0.0f32; 4];
         for (c, &v) in stack.iter().enumerate() {
-            let clamped = if let Some(ref r) = range
-                && r.len() == comps * 2
-            {
-                v.clamp(r[c * 2], r[c * 2 + 1])
+            let clamped = if let Some(r) = self.range {
+                v.clamp(r[c][0], r[c][1])
             } else {
                 v
             };
-            knot[c] = clamped.clamp(0.0, 1.0);
+            out[c] = clamped.clamp(0.0, 1.0);
         }
+        Some(self.alt.paint_values(&out[..comps]))
     }
-    Some(knots)
 }
 
-fn float_array(dict: &Dictionary, key: &[u8]) -> Option<Vec<f32>> {
-    let arr = dict.get(key).and_then(Object::as_array).ok()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for obj in arr {
-        let v = obj.as_float().ok()?;
-        if !v.is_finite() {
-            return None;
+/// Bounded per-page/rewriter memoization cache for resolved color spaces and
+/// decoded tint-transform function streams, keyed by `ObjectId`.
+#[derive(Default)]
+pub(super) struct ColorSpaceCache {
+    spaces: HashMap<ObjectId, ColorSpace>,
+    functions: HashMap<(ObjectId, BaseSpace), ColorSpace>,
+    cached_bytes: usize,
+}
+
+impl ColorSpaceCache {
+    fn insert_space(&mut self, id: ObjectId, space: ColorSpace) {
+        if self.spaces.len() < MAX_COLOR_SPACE_CACHE_ENTRIES {
+            let bytes = space.approx_heap_bytes();
+            if bytes == 0 || self.cached_bytes.saturating_add(bytes) <= MAX_COLOR_SPACE_CACHE_BYTES
+            {
+                self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+                self.spaces.insert(id, space);
+            }
         }
+    }
+
+    fn insert_function(&mut self, id: ObjectId, alt: BaseSpace, space: ColorSpace) {
+        if self.functions.len() < MAX_COLOR_SPACE_CACHE_ENTRIES {
+            let bytes = space.approx_heap_bytes();
+            if bytes == 0 || self.cached_bytes.saturating_add(bytes) <= MAX_COLOR_SPACE_CACHE_BYTES
+            {
+                self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+                self.functions.insert((id, alt), space);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+    Separation {
+        alt: BaseSpace,
+        c0: [f32; 4],
+        c1: [f32; 4],
+        n: f32,
+        domain: [f32; 2],
+        range: Option<[[f32; 2]; 4]>,
+    },
+    /// Exact ISO 32000-1 FunctionType 0 (1D sampled) `/Separation` tint transform.
+    SeparationType0(Arc<Type0Tint>),
+    /// Exact ISO 32000-1 FunctionType 4 (PostScript calculator) `/Separation` tint transform.
+    SeparationType4(Arc<Type4Tint>),
+    Unknown,
+}
+
+impl ColorSpace {
+    fn approx_heap_bytes(&self) -> usize {
+        match self {
+            Self::SeparationType0(t) => t.bytes.len(),
+            Self::SeparationType4(t) => t.ops.len() * std::mem::size_of::<PsOp>(),
+            _ => 0,
+        }
+    }
+
+    fn base_space(&self) -> Option<BaseSpace> {
+        match self {
+            Self::Gray => Some(BaseSpace::Gray),
+            Self::Rgb => Some(BaseSpace::Rgb),
+            Self::Cmyk => Some(BaseSpace::Cmyk),
+            Self::Separation { .. }
+            | Self::SeparationType0(_)
+            | Self::SeparationType4(_)
+            | Self::Unknown => None,
+        }
+    }
+
+    fn from_object_cached(
+        pdf: &Document,
+        value: &Object,
+        cache: &mut ColorSpaceCache,
+        visited: &mut HashSet<ObjectId>,
+        depth: usize,
+        hit_cycle: &mut bool,
+    ) -> Self {
+        if depth >= MAX_COLOR_SPACE_DEPTH {
+            return Self::Unknown;
+        }
+        let Ok((obj_id, resolved_value)) = pdf.dereference(value) else {
+            return Self::Unknown;
+        };
+        if let Some(id) = obj_id {
+            if let Some(cached) = cache.spaces.get(&id) {
+                return cached.clone();
+            }
+            if !visited.insert(id) {
+                *hit_cycle = true;
+                return Self::Unknown;
+            }
+        }
+        let mut sub_cycle = false;
+        let parsed =
+            Self::parse_resolved(pdf, resolved_value, cache, visited, depth, &mut sub_cycle);
+        if sub_cycle {
+            *hit_cycle = true;
+        }
+        if let Some(id) = obj_id {
+            visited.remove(&id);
+            if !sub_cycle || depth == 0 {
+                cache.insert_space(id, parsed.clone());
+            }
+        }
+        parsed
+    }
+
+    fn parse_resolved(
+        pdf: &Document,
+        value: &Object,
+        cache: &mut ColorSpaceCache,
+        visited: &mut HashSet<ObjectId>,
+        depth: usize,
+        hit_cycle: &mut bool,
+    ) -> Self {
+        if let Ok(resolved) = value.as_name() {
+            return match resolved {
+                b"DeviceGray" => Self::Gray,
+                b"DeviceRGB" => Self::Rgb,
+                b"DeviceCMYK" => Self::Cmyk,
+                _ => Self::Unknown,
+            };
+        }
+        let Ok(items) = value.as_array() else {
+            return Self::Unknown;
+        };
+        let Some(family) = items
+            .first()
+            .and_then(|v| super::resolved(pdf, v).ok())
+            .and_then(|v| v.as_name().ok())
+        else {
+            return Self::Unknown;
+        };
+        match (family, items.len()) {
+            (b"CalGray", 2) => Self::Gray,
+            (b"CalRGB", 2) => Self::Rgb,
+            (b"ICCBased", 2) => {
+                let Ok(profile) = super::resolved(pdf, &items[1])
+                    .and_then(|v| v.as_stream().map_err(|e| e.to_string()))
+                else {
+                    return Self::Unknown;
+                };
+                match profile
+                    .dict
+                    .get(b"N")
+                    .ok()
+                    .and_then(|v| resolved_i64(pdf, v))
+                {
+                    Some(1) => Self::Gray,
+                    Some(3) => Self::Rgb,
+                    Some(4) => Self::Cmyk,
+                    _ => Self::Unknown,
+                }
+            }
+            (b"Separation", 4) if depth == 0 => {
+                if super::resolved(pdf, &items[1])
+                    .ok()
+                    .and_then(|v| v.as_name().ok())
+                    == Some(b"None")
+                {
+                    return Self::Unknown;
+                }
+                let Some(alt) =
+                    Self::from_object_cached(pdf, &items[2], cache, visited, depth + 1, hit_cycle)
+                        .base_space()
+                else {
+                    return Self::Unknown;
+                };
+                let Ok((fn_id, func_obj)) = pdf.dereference(&items[3]) else {
+                    return Self::Unknown;
+                };
+                if let Some(id) = fn_id
+                    && let Some(cached) = cache.functions.get(&(id, alt))
+                {
+                    return cached.clone();
+                }
+                let result = parse_separation_function(pdf, func_obj, alt);
+                if let Some(id) = fn_id {
+                    cache.insert_function(id, alt, result.clone());
+                }
+                result
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(super) fn named_cached(
+        pdf: &Document,
+        resources: &[&Dictionary],
+        name: &[u8],
+        cache: &mut ColorSpaceCache,
+    ) -> Self {
+        match name {
+            b"DeviceGray" => return Self::Gray,
+            b"DeviceRGB" => return Self::Rgb,
+            b"DeviceCMYK" => return Self::Cmyk,
+            _ => {}
+        }
+        let Some(value) = named_resource(pdf, resources, b"ColorSpace", name) else {
+            return Self::Unknown;
+        };
+        let mut visited = HashSet::new();
+        let mut hit_cycle = false;
+        Self::from_object_cached(pdf, value, cache, &mut visited, 0, &mut hit_cycle)
+    }
+
+    pub(super) fn white(&self, operands: &[Object]) -> bool {
+        self.paint(operands).0
+    }
+
+    /// Evaluate paint operands in this color space. Returns `(is_white, srgb, runtime_unknown)`.
+    fn paint_checked(&self, operands: &[Object]) -> (bool, Option<[u8; 3]>, bool) {
+        let mut array = [0.; 4];
+        let Some(values) = array.get_mut(..operands.len()) else {
+            return (false, None, false);
+        };
+        for (v, obj) in values.iter_mut().zip(operands) {
+            let Ok(n) = obj.as_float() else {
+                return (false, None, false);
+            };
+            if !n.is_finite() {
+                return (false, None, false);
+            }
+            *v = n;
+        }
+        match self {
+            Self::Gray => {
+                let (w, c) = BaseSpace::Gray.paint_values(values);
+                (w, c, false)
+            }
+            Self::Rgb => {
+                let (w, c) = BaseSpace::Rgb.paint_values(values);
+                (w, c, false)
+            }
+            Self::Cmyk => {
+                let (w, c) = BaseSpace::Cmyk.paint_values(values);
+                (w, c, false)
+            }
+            Self::Separation {
+                alt,
+                c0,
+                c1,
+                n,
+                domain,
+                range,
+            } if values.len() == 1 => {
+                let t = values[0].clamp(domain[0], domain[1]).powf(*n);
+                if !t.is_finite() {
+                    return (false, None, true);
+                }
+                let comps = alt.components();
+                let mut out = [0.0f32; 4];
+                for i in 0..comps {
+                    let mut v = c0[i] + t * (c1[i] - c0[i]);
+                    if let Some(r) = range {
+                        v = v.clamp(r[i][0], r[i][1]);
+                    }
+                    out[i] = v.clamp(0.0, 1.0);
+                }
+                let (w, c) = alt.paint_values(&out[..comps]);
+                (w, c, false)
+            }
+            Self::SeparationType0(table) if values.len() == 1 => {
+                let (w, c) = table.eval(values[0]);
+                (w, c, false)
+            }
+            Self::SeparationType4(prog) if values.len() == 1 => match prog.eval(values[0]) {
+                Some((w, c)) => (w, c, false),
+                None => (false, None, true),
+            },
+            Self::Separation { .. }
+            | Self::SeparationType0(_)
+            | Self::SeparationType4(_)
+            | Self::Unknown => (false, None, false),
+        }
+    }
+
+    fn paint(&self, operands: &[Object]) -> (bool, Option<[u8; 3]>) {
+        let (w, c, _) = self.paint_checked(operands);
+        (w, c)
+    }
+}
+
+fn resolved_i64(pdf: &Document, obj: &Object) -> Option<i64> {
+    super::resolved(pdf, obj).ok()?.as_i64().ok()
+}
+
+fn resolved_float(pdf: &Document, obj: &Object) -> Option<f32> {
+    let v = super::resolved(pdf, obj).ok()?.as_float().ok()?;
+    v.is_finite().then_some(v)
+}
+
+/// Resolve an optional array of finite floats from a PDF dictionary.
+/// Returns `Ok(None)` only when the key is absent (or explicitly `Null`), and
+/// `Err(())` when the key is present but cannot be resolved as a finite float array.
+fn optional_float_array(
+    pdf: &Document,
+    dict: &Dictionary,
+    key: &[u8],
+) -> std::result::Result<Option<Vec<f32>>, ()> {
+    let Ok(raw) = dict.get(key) else {
+        return Ok(None);
+    };
+    let resolved = super::resolved(pdf, raw).map_err(|_| ())?;
+    if matches!(resolved, Object::Null) {
+        return Ok(None);
+    }
+    let arr = resolved.as_array().map_err(|_| ())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr {
+        let v = resolved_float(pdf, elem).ok_or(())?;
         out.push(v);
     }
-    Some(out)
+    Ok(Some(out))
+}
+
+fn valid_bounds_pairs(values: &[f32], pairs: usize) -> bool {
+    values.len() == pairs * 2
+        && values
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| pair[0].is_finite() && pair[1].is_finite() && pair[0] <= pair[1])
+}
+
+fn pairs_array(values: &[f32], comps: usize) -> [[f32; 2]; 4] {
+    let mut out = [[0.0, 1.0]; 4];
+    for c in 0..comps {
+        out[c] = [values[c * 2], values[c * 2 + 1]];
+    }
+    out
+}
+
+fn parse_separation_function(pdf: &Document, func_obj: &Object, alt: BaseSpace) -> ColorSpace {
+    let (func_dict, func_stream) = match func_obj {
+        Object::Dictionary(d) => (d, None),
+        Object::Stream(s) => (&s.dict, Some(s)),
+        _ => return ColorSpace::Unknown,
+    };
+    let comps = alt.components();
+    let fn_type = func_dict
+        .get(b"FunctionType")
+        .ok()
+        .and_then(|v| resolved_i64(pdf, v));
+    match fn_type {
+        Some(2) => {
+            let Some(n) = func_dict
+                .get(b"N")
+                .ok()
+                .and_then(|v| resolved_float(pdf, v))
+            else {
+                return ColorSpace::Unknown;
+            };
+            if !n.is_finite() || n <= 0.0 {
+                return ColorSpace::Unknown;
+            }
+            let domain = match optional_float_array(pdf, func_dict, b"Domain") {
+                Ok(Some(d)) if valid_bounds_pairs(&d, 1) => [d[0], d[1]],
+                Ok(None) => [0.0, 1.0],
+                _ => return ColorSpace::Unknown,
+            };
+            if domain[0] < 0.0 && n.fract() != 0.0 {
+                return ColorSpace::Unknown;
+            }
+            let range = match optional_float_array(pdf, func_dict, b"Range") {
+                Ok(Some(r)) if valid_bounds_pairs(&r, comps) => Some(pairs_array(&r, comps)),
+                Ok(None) => None,
+                _ => return ColorSpace::Unknown,
+            };
+            let mut c0 = [0.0f32; 4];
+            let mut c1 = [1.0f32; 4];
+            match optional_float_array(pdf, func_dict, b"C0") {
+                Ok(Some(arr)) if arr.len() == comps => {
+                    for (slot, v) in c0.iter_mut().take(comps).zip(arr) {
+                        *slot = v;
+                    }
+                }
+                Ok(None) => {}
+                _ => return ColorSpace::Unknown,
+            }
+            match optional_float_array(pdf, func_dict, b"C1") {
+                Ok(Some(arr)) if arr.len() == comps => {
+                    for (slot, v) in c1.iter_mut().take(comps).zip(arr) {
+                        *slot = v;
+                    }
+                }
+                Ok(None) => {}
+                _ => return ColorSpace::Unknown,
+            }
+            ColorSpace::Separation {
+                alt,
+                c0,
+                c1,
+                n,
+                domain,
+                range,
+            }
+        }
+        Some(0) => {
+            let Some(stream) = func_stream else {
+                return ColorSpace::Unknown;
+            };
+            match parse_type0_1d(pdf, stream, alt) {
+                Some(tint) => ColorSpace::SeparationType0(Arc::new(tint)),
+                None => ColorSpace::Unknown,
+            }
+        }
+        Some(4) => {
+            let Some(stream) = func_stream else {
+                return ColorSpace::Unknown;
+            };
+            match parse_type4_1d(pdf, stream, alt) {
+                Some(tint) => ColorSpace::SeparationType4(Arc::new(tint)),
+                None => ColorSpace::Unknown,
+            }
+        }
+        _ => ColorSpace::Unknown,
+    }
+}
+
+/// Parse an ISO 32000-1 FunctionType 0 (1D linear sampled) tint transform for
+/// exact evaluation at any operand tint.
+fn parse_type0_1d(pdf: &Document, stream: &Stream, alt: BaseSpace) -> Option<Type0Tint> {
+    let comps = alt.components();
+    let size_arr = super::resolved(pdf, stream.dict.get(b"Size").ok()?)
+        .ok()?
+        .as_array()
+        .ok()?;
+    if size_arr.len() != 1 {
+        return None;
+    }
+    let size = usize::try_from(resolved_i64(pdf, &size_arr[0])?).ok()?;
+    if !(2..=65536).contains(&size) {
+        return None;
+    }
+    let bps = usize::try_from(resolved_i64(pdf, stream.dict.get(b"BitsPerSample").ok()?)?).ok()?;
+    if !matches!(bps, 1 | 2 | 4 | 8 | 12 | 16) {
+        return None;
+    }
+    if let Ok(raw_order) = stream.dict.get(b"Order") {
+        let resolved = super::resolved(pdf, raw_order).ok()?;
+        if !matches!(resolved, Object::Null) && resolved.as_i64().ok() != Some(1) {
+            return None;
+        }
+    }
+    let range_vec = optional_float_array(pdf, &stream.dict, b"Range").ok()??;
+    if !valid_bounds_pairs(&range_vec, comps) {
+        return None;
+    }
+    let decode_vec = match optional_float_array(pdf, &stream.dict, b"Decode") {
+        Ok(Some(d)) if d.len() == comps * 2 => d,
+        Ok(None) => range_vec.clone(),
+        _ => return None,
+    };
+    let domain_vec = match optional_float_array(pdf, &stream.dict, b"Domain") {
+        Ok(Some(d)) if valid_bounds_pairs(&d, 1) && d[1] > d[0] => d,
+        Ok(None) => vec![0.0, 1.0],
+        _ => return None,
+    };
+    let encode_vec = match optional_float_array(pdf, &stream.dict, b"Encode") {
+        Ok(Some(e)) if e.len() == 2 => e,
+        Ok(None) => vec![0.0, (size - 1) as f32],
+        _ => return None,
+    };
+    let total_bits = size.checked_mul(comps)?.checked_mul(bps)?;
+    if total_bits.div_ceil(8) > MAX_TYPE0_FUNCTION_BYTES {
+        return None;
+    }
+    let bytes = decoded_with_limit(stream, MAX_TYPE0_FUNCTION_BYTES).ok()?;
+    if bytes.len().checked_mul(8)? < total_bits {
+        return None;
+    }
+    Some(Type0Tint {
+        alt,
+        size,
+        bps: bps as u8,
+        domain: [domain_vec[0], domain_vec[1]],
+        encode: [encode_vec[0], encode_vec[1]],
+        decode: pairs_array(&decode_vec, comps),
+        range: pairs_array(&range_vec, comps),
+        bytes,
+    })
+}
+
+/// Parse an ISO 32000-1 FunctionType 4 (PostScript calculator) 1D tint
+/// transform for exact evaluation at any operand tint. Bounded to flat
+/// arithmetic and stack operators (zero loops/recursion).
+fn parse_type4_1d(pdf: &Document, stream: &Stream, alt: BaseSpace) -> Option<Type4Tint> {
+    let comps = alt.components();
+    let domain = match optional_float_array(pdf, &stream.dict, b"Domain") {
+        Ok(Some(d)) if valid_bounds_pairs(&d, 1) => [d[0], d[1]],
+        Ok(None) => [0.0, 1.0],
+        _ => return None,
+    };
+    let range = match optional_float_array(pdf, &stream.dict, b"Range") {
+        Ok(Some(r)) if valid_bounds_pairs(&r, comps) => Some(pairs_array(&r, comps)),
+        Ok(None) => None,
+        _ => return None,
+    };
+    let bytes = decoded_with_limit(stream, MAX_TYPE4_FUNCTION_BYTES).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?.trim();
+    if inner.contains(['{', '}']) {
+        return None;
+    }
+    let mut ops = Vec::new();
+    for tok in inner.split_whitespace() {
+        if ops.len() >= 256 {
+            return None;
+        }
+        if let Ok(v) = tok.parse::<f32>()
+            && v.is_finite()
+        {
+            ops.push(PsOp::Push(v));
+            continue;
+        }
+        let op = match tok {
+            "dup" => PsOp::Dup,
+            "pop" => PsOp::Pop,
+            "exch" => PsOp::Exch,
+            "copy" => PsOp::Copy,
+            "index" => PsOp::Index,
+            "roll" => PsOp::Roll,
+            "add" => PsOp::Add,
+            "sub" => PsOp::Sub,
+            "mul" => PsOp::Mul,
+            "div" => PsOp::Div,
+            "neg" => PsOp::Neg,
+            "abs" => PsOp::Abs,
+            "cvi" => PsOp::Cvi,
+            "cvr" => PsOp::Cvr,
+            _ => return None,
+        };
+        ops.push(op);
+    }
+    if ops.is_empty() {
+        return None;
+    }
+    Some(Type4Tint {
+        alt,
+        domain,
+        range,
+        ops,
+    })
 }
 
 /// Derive per-axis em scaling for a Type 3 font from its `/FontMatrix` and
@@ -582,6 +892,7 @@ impl GraphicsState {
         pdf: &Document,
         resources: &[&Dictionary],
         op: &Operation,
+        cs_cache: &mut ColorSpaceCache,
     ) {
         let last = op.operands.last();
         let number = || {
@@ -640,6 +951,7 @@ impl GraphicsState {
                     "rg" => ColorSpace::Rgb,
                     _ => ColorSpace::Cmyk,
                 };
+                self.fill_paint_unknown = false;
                 (self.white_fill, self.fill) = self.fill_space.paint(&op.operands);
             }
             "G" | "RG" | "K" => {
@@ -648,31 +960,44 @@ impl GraphicsState {
                     "RG" => ColorSpace::Rgb,
                     _ => ColorSpace::Cmyk,
                 };
+                self.stroke_paint_unknown = false;
                 self.white_stroke = self.stroke_space.paint(&op.operands).0;
             }
             "cs" | "CS" => {
                 let space = last
                     .and_then(|v| v.as_name().ok())
-                    .map(|name| ColorSpace::named(pdf, resources, name))
+                    .map(|name| ColorSpace::named_cached(pdf, resources, name, cs_cache))
                     .unwrap_or(ColorSpace::Unknown);
                 if op.operator == "cs" {
-                    self.fill = match space {
+                    self.fill = match &space {
                         ColorSpace::Gray
                         | ColorSpace::Rgb
                         | ColorSpace::Cmyk
                         | ColorSpace::Separation { .. }
-                        | ColorSpace::SeparationTable { .. } => Some([0; 3]),
+                        | ColorSpace::SeparationType0(_)
+                        | ColorSpace::SeparationType4(_) => Some([0; 3]),
                         ColorSpace::Unknown => None,
                     };
                     self.fill_space = space;
                     self.white_fill = false;
+                    self.fill_paint_unknown = false;
                 } else {
                     self.stroke_space = space;
                     self.white_stroke = false;
+                    self.stroke_paint_unknown = false;
                 }
             }
-            "sc" | "scn" => (self.white_fill, self.fill) = self.fill_space.paint(&op.operands),
-            "SC" | "SCN" => self.white_stroke = self.stroke_space.paint(&op.operands).0,
+            "sc" | "scn" => {
+                let (white, fill, runtime_unknown) = self.fill_space.paint_checked(&op.operands);
+                self.white_fill = white;
+                self.fill = fill;
+                self.fill_paint_unknown = runtime_unknown;
+            }
+            "SC" | "SCN" => {
+                let (white, _, runtime_unknown) = self.stroke_space.paint_checked(&op.operands);
+                self.white_stroke = white;
+                self.stroke_paint_unknown = runtime_unknown;
+            }
             "gs" => {
                 let state = last
                     .and_then(|v| v.as_name().ok())
@@ -736,7 +1061,7 @@ impl GraphicsState {
         }
     }
 
-    pub(super) fn unknown(self) -> Option<&'static str> {
+    pub(super) fn unknown(&self) -> Option<&'static str> {
         if matches!(self.render_mode, 3 | 7)
             || self.suspicious() == Some("transparent text graphics state")
         {
@@ -744,9 +1069,9 @@ impl GraphicsState {
         } else if self.unknown_compositing {
             Some("soft masks, blending or an unresolved graphics state")
         } else if (matches!(self.render_mode, 0 | 2 | 4 | 6)
-            && self.fill_space == ColorSpace::Unknown)
+            && (self.fill_space == ColorSpace::Unknown || self.fill_paint_unknown))
             || (matches!(self.render_mode, 1 | 2 | 5 | 6)
-                && self.stroke_space == ColorSpace::Unknown)
+                && (self.stroke_space == ColorSpace::Unknown || self.stroke_paint_unknown))
         {
             Some("text paint in an unsupported color space")
         } else {
@@ -927,12 +1252,7 @@ pub(super) fn apply(
                         // use the original bounded walk rather than assuming white paper.
                         let painted = painted.unwrap_or_else(|| {
                             kinds.contains(&"white text")
-                                && Background {
-                                    pdf: source,
-                                    bytes: 0,
-                                    streams: 0,
-                                }
-                                .content(
+                                && Background::new(source, 0, 0).content(
                                     content.streams.bytes(),
                                     &[&resources],
                                     &mut BTreeSet::new(),
@@ -2353,20 +2673,32 @@ pub(super) fn normalize_inherited_resources(
 fn has_background(pdf: &Document, resources: &Dictionary, page: &super::PageContent) -> bool {
     // Page inspection has already checked the root stream and operation
     // bounds. Charge those bytes before resolving any nested forms.
-    Background {
-        pdf,
-        bytes: page.streams.bytes().len(),
-        streams: 1,
-    }
-    .painted(&page.operations, &[resources], &mut BTreeSet::new(), 0)
+    Background::new(pdf, page.streams.bytes().len(), 1).painted(
+        &page.operations,
+        &[resources],
+        &mut BTreeSet::new(),
+        0,
+    )
 }
 
 struct Background<'a> {
     pdf: &'a Document,
     bytes: usize,
     streams: usize,
+    form_cache: HashMap<ObjectId, Option<(usize, Arc<Content>)>>,
+    form_cache_bytes: usize,
 }
-impl Background<'_> {
+impl<'a> Background<'a> {
+    fn new(pdf: &'a Document, bytes: usize, streams: usize) -> Self {
+        Self {
+            pdf,
+            bytes,
+            streams,
+            form_cache: HashMap::new(),
+            form_cache_bytes: 0,
+        }
+    }
+
     fn content(
         &mut self,
         bytes: &[u8],
@@ -2446,9 +2778,45 @@ impl Background<'_> {
             } else {
                 resources
             };
-            let painted = match decoded(stream) {
-                Ok(bytes) => self.content(&bytes, form_resources, seen, depth + 1),
-                Err(_) => true,
+            let remaining = MAX_STREAM_BYTES.saturating_sub(self.bytes);
+            if depth + 1 > 32 || self.streams >= 256 || remaining == 0 {
+                seen.remove(&id);
+                return true;
+            }
+            let cached = if let Some(entry) = self.form_cache.get(&id) {
+                entry.clone()
+            } else {
+                let entry = decoded_with_limit(stream, remaining)
+                    .ok()
+                    .and_then(|bytes| {
+                        let len = bytes.len();
+                        let parsed = Content::decode(&bytes).ok()?;
+                        (parsed.operations.len() <= MAX_CONTENT_OPERATIONS)
+                            .then_some((len, Arc::new(parsed)))
+                    });
+                if self.form_cache.len() < 256 {
+                    match &entry {
+                        Some((len, _))
+                            if self.form_cache_bytes.saturating_add(*len) <= MAX_STREAM_BYTES =>
+                        {
+                            self.form_cache_bytes += *len;
+                            self.form_cache.insert(id, entry.clone());
+                        }
+                        None => {
+                            self.form_cache.insert(id, None);
+                        }
+                        _ => {}
+                    }
+                }
+                entry
+            };
+            let painted = match cached {
+                Some((len, form_content)) if len <= MAX_STREAM_BYTES.saturating_sub(self.bytes) => {
+                    self.streams += 1;
+                    self.bytes += len;
+                    self.painted(&form_content, form_resources, seen, depth + 1)
+                }
+                _ => true,
             };
             seen.remove(&id);
             if painted {
@@ -2494,6 +2862,9 @@ struct Rewriter<'a> {
     form_labels: Vec<usize>,
     white_leaders: BTreeMap<usize, usize>,
     white_whitespace_only: BTreeSet<usize>,
+    cs_cache: ColorSpaceCache,
+    form_cache: HashMap<ObjectId, std::result::Result<(usize, Arc<Content>), &'static str>>,
+    form_cache_bytes: usize,
 }
 
 impl<'a> Rewriter<'a> {
@@ -2529,6 +2900,9 @@ impl<'a> Rewriter<'a> {
             form_labels: Vec::new(),
             white_leaders: BTreeMap::new(),
             white_whitespace_only: BTreeSet::new(),
+            cs_cache: ColorSpaceCache::default(),
+            form_cache: HashMap::new(),
+            form_cache_bytes: 0,
         }
     }
 
@@ -2537,7 +2911,7 @@ impl<'a> Rewriter<'a> {
         bytes: &[u8],
         inspected: Option<Content>,
         resources: &mut Dictionary,
-        mut state: GraphicsState,
+        state: GraphicsState,
         seen: &mut BTreeSet<ObjectId>,
         depth: usize,
     ) -> std::result::Result<(Content, bool), &'static str> {
@@ -2548,13 +2922,32 @@ impl<'a> Rewriter<'a> {
         {
             return Err("operator filtering exceeded its stream, nesting or byte budget");
         }
-        self.streams += 1;
-        self.bytes += bytes.len();
-        *self.global_bytes += bytes.len();
         let content = match inspected {
             Some(content) => content,
             None => Content::decode(bytes).map_err(|_| "content operators could not be decoded")?,
         };
+        self.content_decoded(bytes.len(), content, resources, state, seen, depth)
+    }
+
+    fn content_decoded(
+        &mut self,
+        byte_len: usize,
+        content: Content,
+        resources: &mut Dictionary,
+        mut state: GraphicsState,
+        seen: &mut BTreeSet<ObjectId>,
+        depth: usize,
+    ) -> std::result::Result<(Content, bool), &'static str> {
+        if depth > 32
+            || self.streams >= 256
+            || byte_len > MAX_STREAM_BYTES.saturating_sub(self.bytes)
+            || byte_len > MAX_REWRITE_BYTES.saturating_sub(*self.global_bytes)
+        {
+            return Err("operator filtering exceeded its stream, nesting or byte budget");
+        }
+        self.streams += 1;
+        self.bytes += byte_len;
+        *self.global_bytes += byte_len;
         if content.operations.len() > MAX_CONTENT_OPERATIONS {
             return Err("operator filtering exceeded its operation budget");
         }
@@ -2580,7 +2973,7 @@ impl<'a> Rewriter<'a> {
                     if states.len() >= 1024 {
                         return Err("graphics-state nesting exceeded its limit");
                     }
-                    states.push(state);
+                    states.push(state.clone());
                 }
                 "Q" => {
                     if let Some(saved) = states.pop() {
@@ -2784,7 +3177,7 @@ impl<'a> Rewriter<'a> {
                         } else {
                             resources.clone()
                         };
-                        let mut inherited = state;
+                        let mut inherited = state.clone();
                         if let Some(scale) = stream
                             .dict
                             .get(b"Matrix")
@@ -2794,10 +3187,63 @@ impl<'a> Rewriter<'a> {
                         {
                             inherited.ctm_scale *= scale;
                         }
-                        let bytes = decoded(stream).map_err(|_| "a Form could not be decoded")?;
-                        let (content, form_changed) = self.content(
-                            &bytes,
-                            None,
+                        let remaining = MAX_STREAM_BYTES
+                            .saturating_sub(self.bytes)
+                            .min(MAX_REWRITE_BYTES.saturating_sub(*self.global_bytes));
+                        if depth + 1 > 32 || self.streams >= 256 || remaining == 0 {
+                            seen.remove(&id);
+                            return Err(
+                                "operator filtering exceeded its stream, nesting or byte budget",
+                            );
+                        }
+                        let cached = if let Some(entry) = self.form_cache.get(&id) {
+                            entry.clone()
+                        } else {
+                            let entry = match decoded_with_limit(stream, remaining) {
+                                Ok(bytes) => {
+                                    let len = bytes.len();
+                                    match Content::decode(&bytes) {
+                                        Ok(parsed)
+                                            if parsed.operations.len()
+                                                <= MAX_CONTENT_OPERATIONS =>
+                                        {
+                                            Ok((len, Arc::new(parsed)))
+                                        }
+                                        Ok(_) => {
+                                            Err("operator filtering exceeded its operation budget")
+                                        }
+                                        Err(_) => Err("content operators could not be decoded"),
+                                    }
+                                }
+                                Err(_) => Err("a Form could not be decoded"),
+                            };
+                            if self.form_cache.len() < 256 {
+                                match &entry {
+                                    Ok((len, _))
+                                        if self.form_cache_bytes.saturating_add(*len)
+                                            <= MAX_STREAM_BYTES =>
+                                    {
+                                        self.form_cache_bytes += *len;
+                                        self.form_cache.insert(id, entry.clone());
+                                    }
+                                    Err(_) => {
+                                        self.form_cache.insert(id, entry.clone());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            entry
+                        };
+                        let (form_len, form_content) = match cached {
+                            Ok(v) => v,
+                            Err(err) => {
+                                seen.remove(&id);
+                                return Err(err);
+                            }
+                        };
+                        let (content, form_changed) = self.content_decoded(
+                            form_len,
+                            (*form_content).clone(),
                             &mut form_resources,
                             inherited,
                             seen,
@@ -2841,7 +3287,7 @@ impl<'a> Rewriter<'a> {
                     }
                 }
                 _ => {
-                    state.apply_paint(self.source, &[resources], &op);
+                    state.apply_paint(self.source, &[resources], &op, &mut self.cs_cache);
                     if op.operator == "BT" {
                         tlm = contrast::IDENTITY;
                     } else if op.operator == "Tm" {

@@ -896,3 +896,249 @@ fn gate_office_interleaved_abba_linear_scaling() {
         deadline,
     );
 }
+
+fn build_svg_epub(svg_chapters: &[(&str, &str)]) -> Vec<u8> {
+    let mut items = String::new();
+    let mut refs = String::new();
+    for (idx, (href, _)) in svg_chapters.iter().enumerate() {
+        items.push_str(&format!(
+            r#"<item id="s{idx}" href="{href}" media-type="image/svg+xml"/>"#
+        ));
+        refs.push_str(&format!(r#"<itemref idref="s{idx}"/>"#));
+    }
+    let container = concat!(
+        r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">"#,
+        r#"<rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+    );
+    let opf = format!(
+        r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata/><manifest>{items}</manifest><spine>{refs}</spine></package>"#
+    );
+    let mut parts: Vec<(String, Vec<u8>)> = vec![
+        (
+            "META-INF/container.xml".into(),
+            container.as_bytes().to_vec(),
+        ),
+        ("EPUB/package.opf".into(), opf.into_bytes()),
+    ];
+    for (href, body) in svg_chapters {
+        parts.push((format!("EPUB/{href}"), body.as_bytes().to_vec()));
+    }
+    let refs_slice: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    zip_archive(&refs_slice)
+}
+
+#[test]
+fn gate_epub_svg_link_budget_tspan_whitespace_and_title_vector_fallback() {
+    // P0-3: large SVG <a> target wrapping thousands of <text> nodes stays
+    // bounded in output size while preserving all text nodes.
+    let long_url = format!("https://example.test/{}", "z".repeat(65_500));
+    let mut bounded_svg =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="{long_url}">"#);
+    for i in 0..2_048 {
+        bounded_svg.push_str(&format!("<text>tok{i}</text>"));
+    }
+    bounded_svg.push_str("</a></svg>");
+
+    // P2-2: <tspan> without positioning attributes joins words cleanly (`H2O`),
+    // while positioned <tspan> inserts word separation; metadata-only <title>
+    // on a pure-vector SVG chapter still preserves the SVG asset fallback.
+    let tspan_svg = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg">"#,
+        r#"<text>H<tspan>2</tspan>O</text>"#,
+        r#"<text><tspan x="0" y="10">Alpha</tspan><tspan x="0" y="25">Beta</tspan></text>"#,
+        r#"</svg>"#,
+    );
+    let vector_titled_svg = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">"#,
+        r#"<title>Campus Map</title><path d="M0 0 L100 100"/>"#,
+        r#"</svg>"#,
+    );
+
+    let epub = build_svg_epub(&[
+        ("links.svg", &bounded_svg),
+        ("formula.svg", tspan_svg),
+        ("map.svg", vector_titled_svg),
+    ]);
+    let doc = extract_synthetic("svg_spine_gate.epub", &epub);
+
+    assert!(
+        doc.markdown.len() < 4 * 1024 * 1024,
+        "SVG link amplification was not capped: {} bytes",
+        doc.markdown.len()
+    );
+    assert!(doc.markdown.contains("tok0") && doc.markdown.contains("tok2047"));
+    assert!(doc.markdown.contains("H2O"), "{}", doc.markdown);
+    assert!(!doc.markdown.contains("H 2O"), "{}", doc.markdown);
+    assert!(doc.markdown.contains("Alpha Beta"), "{}", doc.markdown);
+    assert!(
+        doc.assets.iter().any(|a| a.name.ends_with(".svg")),
+        "metadata-only <title> must not suppress SVG asset fallback: {:?}",
+        doc.assets.iter().map(|a| &a.name).collect::<Vec<_>>()
+    );
+    assert!(doc.markdown.contains("Campus Map"), "{}", doc.markdown);
+}
+
+#[test]
+fn gate_docx_numbering_shared_abstract_and_linear_num_style_link() {
+    // P0-4 + P1-6: thousands of w:num instances referencing a 64 KiB pStyle
+    // abstract plus a 1,000-hop numStyleLink chain must parse fast and cleanly.
+    let huge_style = "P".repeat(65_536);
+    let mut numbering = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:numbering xmlns:w="{W_NS}">"#,
+            r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">"#,
+            r#"<w:start w:val="1"/><w:numFmt w:val="decimal"/>"#,
+            r#"<w:pStyle w:val="{huge_style}"/><w:lvlText w:val="%1."/>"#,
+            r#"</w:lvl></w:abstractNum>"#,
+        ),
+        W_NS = W_NS,
+        huge_style = huge_style,
+    );
+    let mut styles =
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="{W_NS}">"#);
+    for id in 1..=2_000u32 {
+        numbering.push_str(&format!(
+            r#"<w:num w:numId="{id}"><w:abstractNumId w:val="0"/></w:num>"#
+        ));
+    }
+    const CHAIN_BASE: u32 = 10_000;
+    const CHAIN_LEN: u32 = 1_000;
+    for offset in 0..CHAIN_LEN {
+        let abs_id = CHAIN_BASE + offset;
+        let num_id = CHAIN_BASE + offset;
+        if offset + 1 < CHAIN_LEN {
+            let next_style = format!("ChainStyle{}", offset + 1);
+            numbering.push_str(&format!(
+                r#"<w:abstractNum w:abstractNumId="{abs_id}"><w:numStyleLink w:val="{next_style}"/></w:abstractNum>"#
+            ));
+            styles.push_str(&format!(
+                r#"<w:style w:type="numbering" w:styleId="{next_style}"><w:pPr><w:numPr><w:numId w:val="{}"/></w:numPr></w:pPr></w:style>"#,
+                CHAIN_BASE + offset + 1
+            ));
+        } else {
+            numbering.push_str(&format!(
+                r#"<w:abstractNum w:abstractNumId="{abs_id}"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#
+            ));
+        }
+        numbering.push_str(&format!(
+            r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abs_id}"/></w:num>"#
+        ));
+    }
+    numbering.push_str("</w:numbering>");
+    styles.push_str("</w:styles>");
+
+    let document = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W_NS}"><w:body>"#,
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{CHAIN_BASE}"/></w:numPr></w:pPr>"#,
+            r#"<w:r><w:t>Resolved chain item</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        ),
+        W_NS = W_NS,
+        CHAIN_BASE = CHAIN_BASE,
+    );
+    let bytes = zip_archive(&[
+        ("word/document.xml", document.as_bytes()),
+        ("word/styles.xml", styles.as_bytes()),
+        ("word/numbering.xml", numbering.as_bytes()),
+    ]);
+    let doc = extract_synthetic("numbering_hardening.docx", &bytes);
+    assert!(
+        doc.markdown.contains("1. Resolved chain item"),
+        "{}",
+        doc.markdown
+    );
+}
+
+#[test]
+fn gate_xlsx_very_hidden_vendor_prefix_requires_cache_content_verification() {
+    // P2-1: a veryHidden sheet with a broad vendor prefix (`__BloombergRevenue`)
+    // containing curated financial data must survive, while verified cache
+    // sheets (`__FDSCACHE__`, `__BloombergCache1`) are filtered with warning.
+    let workbook = format!(
+        concat!(
+            r#"<workbook xmlns="{S_NS}" xmlns:r="{R_NS}"><sheets>"#,
+            r#"<sheet name="__BloombergRevenue" sheetId="1" state="veryHidden" r:id="rId1"/>"#,
+            r#"<sheet name="__BloombergCache1" sheetId="2" state="veryHidden" r:id="rId2"/>"#,
+            r#"<sheet name="__FDSCACHE__" sheetId="3" state="veryHidden" r:id="rId3"/>"#,
+            r#"<sheet name="Overview" sheetId="4" r:id="rId4"/>"#,
+            r#"</sheets></workbook>"#,
+        ),
+        S_NS = S_NS,
+        R_NS = R_NS,
+    );
+    let wb_rels = format!(
+        concat!(
+            r#"<Relationships xmlns="{PKG_RELS_NS}">"#,
+            r#"<Relationship Id="rId1" Type="{R_NS}/worksheet" Target="worksheets/sheet1.xml"/>"#,
+            r#"<Relationship Id="rId2" Type="{R_NS}/worksheet" Target="worksheets/sheet2.xml"/>"#,
+            r#"<Relationship Id="rId3" Type="{R_NS}/worksheet" Target="worksheets/sheet3.xml"/>"#,
+            r#"<Relationship Id="rId4" Type="{R_NS}/worksheet" Target="worksheets/sheet4.xml"/>"#,
+            r#"</Relationships>"#,
+        ),
+        PKG_RELS_NS = PKG_RELS_NS,
+        R_NS = R_NS,
+    );
+    let sheet1 = format!(
+        r#"<worksheet xmlns="{S_NS}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Quarter</t></is></c><c r="B1" t="inlineStr"><is><t>Revenue</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Q4</t></is></c><c r="B2"><v>42000</v></c></row></sheetData></worksheet>"#
+    );
+    let sheet2 = format!(
+        r#"<worksheet xmlns="{S_NS}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>&lt;?xml version="1.0"?&gt;&lt;bbgCache/&gt;</t></is></c></row></sheetData></worksheet>"#
+    );
+    let sheet3 = format!(
+        r#"<worksheet xmlns="{S_NS}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>This sheet contains FactSet XML data for use with this workbook's =FDS codes.</t></is></c></row></sheetData></worksheet>"#
+    );
+    let sheet4 = format!(
+        r#"<worksheet xmlns="{S_NS}"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Status</t></is></c><c r="B1" t="inlineStr"><is><t>Active</t></is></c></row></sheetData></worksheet>"#
+    );
+    let bytes = zip_archive(&[
+        ("xl/workbook.xml", workbook.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ("xl/worksheets/sheet2.xml", sheet2.as_bytes()),
+        ("xl/worksheets/sheet3.xml", sheet3.as_bytes()),
+        ("xl/worksheets/sheet4.xml", sheet4.as_bytes()),
+    ]);
+    let doc = extract_synthetic("very_hidden_vendor_prefix.xlsx", &bytes);
+    assert!(
+        doc.markdown.contains("__BloombergRevenue (hidden sheet)")
+            && doc.markdown.contains("42000"),
+        "{}",
+        doc.markdown
+    );
+    assert!(
+        !doc.markdown.contains("__BloombergCache1"),
+        "{}",
+        doc.markdown
+    );
+    assert!(!doc.markdown.contains("__FDSCACHE__"), "{}", doc.markdown);
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("__BloombergCache1") && w.contains("__FDSCACHE__")),
+        "{:?}",
+        doc.warnings
+    );
+}
+
+#[test]
+fn gate_rtf_info_dbcs_ascii_trail_bytes_decode_losslessly() {
+    // F14: CP932/CP936/CP949/CP950 metadata containing DBCS characters with
+    // ASCII trail bytes (`\'82l` = Ｍ, `\'93\'fa\'96\{` = 日本, `\'b3\\` = 許)
+    // must decode without splitting into mojibake.
+    let cp932 = br"{\rtf1\ansi\ansicpg932{\info{\title \'82l\'83\\\'93\'fa\'96\{}{\author \'82lAuthor}}{\pard Body.\par}}";
+    let doc = extract_synthetic("cp932_info.rtf", cp932);
+    assert_eq!(doc.metadata["title"], "Ｍソ日本");
+    assert_eq!(
+        doc.metadata["document_meta"]["authors"],
+        json!(["ＭAuthor"])
+    );
+
+    let cp950 = br"{\rtf1\ansi\ansicpg950{\info{\title \'b3\\\'a5\\\'bb\\}{\author \'b3\\}}{\pard Body.\par}}";
+    let doc_big5 = extract_synthetic("cp950_info.rtf", cp950);
+    assert_eq!(doc_big5.metadata["title"], "許功蓋");
+    assert_eq!(doc_big5.metadata["document_meta"]["authors"], json!(["許"]));
+}

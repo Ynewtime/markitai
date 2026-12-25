@@ -637,45 +637,90 @@ impl<'a> Page<'a> {
     pub(super) fn horizontal_rules_skewed(&self, body: f32, slope: f32) -> Vec<[f32; 4]> {
         let thick = ((0.15 * body) as u32).max(3) + 1;
         let long = ((3.0 * body) as u32).max(self.width / 16);
-        if slope.abs() < 0.005 {
+        if !slope.is_finite() || slope.abs() < 0.005 {
             return self
                 .rules(true, long, thick)
                 .into_iter()
                 .map(|r| r.map(|v| v as f32))
                 .collect();
         }
+        if slope.abs() > 0.5 || long > self.width {
+            return Vec::new();
+        }
         let w = self.width as usize;
+        let w_i32 = self.width as i32;
         let h = self.height as i32;
+        // Any skewed scanline intersects `[0, h)` across at most
+        // `ceil(h / |slope|) + 2` columns; if that cannot hold a run of length
+        // `long`, no skewed horizontal rules can exist.
+        let abs_slope = f64::from(slope.abs());
+        if long > 0 && (f64::from(self.height) / abs_slope).ceil() + 2.0 < f64::from(long) {
+            return Vec::new();
+        }
         let cx = self.width as f32 / 2.0;
-        let pad = (slope.abs() * cx).ceil() as i32;
+        let cx64 = f64::from(cx);
+        let slope64 = f64::from(slope);
+        let dy_at = |x: i32| -> i32 { (slope * (x as f32 - cx)).round() as i32 };
+        let dy_first = dy_at(0);
+        let dy_last = dy_at(w_i32 - 1);
+        let (dy_min, dy_max) = (dy_first.min(dy_last), dy_first.max(dy_last));
+        let y0_start = -dy_max;
+        let y0_end = h - dy_min;
         let mut open: Vec<[i32; 4]> = Vec::new();
         let mut done: Vec<[i32; 4]> = Vec::new();
         let mut runs: Vec<[i32; 2]> = Vec::new();
         let mut next: Vec<[i32; 4]> = Vec::new();
-        let mut row_buf = vec![0u8; w];
-        let x_offsets: Vec<i32> = (0..self.width)
-            .map(|x| (slope * (x as f32 - cx)).round() as i32)
-            .collect();
-        for y0 in -pad..(h + pad) {
-            for (x, (&dy, slot)) in x_offsets.iter().zip(row_buf.iter_mut()).enumerate() {
-                let y = y0 + dy;
-                *slot = if (0..h).contains(&y) {
-                    self.levels[y as usize * w + x]
-                } else {
-                    0
-                };
+        for y0 in y0_start..y0_end {
+            // Analytically compute the exact monotonic in-bounds x interval
+            // `[x_lo, x_hi)` where `0 <= y0 + dy_at(x) < h` so each image pixel
+            // is visited at most once across the entire deskew scan.
+            let min_dy = f64::from(-y0) - 0.5;
+            let max_dy = f64::from(h - 1 - y0) + 0.5;
+            let (x_start_f, x_end_f) = if slope > 0.0 {
+                (
+                    (cx64 + min_dy / slope64).floor(),
+                    (cx64 + max_dy / slope64).ceil() + 1.0,
+                )
+            } else {
+                (
+                    (cx64 + max_dy / slope64).floor(),
+                    (cx64 + min_dy / slope64).ceil() + 1.0,
+                )
+            };
+            let mut x_lo = (x_start_f.clamp(0.0, f64::from(w_i32)) as i32).clamp(0, w_i32);
+            let mut x_hi = (x_end_f.clamp(0.0, f64::from(w_i32)) as i32).clamp(x_lo, w_i32);
+            let in_bounds = |x: i32| (0..h).contains(&(y0 + dy_at(x)));
+            while x_lo > 0 && in_bounds(x_lo - 1) {
+                x_lo -= 1;
+            }
+            while x_lo < x_hi && !in_bounds(x_lo) {
+                x_lo += 1;
+            }
+            while x_hi < w_i32 && in_bounds(x_hi) {
+                x_hi += 1;
+            }
+            while x_hi > x_lo && !in_bounds(x_hi - 1) {
+                x_hi -= 1;
+            }
+            if (x_hi - x_lo) < long as i32 {
+                if !open.is_empty() {
+                    done.append(&mut open);
+                }
+                continue;
             }
             runs.clear();
             let (mut start, mut last) = (None::<i32>, 0i32);
-            for (idx, &v) in row_buf.iter().enumerate() {
-                let at = idx as i32;
+            for x in x_lo..x_hi {
+                let y = y0 + dy_at(x);
+                debug_assert!((0..h).contains(&y));
+                let v = self.levels[y as usize * w + x as usize];
                 if v != 0 {
                     if start.is_none() {
-                        start = Some(at);
+                        start = Some(x);
                     }
-                    last = at;
+                    last = x;
                 } else if let Some(s) = start
-                    && at - last > 2
+                    && x - last > 2
                 {
                     if (last + 1 - s) as u32 >= long {
                         runs.push([s, last + 1]);
@@ -720,16 +765,30 @@ impl<'a> Page<'a> {
     /// so `pictures()` never mistakes their borders/header tint and short
     /// numeric columns for a figure crop. Handles slightly skewed scans using
     /// `slope = dy / dx`.
+    #[cfg(test)]
     pub(super) fn horizontal_table_boxes(
         &self,
         lines: &[Line],
         body: f32,
         slope: f32,
     ) -> Vec<[f32; 4]> {
-        let mut across = self.horizontal_rules_skewed(body, slope);
+        let across = self.horizontal_rules_skewed(body, slope);
+        self.horizontal_table_boxes_with_rules(lines, &across, body, slope)
+    }
+
+    /// Same as [`Self::horizontal_table_boxes`], reusing already-detected
+    /// skewed horizontal rules instead of scanning the page twice.
+    pub(super) fn horizontal_table_boxes_with_rules(
+        &self,
+        lines: &[Line],
+        across: &[[f32; 4]],
+        body: f32,
+        slope: f32,
+    ) -> Vec<[f32; 4]> {
         if across.len() < 2 {
             return Vec::new();
         }
+        let mut across = across.to_vec();
         crate::sort::by(&mut across, |a, b| a[1].total_cmp(&b[1]));
         let cx = self.width as f32 / 2.0;
         let deskew = |[l, t, r, b]: [f32; 4]| -> [f32; 4] {
@@ -1294,6 +1353,142 @@ pub(super) mod tests {
         assert!(
             page.grids(28.0).is_empty(),
             "short vertical ticks must not create bogus column dividers"
+        );
+    }
+
+    #[test]
+    fn skewed_horizontal_rules_match_full_scan_for_positive_and_negative_slopes() {
+        fn brute_force(page: &Page<'_>, body: f32, slope: f32) -> Vec<[f32; 4]> {
+            let thick = ((0.15 * body) as u32).max(3) + 1;
+            let long = ((3.0 * body) as u32).max(page.width / 16);
+            let w = page.width as usize;
+            let h = page.height as i32;
+            let cx = page.width as f32 / 2.0;
+            let pad = (slope.abs() * cx).ceil() as i32;
+            let mut open: Vec<[i32; 4]> = Vec::new();
+            let mut done: Vec<[i32; 4]> = Vec::new();
+            let mut runs: Vec<[i32; 2]> = Vec::new();
+            let mut next: Vec<[i32; 4]> = Vec::new();
+            let mut row_buf = vec![0u8; w];
+            let x_offsets: Vec<i32> = (0..page.width)
+                .map(|x| (slope * (x as f32 - cx)).round() as i32)
+                .collect();
+            for y0 in -pad..(h + pad) {
+                for (x, (&dy, slot)) in x_offsets.iter().zip(row_buf.iter_mut()).enumerate() {
+                    let y = y0 + dy;
+                    *slot = if (0..h).contains(&y) {
+                        page.levels[y as usize * w + x]
+                    } else {
+                        0
+                    };
+                }
+                runs.clear();
+                let (mut start, mut last) = (None::<i32>, 0i32);
+                for (idx, &v) in row_buf.iter().enumerate() {
+                    let at = idx as i32;
+                    if v != 0 {
+                        if start.is_none() {
+                            start = Some(at);
+                        }
+                        last = at;
+                    } else if let Some(s) = start
+                        && at - last > 2
+                    {
+                        if (last + 1 - s) as u32 >= long {
+                            runs.push([s, last + 1]);
+                        }
+                        start = None;
+                    }
+                }
+                if let Some(s) = start
+                    && (last + 1 - s) as u32 >= long
+                {
+                    runs.push([s, last + 1]);
+                }
+                next.clear();
+                for &run in &runs {
+                    match open
+                        .iter()
+                        .position(|rule| rule[3] + 1 == y0 && run[0] < rule[1] && rule[0] < run[1])
+                    {
+                        Some(index) => {
+                            let mut rule = open.swap_remove(index);
+                            rule = [rule[0].min(run[0]), rule[1].max(run[1]), rule[2], y0];
+                            next.push(rule);
+                        }
+                        None => next.push([run[0], run[1], y0, y0]),
+                    }
+                }
+                done.append(&mut open);
+                std::mem::swap(&mut open, &mut next);
+                if done.len() + open.len() > 4096 {
+                    break;
+                }
+            }
+            done.append(&mut open);
+            done.into_iter()
+                .filter(|rule| (rule[3] - rule[2]) < thick as i32)
+                .map(|[s, e, first, last]| [s as f32, first as f32, e as f32, (last + 1) as f32])
+                .collect()
+        }
+
+        for slope in [-0.08_f32, -0.035, -0.008, 0.008, 0.035, 0.08] {
+            let (w, h) = (640u32, 240u32);
+            let cx = w as f32 / 2.0;
+            let mut image = paper(w, h);
+            // Draw three skewed rules, including one clipping near top/bottom edges.
+            for y_mid in [22i32, 110, 215] {
+                for x in 15..(w - 15) {
+                    let y = y_mid + (slope * (x as f32 - cx)).round() as i32;
+                    for dy in 0..2 {
+                        if (0..h as i32).contains(&(y + dy)) {
+                            image.put_pixel(x, (y + dy) as u32, Rgb([40; 3]));
+                        }
+                    }
+                }
+            }
+            let page = Page::new(&image).unwrap();
+            let actual = page.horizontal_rules_skewed(20.0, slope);
+            let expected = brute_force(&page, 20.0, slope);
+            assert_eq!(actual, expected, "slope={slope}");
+            assert!(!actual.is_empty(), "slope={slope} should detect rules");
+        }
+    }
+
+    #[test]
+    fn skewed_horizontal_rules_on_wide_strip_is_not_quadratic() {
+        // Reproduces P1-8: wide low-height page with maximum skew slope 0.08
+        // previously iterated `(150 + 2*8000) * 200_000 = 3.23B` positions.
+        let image = paper(64_000, 120);
+        let page = Page::new(&image).unwrap();
+        let start = std::time::Instant::now();
+        assert!(page.horizontal_rules_skewed(20.0, 0.08).is_empty());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "skewed rule scan took {:?}",
+            start.elapsed()
+        );
+        // Also exercise a slope where skewed scanlines DO exceed `long` in-bounds.
+        let mut wide = paper(16_000, 160);
+        let cx = 8_000.0_f32;
+        let slope = 0.015_f32;
+        for x in 4_000..12_000u32 {
+            let y = 80 + (slope * (x as f32 - cx)).round() as i32;
+            if (0..160).contains(&y) {
+                wide.put_pixel(x, y as u32, Rgb([20; 3]));
+                if y + 1 < 160 {
+                    wide.put_pixel(x, (y + 1) as u32, Rgb([20; 3]));
+                }
+            }
+        }
+        let wide_page = Page::new(&wide).unwrap();
+        let start = std::time::Instant::now();
+        let found = wide_page.horizontal_rules_skewed(20.0, slope);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "in-bounds skewed scan took {:?}",
+            start.elapsed()
         );
     }
 }

@@ -5,6 +5,8 @@ use crate::{Document, Error, Result};
 use std::collections::HashMap;
 
 const MAX_DEPTH: usize = 64;
+const MAX_TABLE_CELLS: usize = 100_000;
+const MAX_TABLE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn extract(source: &str, extension: &str) -> Result<Document> {
     let normalized;
@@ -186,33 +188,97 @@ fn slug(text: &str) -> String {
         .join("-")
 }
 
-fn table(rows: &[Vec<String>], header: bool) -> String {
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if columns == 0 {
-        return String::new();
-    }
-    let row = |cells: &[String]| {
-        format!(
-            "| {} |",
-            (0..columns)
-                .map(|i| cells
-                    .get(i)
-                    .map(|s| super::text::cell_lines(s).replace('|', "\\|"))
-                    .unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        )
+fn table_within_limits(rows: &[Vec<String>], cols: usize, header_rows: usize, html: bool) -> bool {
+    let Some(area) = rows.len().checked_mul(cols) else {
+        return false;
     };
-    let mut out = vec![
-        if header { row(&rows[0]) } else { row(&[]) },
-        format!("| {} |", vec!["---"; columns].join(" | ")),
-    ];
-    out.extend(
-        rows.iter()
-            .skip(usize::from(header))
-            .map(|cells| row(cells)),
-    );
-    out.join("\n")
+    if area == 0 {
+        return true;
+    }
+    if area > MAX_TABLE_CELLS {
+        return false;
+    }
+    let mut content_bytes = 0usize;
+    for row in rows {
+        for cell in row {
+            let extra = if html {
+                cell.bytes()
+                    .filter(|&b| matches!(b, b'&' | b'<' | b'>' | b'\n'))
+                    .count()
+                    * 4
+            } else {
+                cell.bytes().filter(|&b| b == b'|').count()
+                    + cell.bytes().filter(|&b| b == b'\n').count() * 4
+            };
+            let Some(next) = content_bytes
+                .checked_add(cell.len())
+                .and_then(|n| n.checked_add(extra))
+            else {
+                return false;
+            };
+            if next > MAX_TABLE_BYTES {
+                return false;
+            }
+            content_bytes = next;
+        }
+    }
+    let overhead = if html {
+        rows.len()
+            .checked_mul(10)
+            .and_then(|r| area.checked_mul(9).and_then(|c| r.checked_add(c)))
+            .and_then(|n| n.checked_add(64))
+    } else {
+        let output_rows = rows.len().saturating_add(usize::from(header_rows == 0));
+        output_rows
+            .checked_mul(cols.saturating_mul(3).saturating_add(3))
+            .and_then(|r| r.checked_add(cols.saturating_mul(6).saturating_add(3)))
+    };
+    overhead
+        .and_then(|o| o.checked_add(content_bytes))
+        .is_some_and(|total| total <= MAX_TABLE_BYTES)
+}
+
+fn try_table(rows: &[Vec<String>], header: bool) -> Option<String> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.is_empty() || columns == 0 {
+        return Some(String::new());
+    }
+    if !table_within_limits(rows, columns, usize::from(header), false) {
+        return None;
+    }
+    let mut out = String::new();
+    let write_row = |out: &mut String, cells: &[String]| {
+        out.push_str("| ");
+        for i in 0..columns {
+            if i > 0 {
+                out.push_str(" | ");
+            }
+            if let Some(s) = cells.get(i) {
+                let normalized = super::text::cell_lines(s);
+                if normalized.contains('|') {
+                    out.push_str(&normalized.replace('|', "\\|"));
+                } else {
+                    out.push_str(&normalized);
+                }
+            }
+        }
+        out.push_str(" |");
+    };
+    write_row(&mut out, if header { &rows[0] } else { &[] });
+    out.push('\n');
+    out.push_str("| ");
+    for i in 0..columns {
+        if i > 0 {
+            out.push_str(" | ");
+        }
+        out.push_str("---");
+    }
+    out.push_str(" |");
+    for cells in rows.iter().skip(usize::from(header)) {
+        out.push('\n');
+        write_row(&mut out, cells);
+    }
+    Some(out)
 }
 
 fn indent(line: &str) -> usize {
@@ -720,7 +786,15 @@ fn rst(
                 i += 1;
             }
             if closed {
-                push_block(&mut out, table(&rows, header));
+                if let Some(rendered) = try_table(&rows, header) {
+                    push_block(&mut out, rendered);
+                } else {
+                    warn(
+                        warnings,
+                        "RST simple table exceeds table size limit; preserved as source.",
+                    );
+                    push_block(&mut out, fence(&lines[start..i].join("\n"), "rst"));
+                }
             } else {
                 warn(warnings, "Unclosed RST simple table preserved as source.");
                 push_block(&mut out, fence(&lines[start..i].join("\n"), "rst"));
@@ -902,16 +976,26 @@ fn rst(
                                 "RST directive 'list-table' with external resource preserved without execution.",
                             );
                             push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
-                        } else if let Some(rendered) =
-                            rst_list_table(argument.trim(), &options, &body, &refs)
-                        {
-                            push_block(&mut out, rendered);
                         } else {
-                            warn(
-                                warnings,
-                                "RST directive 'list-table' with unsupported structure preserved as source.",
-                            );
-                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                            match rst_list_table(argument.trim(), &options, &body, &refs) {
+                                RstTableOutcome::Rendered(rendered) => {
+                                    push_block(&mut out, rendered)
+                                }
+                                RstTableOutcome::LimitExceeded => {
+                                    warn(
+                                        warnings,
+                                        "RST directive 'list-table' exceeds table size limit; preserved as source.",
+                                    );
+                                    push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                                }
+                                RstTableOutcome::Unsupported => {
+                                    warn(
+                                        warnings,
+                                        "RST directive 'list-table' with unsupported structure preserved as source.",
+                                    );
+                                    push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                                }
+                            }
                         }
                     }
                     "csv-table" => {
@@ -921,16 +1005,26 @@ fn rst(
                                 "RST directive 'csv-table' with external resource preserved without execution.",
                             );
                             push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
-                        } else if let Some(rendered) =
-                            rst_csv_table(argument.trim(), &options, &body, &refs)
-                        {
-                            push_block(&mut out, rendered);
                         } else {
-                            warn(
-                                warnings,
-                                "RST directive 'csv-table' with unsupported structure preserved as source.",
-                            );
-                            push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                            match rst_csv_table(argument.trim(), &options, &body, &refs) {
+                                RstTableOutcome::Rendered(rendered) => {
+                                    push_block(&mut out, rendered)
+                                }
+                                RstTableOutcome::LimitExceeded => {
+                                    warn(
+                                        warnings,
+                                        "RST directive 'csv-table' exceeds table size limit; preserved as source.",
+                                    );
+                                    push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                                }
+                                RstTableOutcome::Unsupported => {
+                                    warn(
+                                        warnings,
+                                        "RST directive 'csv-table' with unsupported structure preserved as source.",
+                                    );
+                                    push_block(&mut out, fence(&lines[i..end].join("\n"), "rst"));
+                                }
+                            }
                         }
                     }
                     "note" | "warning" | "tip" | "important" | "caution" | "admonition" => {
@@ -1124,7 +1218,7 @@ fn rst_grid(lines: &[&str], refs: &RstRefs<'_>) -> Option<String> {
     if !current.is_empty() || rows.is_empty() {
         return None;
     }
-    Some(table(&rows, header))
+    try_table(&rows, header)
 }
 
 fn simple_ranges(line: &str) -> Option<Vec<(usize, usize)>> {
@@ -1189,18 +1283,28 @@ fn rst_parse_table_options(
     Some((header_rows, stub_columns))
 }
 
+enum RstTableOutcome {
+    Rendered(String),
+    LimitExceeded,
+    Unsupported,
+}
+
 fn format_rst_table(
     title: &str,
     rows: &[Vec<String>],
     header_rows: usize,
     stub_columns: usize,
     refs: &RstRefs<'_>,
-) -> Option<String> {
+) -> RstTableOutcome {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     if rows.is_empty() || cols == 0 {
-        return None;
+        return RstTableOutcome::Unsupported;
     }
-    let rendered = if header_rows >= 2 {
+    let is_html = header_rows >= 2;
+    if !table_within_limits(rows, cols, header_rows, is_html) {
+        return RstTableOutcome::LimitExceeded;
+    }
+    let rendered = if is_html {
         let mut html = String::from("<table>\n<thead>\n");
         for row in &rows[..header_rows] {
             html.push_str("<tr>");
@@ -1237,12 +1341,15 @@ fn format_rst_table(
         html.push_str("</table>");
         html
     } else {
-        table(rows, header_rows == 1)
+        let Some(md) = try_table(rows, header_rows == 1) else {
+            return RstTableOutcome::LimitExceeded;
+        };
+        md
     };
     if title.is_empty() {
-        Some(rendered)
+        RstTableOutcome::Rendered(rendered)
     } else {
-        Some(format!("*{}*\n\n{rendered}", rst_inline(title, refs)))
+        RstTableOutcome::Rendered(format!("*{}*\n\n{rendered}", rst_inline(title, refs)))
     }
 }
 
@@ -1340,22 +1447,39 @@ fn rst_list_table(
     options: &HashMap<String, String>,
     body: &str,
     refs: &RstRefs<'_>,
-) -> Option<String> {
+) -> RstTableOutcome {
     let lines: Vec<String> = body.lines().map(expand_leading_tabs).collect();
-    let row_blocks = split_rst_bullet_items(&lines)?;
+    let Some(row_blocks) = split_rst_bullet_items(&lines) else {
+        return RstTableOutcome::Unsupported;
+    };
     if row_blocks.is_empty() {
-        return None;
+        return RstTableOutcome::Unsupported;
     }
-    let mut rows = Vec::with_capacity(row_blocks.len());
+    let row_count = row_blocks.len();
+    if row_count > MAX_TABLE_CELLS {
+        return RstTableOutcome::LimitExceeded;
+    }
+    let mut rows = Vec::with_capacity(row_count);
+    let mut max_cols = 0usize;
+    let mut raw_bytes = 0usize;
     for row_block in &row_blocks {
-        let cell_blocks = split_rst_bullet_items(row_block)?;
+        let Some(cell_blocks) = split_rst_bullet_items(row_block) else {
+            return RstTableOutcome::Unsupported;
+        };
         if cell_blocks.is_empty() {
-            return None;
+            return RstTableOutcome::Unsupported;
+        }
+        max_cols = max_cols.max(cell_blocks.len());
+        if row_count
+            .checked_mul(max_cols)
+            .is_none_or(|area| area > MAX_TABLE_CELLS)
+        {
+            return RstTableOutcome::LimitExceeded;
         }
         let mut cells = Vec::with_capacity(cell_blocks.len());
         for cell_lines in cell_blocks {
             // Join wrapped lines within a paragraph with a space and separate
-            // paragraphs with a newline (which `table()` renders as `<br>`).
+            // paragraphs with a newline (which `try_table()` renders as `<br>`).
             let mut paragraphs: Vec<String> = Vec::new();
             let mut current = String::new();
             for raw in cell_lines {
@@ -1374,15 +1498,23 @@ fn rst_list_table(
             if !current.is_empty() {
                 paragraphs.push(current);
             }
-            cells.push(paragraphs.join("\n"));
+            let joined = paragraphs.join("\n");
+            raw_bytes = raw_bytes.saturating_add(joined.len());
+            if raw_bytes > MAX_TABLE_BYTES {
+                return RstTableOutcome::LimitExceeded;
+            }
+            cells.push(joined);
         }
         rows.push(cells);
     }
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     if cols == 0 {
-        return None;
+        return RstTableOutcome::Unsupported;
     }
-    let (header_rows, stub_columns) = rst_parse_table_options(options, rows.len(), cols, 0)?;
+    let Some((header_rows, stub_columns)) = rst_parse_table_options(options, rows.len(), cols, 0)
+    else {
+        return RstTableOutcome::Unsupported;
+    };
     format_rst_table(title, &rows, header_rows, stub_columns, refs)
 }
 
@@ -1401,15 +1533,37 @@ fn parse_rst_char_option(value: &str, allow_named: bool) -> Option<char> {
     chars.next().is_none().then_some(ch)
 }
 
-/// Linear-time RFC 4180 + Docutils `csv-table` parser supporting `:delim:`,
-/// `:quote:`, `:escape:`, and `skipinitialspace` (`!keep_space`).
-fn parse_rst_csv(
-    source: &str,
+enum CsvParseError {
+    Malformed,
+    LimitExceeded,
+}
+
+#[derive(Clone, Copy)]
+struct CsvDialect {
     delim: char,
     quote: char,
     escape: Option<char>,
     keep_space: bool,
-) -> Option<Vec<Vec<String>>> {
+}
+
+/// Linear-time RFC 4180 + Docutils `csv-table` parser supporting `:delim:`,
+/// `:quote:`, `:escape:`, and `skipinitialspace` (`!keep_space`).
+/// Enforces `MAX_TABLE_CELLS` on the padded rectangular area (`rows * max_cols`)
+/// and `MAX_TABLE_BYTES` on raw cell text while parsing so ragged adversarial
+/// inputs bail out before padding or formatting.
+fn parse_rst_csv(
+    source: &str,
+    dialect: CsvDialect,
+    base_rows: usize,
+    base_max_cols: usize,
+    raw_bytes: &mut usize,
+) -> std::result::Result<(Vec<Vec<String>>, usize), CsvParseError> {
+    let CsvDialect {
+        delim,
+        quote,
+        escape,
+        keep_space,
+    } = dialect;
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
@@ -1417,11 +1571,24 @@ fn parse_rst_csv(
     let mut in_quotes = false;
     let mut at_field_start = true;
     let mut had_field_content = false;
+    let mut max_cols = base_max_cols;
+
+    let check_area =
+        |total_rows: usize, max_cols: usize| -> std::result::Result<(), CsvParseError> {
+            if total_rows
+                .checked_mul(max_cols)
+                .is_none_or(|area| area > MAX_TABLE_CELLS)
+            {
+                return Err(CsvParseError::LimitExceeded);
+            }
+            Ok(())
+        };
 
     while let Some(ch) = chars.next() {
         if in_quotes {
             if Some(ch) == escape {
-                field.push(chars.next()?);
+                let next = chars.next().ok_or(CsvParseError::Malformed)?;
+                field.push(next);
             } else if ch == quote {
                 if chars.peek() == Some(&quote) {
                     chars.next();
@@ -1431,6 +1598,9 @@ fn parse_rst_csv(
                 }
             } else {
                 field.push(ch);
+            }
+            if field.len().saturating_add(*raw_bytes) > MAX_TABLE_BYTES {
+                return Err(CsvParseError::LimitExceeded);
             }
             continue;
         }
@@ -1444,38 +1614,63 @@ fn parse_rst_csv(
             continue;
         }
         if Some(ch) == escape {
-            field.push(chars.next()?);
+            let next = chars.next().ok_or(CsvParseError::Malformed)?;
+            field.push(next);
+            if field.len().saturating_add(*raw_bytes) > MAX_TABLE_BYTES {
+                return Err(CsvParseError::LimitExceeded);
+            }
             at_field_start = false;
             had_field_content = true;
             continue;
         }
         if ch == delim {
+            *raw_bytes = raw_bytes.saturating_add(field.len());
+            if *raw_bytes > MAX_TABLE_BYTES {
+                return Err(CsvParseError::LimitExceeded);
+            }
             row.push(std::mem::take(&mut field));
+            max_cols = max_cols.max(row.len() + 1);
+            check_area(base_rows + rows.len() + 1, max_cols)?;
             at_field_start = true;
             had_field_content = true;
             continue;
         }
         if ch == '\n' {
             if had_field_content || !row.is_empty() {
+                *raw_bytes = raw_bytes.saturating_add(field.len());
+                if *raw_bytes > MAX_TABLE_BYTES {
+                    return Err(CsvParseError::LimitExceeded);
+                }
                 row.push(std::mem::take(&mut field));
+                max_cols = max_cols.max(row.len());
                 rows.push(std::mem::take(&mut row));
+                check_area(base_rows + rows.len(), max_cols)?;
             }
             at_field_start = true;
             had_field_content = false;
             continue;
         }
         field.push(ch);
+        if field.len().saturating_add(*raw_bytes) > MAX_TABLE_BYTES {
+            return Err(CsvParseError::LimitExceeded);
+        }
         at_field_start = false;
         had_field_content = true;
     }
     if in_quotes {
-        return None;
+        return Err(CsvParseError::Malformed);
     }
     if had_field_content || !row.is_empty() {
+        *raw_bytes = raw_bytes.saturating_add(field.len());
+        if *raw_bytes > MAX_TABLE_BYTES {
+            return Err(CsvParseError::LimitExceeded);
+        }
         row.push(field);
+        max_cols = max_cols.max(row.len());
         rows.push(row);
+        check_area(base_rows + rows.len(), max_cols)?;
     }
-    Some(rows)
+    Ok((rows, max_cols))
 }
 
 fn rst_csv_table(
@@ -1483,48 +1678,89 @@ fn rst_csv_table(
     options: &HashMap<String, String>,
     body: &str,
     refs: &RstRefs<'_>,
-) -> Option<String> {
+) -> RstTableOutcome {
     let delim = match options.get("delim") {
-        Some(raw) => parse_rst_char_option(raw, true)?,
+        Some(raw) => match parse_rst_char_option(raw, true) {
+            Some(c) => c,
+            None => return RstTableOutcome::Unsupported,
+        },
         None => ',',
     };
     let quote = match options.get("quote") {
-        Some(raw) => parse_rst_char_option(raw, false)?,
+        Some(raw) => match parse_rst_char_option(raw, false) {
+            Some(c) => c,
+            None => return RstTableOutcome::Unsupported,
+        },
         None => '"',
     };
     let escape = match options.get("escape") {
-        Some(raw) if !raw.trim().is_empty() => Some(parse_rst_char_option(raw, false)?),
+        Some(raw) if !raw.trim().is_empty() => match parse_rst_char_option(raw, false) {
+            Some(c) => Some(c),
+            None => return RstTableOutcome::Unsupported,
+        },
         _ => None,
     };
     let keep_space = options.contains_key("keepspace");
 
+    let dialect = CsvDialect {
+        delim,
+        quote,
+        escape,
+        keep_space,
+    };
+
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut extra_header_rows = 0usize;
+    let mut max_cols = 0usize;
+    let mut raw_bytes = 0usize;
     if let Some(header_raw) = options.get("header") {
-        let parsed = parse_rst_csv(header_raw, delim, quote, escape, keep_space)?;
+        let (parsed, cols) = match parse_rst_csv(header_raw, dialect, 0, 0, &mut raw_bytes) {
+            Ok(v) => v,
+            Err(CsvParseError::LimitExceeded) => return RstTableOutcome::LimitExceeded,
+            Err(CsvParseError::Malformed) => return RstTableOutcome::Unsupported,
+        };
         if parsed.is_empty() {
-            return None;
+            return RstTableOutcome::Unsupported;
         }
         extra_header_rows = parsed.len();
+        max_cols = cols;
         rows.extend(parsed);
     }
     if !body.trim().is_empty() {
-        rows.extend(parse_rst_csv(body, delim, quote, escape, keep_space)?);
+        let (parsed, cols) =
+            match parse_rst_csv(body, dialect, rows.len(), max_cols, &mut raw_bytes) {
+                Ok(v) => v,
+                Err(CsvParseError::LimitExceeded) => return RstTableOutcome::LimitExceeded,
+                Err(CsvParseError::Malformed) => return RstTableOutcome::Unsupported,
+            };
+        max_cols = max_cols.max(cols);
+        rows.extend(parsed);
     }
-    if rows.is_empty() {
-        return None;
+    if rows.is_empty() || max_cols == 0 {
+        return RstTableOutcome::Unsupported;
     }
+    if rows
+        .len()
+        .checked_mul(max_cols)
+        .is_none_or(|area| area > MAX_TABLE_CELLS)
+    {
+        return RstTableOutcome::LimitExceeded;
+    }
+    let mut rendered_bytes = 0usize;
     for row in &mut rows {
         for cell in row.iter_mut() {
             *cell = rst_inline(cell.trim(), refs);
+            rendered_bytes = rendered_bytes.saturating_add(cell.len());
+            if rendered_bytes > MAX_TABLE_BYTES {
+                return RstTableOutcome::LimitExceeded;
+            }
         }
     }
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if cols == 0 {
-        return None;
-    }
-    let (header_rows, stub_columns) =
-        rst_parse_table_options(options, rows.len(), cols, extra_header_rows)?;
+    let Some((header_rows, stub_columns)) =
+        rst_parse_table_options(options, rows.len(), max_cols, extra_header_rows)
+    else {
+        return RstTableOutcome::Unsupported;
+    };
     format_rst_table(title, &rows, header_rows, stub_columns, refs)
 }
 
@@ -1938,8 +2174,14 @@ fn org(
                     "Org table with irregular boundaries preserved as source.",
                 );
                 push_block(&mut out, fence(&lines[start..i].join("\n"), "org"));
+            } else if let Some(rendered) = try_table(&rows, header) {
+                push_block(&mut out, rendered);
             } else {
-                push_block(&mut out, table(&rows, header));
+                warn(
+                    warnings,
+                    "Org table exceeds table size limit; preserved as source.",
+                );
+                push_block(&mut out, fence(&lines[start..i].join("\n"), "org"));
             }
             continue;
         }
@@ -2984,7 +3226,7 @@ fn tex_fragment(
 
 const MAX_TEX_COLSPAN: usize = 64;
 const MAX_TEX_ROWSPAN: usize = 256;
-const MAX_TEX_GRID_AREA: usize = 1_000_000;
+const MAX_TEX_GRID_AREA: usize = MAX_TABLE_CELLS;
 
 #[derive(Clone, PartialEq, Eq)]
 struct TexCell {
@@ -3130,10 +3372,34 @@ fn render_spanned_tex_html(rows: &[Vec<TexCell>], header_rows: usize) -> Option<
         .first()?
         .iter()
         .try_fold(0usize, |acc, c| acc.checked_add(c.colspan))?;
-    if cols == 0 || row_count.checked_mul(cols)? > MAX_TEX_GRID_AREA {
+    let area = row_count.checked_mul(cols)?;
+    if cols == 0 || area > MAX_TEX_GRID_AREA {
         return None;
     }
-    let mut covered = vec![false; row_count * cols];
+    let mut est_bytes = row_count
+        .checked_mul(10)?
+        .checked_add(area.checked_mul(9)?)?
+        .checked_add(64)?;
+    for row in rows {
+        for cell in row {
+            let extra = cell
+                .content
+                .bytes()
+                .filter(|&b| matches!(b, b'&' | b'<' | b'>' | b'\n'))
+                .count()
+                * 4;
+            let span_attrs =
+                usize::from(cell.rowspan > 1) * 16 + usize::from(cell.colspan > 1) * 16;
+            est_bytes = est_bytes
+                .checked_add(cell.content.len())?
+                .checked_add(extra)?
+                .checked_add(span_attrs)?;
+            if est_bytes > MAX_TABLE_BYTES {
+                return None;
+            }
+        }
+    }
+    let mut covered = vec![false; area];
     let mut html_rows: Vec<Vec<&TexCell>> = Vec::with_capacity(row_count);
 
     for (r, row) in rows.iter().enumerate() {
@@ -3465,7 +3731,7 @@ fn tex_table(source: &str, state: &mut TexState<'_>, depth: usize, long: bool) -
             .into_iter()
             .map(|r| r.into_iter().map(|c| c.content).collect())
             .collect();
-        table(&plain_rows, header_rows == 1)
+        try_table(&plain_rows, header_rows == 1)?
     };
     Some(if let Some(caption) = caption {
         format!("{caption}\n\n{rendered}")

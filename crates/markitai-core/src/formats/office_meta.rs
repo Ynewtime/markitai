@@ -504,6 +504,13 @@ fn read_rtf(bytes: &[u8]) -> Metadata {
             let (decoded, _) = enc.decode_without_bom_handling(raw);
             if out.len() + decoded.len() <= MAX_FIELD_BYTES {
                 out.push_str(&decoded);
+            } else {
+                let remaining = MAX_FIELD_BYTES.saturating_sub(out.len());
+                let mut end = remaining.min(decoded.len());
+                while end > 0 && !decoded.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&decoded[..end]);
             }
             raw.clear();
         }
@@ -526,6 +533,15 @@ fn read_rtf(bytes: &[u8]) -> Metadata {
                 if depth >= MAX_DEPTH {
                     break;
                 }
+                if ignorable_depth.is_none()
+                    && matches!(
+                        field,
+                        Some((Field::Title | Field::Author | Field::Description, _))
+                    )
+                {
+                    flush_raw(&mut raw_buf, &mut text_buf, encoding);
+                    flush_utf16(&mut utf16_buf, &mut text_buf);
+                }
                 depth += 1;
                 let uc = uc_stack.last().copied().unwrap_or(1);
                 uc_stack.push(uc);
@@ -533,6 +549,15 @@ fn read_rtf(bytes: &[u8]) -> Metadata {
                 pos += 1;
             }
             b'}' => {
+                if ignorable_depth.is_none()
+                    && matches!(
+                        field,
+                        Some((Field::Title | Field::Author | Field::Description, _))
+                    )
+                {
+                    flush_raw(&mut raw_buf, &mut text_buf, encoding);
+                    flush_utf16(&mut utf16_buf, &mut text_buf);
+                }
                 if let Some((active, fdepth)) = field
                     && depth == fdepth
                 {
@@ -633,18 +658,29 @@ fn read_rtf(bytes: &[u8]) -> Metadata {
                 }
                 if !next.is_ascii_alphabetic() {
                     if capturing_text {
-                        flush_raw(&mut raw_buf, &mut text_buf, encoding);
-                        flush_utf16(&mut utf16_buf, &mut text_buf);
-                        let ch = match next {
-                            b'\\' | b'{' | b'}' => Some(next as char),
-                            b'~' => Some('\u{00A0}'),
-                            b'_' => Some('-'),
-                            _ => None,
-                        };
-                        if let Some(ch) = ch
-                            && text_buf.len() + ch.len_utf8() <= MAX_FIELD_BYTES
-                        {
-                            text_buf.push(ch);
+                        match next {
+                            // Keep escaped literal ASCII (`\\`, `\{`, `\}`) in
+                            // `raw_buf` so DBCS characters whose trail byte is
+                            // 0x5C/0x7B/0x7D (e.g. CP932 `\'96\{` = 本, `\'83\\` = ソ,
+                            // Big5 `\'b3\\` = 許) decode without splitting.
+                            b'\\' | b'{' | b'}' => {
+                                flush_utf16(&mut utf16_buf, &mut text_buf);
+                                if text_buf.len() + raw_buf.len() < MAX_FIELD_BYTES {
+                                    raw_buf.push(next);
+                                }
+                            }
+                            b'~' | b'_' => {
+                                flush_raw(&mut raw_buf, &mut text_buf, encoding);
+                                flush_utf16(&mut utf16_buf, &mut text_buf);
+                                let ch = if next == b'~' { '\u{00A0}' } else { '-' };
+                                if text_buf.len() + ch.len_utf8() <= MAX_FIELD_BYTES {
+                                    text_buf.push(ch);
+                                }
+                            }
+                            _ => {
+                                flush_raw(&mut raw_buf, &mut text_buf, encoding);
+                                flush_utf16(&mut utf16_buf, &mut text_buf);
+                            }
                         }
                     }
                     pos += 1;
@@ -761,6 +797,12 @@ fn read_rtf(bytes: &[u8]) -> Metadata {
                                         {
                                             pos += 4;
                                             skipped += 1;
+                                        } else if matches!(
+                                            data.get(pos + 1),
+                                            Some(b'\\' | b'{' | b'}')
+                                        ) {
+                                            pos += 2;
+                                            skipped += 1;
                                         } else {
                                             break;
                                         }
@@ -790,6 +832,9 @@ fn read_rtf(bytes: &[u8]) -> Metadata {
                             if text_buf.len() + s.len() <= MAX_FIELD_BYTES {
                                 text_buf.push_str(s);
                             }
+                        } else {
+                            flush_raw(&mut raw_buf, &mut text_buf, encoding);
+                            flush_utf16(&mut utf16_buf, &mut text_buf);
                         }
                     }
                 }
@@ -805,13 +850,12 @@ fn read_rtf(bytes: &[u8]) -> Metadata {
                         Some((Field::Title | Field::Author | Field::Description, _))
                     )
                 {
+                    // Buffer both literal ASCII (< 0x80) and high bytes
+                    // continuously alongside `\'hh` escapes so DBCS trail bytes
+                    // in ASCII range (e.g. CP932 `\'82l` = Ｍ, CP936/CP949/CP950)
+                    // decode without splitting.
                     flush_utf16(&mut utf16_buf, &mut text_buf);
-                    if byte < 0x80 {
-                        flush_raw(&mut raw_buf, &mut text_buf, encoding);
-                        if text_buf.len() < MAX_FIELD_BYTES {
-                            text_buf.push(byte as char);
-                        }
-                    } else if text_buf.len() + raw_buf.len() < MAX_FIELD_BYTES {
+                    if text_buf.len() + raw_buf.len() < MAX_FIELD_BYTES {
                         raw_buf.push(byte);
                     }
                 }
@@ -1654,5 +1698,41 @@ mod tests {
         let deep = format!("{{\\rtf1{}{}}}", "{".repeat(400), "}".repeat(400));
         let meta = read(deep.as_bytes(), "rtf");
         assert_eq!(meta.title(), None);
+    }
+
+    #[test]
+    fn rtf_info_decodes_dbcs_characters_with_ascii_trail_bytes_losslessly() {
+        // F14 regression: DBCS characters whose trail byte falls in ASCII
+        // (< 0x80), including literal letters and escaped `\\`/`\{`/`\}`,
+        // must not split when buffering raw bytes.
+        // CP932 (Shift_JIS):
+        // - `\'82l` = 0x82 0x6C = `Ｍ` (U+FF2D)
+        // - `\'83\\` = 0x83 0x5C = `ソ` (U+30BD)
+        // - `\'93\'fa\'96\{` = 0x93 0xFA 0x96 0x7B = `日本`
+        let cp932 =
+            br"{\rtf1\ansi\ansicpg932{\info{\title \'82l \'83\\ \'93\'fa\'96\{}{\author \'82lTest}}{\pard Body}}";
+        let meta = read(cp932, "rtf");
+        assert_eq!(meta.title().as_deref(), Some("Ｍ ソ 日本"));
+        assert_eq!(
+            meta.document_meta()["authors"],
+            serde_json::json!(["ＭTest"])
+        );
+
+        // CP936 (GBK/GB18030): `\'81@` = 0x81 0x40 = `丂` (U+4E02)
+        let cp936 =
+            br"{\rtf1\ansi\ansicpg936{\info{\title \'81@Report}{\author \'81@}}{\pard Body}}";
+        let meta = read(cp936, "rtf");
+        assert_eq!(meta.title().as_deref(), Some("丂Report"));
+        assert_eq!(meta.document_meta()["authors"], serde_json::json!(["丂"]));
+
+        // CP949 (EUC-KR/UHC): `\'81A` = 0x81 0x41 = `갂` (U+AC02)
+        let cp949 = br"{\rtf1\ansi\ansicpg949{\info{\title \'81ADoc}}{\pard Body}}";
+        let meta = read(cp949, "rtf");
+        assert_eq!(meta.title().as_deref(), Some("갂Doc"));
+
+        // CP950 (Big5): `\'b3\\` = 0xB3 0x5C = `許`, `\'a5\\` = 0xA5 0x5C = `功`, `\'bb\\` = 0xBB 0x5C = `蓋`
+        let cp950 = br"{\rtf1\ansi\ansicpg950{\info{\title \'b3\\\'a5\\\'bb\\}}{\pard Body}}";
+        let meta = read(cp950, "rtf");
+        assert_eq!(meta.title().as_deref(), Some("許功蓋"));
     }
 }

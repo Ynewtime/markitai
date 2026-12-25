@@ -99,25 +99,62 @@ fn merge_horizontal_segments(horizontals: &[HorizontalRule]) -> Vec<HorizontalRu
     merged
 }
 
+/// markitai: quantize a finite horizontal coordinate into a tolerance bucket of
+/// width `RULE_SPAN_TOLERANCE`. Any two coordinates within `RULE_SPAN_TOLERANCE`
+/// land in the same or immediately adjacent buckets (`|b1 - b2| <= 1`).
+fn span_bucket_key(x0: f32, x1: f32) -> Option<(i64, i64)> {
+    if !x0.is_finite() || !x1.is_finite() || x0.abs() >= 1.0e9 || x1.abs() >= 1.0e9 {
+        return None;
+    }
+    let scale = f64::from(RULE_SPAN_TOLERANCE);
+    Some((
+        (f64::from(x0) / scale).floor() as i64,
+        (f64::from(x1) / scale).floor() as i64,
+    ))
+}
+
 fn group_rules_by_span(rules: &[HorizontalRule]) -> Vec<Vec<HorizontalRule>> {
     let mut groups: Vec<Vec<HorizontalRule>> = Vec::new();
+    // markitai: each `(bx, by)` bucket can hold at most one group because any
+    // two spans in the same bucket are already within `RULE_SPAN_TOLERANCE` on
+    // both endpoints; checking the 9 adjacent buckets matches the linear scan
+    // identically in O(N) time instead of O(N^2).
+    let mut bucket_to_group: HashMap<(i64, i64), usize> = HashMap::new();
     for &rule in rules {
-        let best_group = groups
-            .iter()
-            .enumerate()
-            .filter_map(|(index, group)| {
-                let first = group[0];
-                let endpoint_error = (first.1 - rule.1).abs() + (first.2 - rule.2).abs();
-                ((first.1 - rule.1).abs() <= RULE_SPAN_TOLERANCE
-                    && (first.2 - rule.2).abs() <= RULE_SPAN_TOLERANCE)
-                    .then_some((index, endpoint_error))
-            })
-            .min_by(|left, right| left.1.total_cmp(&right.1))
-            .map(|(index, _)| index);
-        if let Some(index) = best_group {
+        let Some((bx, by)) = span_bucket_key(rule.1, rule.2) else {
+            continue;
+        };
+        let mut best_group: Option<(usize, f32)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(&index) = bucket_to_group.get(&(bx + dx, by + dy)) else {
+                    continue;
+                };
+                let first = groups[index][0];
+                if (first.1 - rule.1).abs() <= RULE_SPAN_TOLERANCE
+                    && (first.2 - rule.2).abs() <= RULE_SPAN_TOLERANCE
+                {
+                    let endpoint_error = (first.1 - rule.1).abs() + (first.2 - rule.2).abs();
+                    let better = match best_group {
+                        None => true,
+                        Some((best_idx, best_err)) => match endpoint_error.total_cmp(&best_err) {
+                            std::cmp::Ordering::Less => true,
+                            std::cmp::Ordering::Equal => index < best_idx,
+                            std::cmp::Ordering::Greater => false,
+                        },
+                    };
+                    if better {
+                        best_group = Some((index, endpoint_error));
+                    }
+                }
+            }
+        }
+        if let Some((index, _)) = best_group {
             groups[index].push(rule);
         } else {
+            let index = groups.len();
             groups.push(vec![rule]);
+            bucket_to_group.entry((bx, by)).or_insert(index);
         }
     }
     for group in &mut groups {
@@ -652,6 +689,113 @@ fn collapse_double_rules(
     collapsed
 }
 
+/// markitai: sorted spatial-bucket entry supporting exact O(log k) 2D
+/// L-infinity tolerance membership queries (`|sx0 - x0| <= tol && |sx1 - x1| <= tol`)
+/// without any O(N^2) linear scan even when many distinct spans share a bucket.
+#[derive(Clone, Copy)]
+struct SpanBucketEntry {
+    x0: f32,
+    prefix_min_x1: f32,
+    prefix_max_x1: f32,
+    suffix_min_x1: f32,
+    suffix_max_x1: f32,
+}
+
+/// markitai: spatial index over full-width single horizontal rule spans `(x0, x1)`.
+struct SingleSpanIndex {
+    buckets: HashMap<(i64, i64), Vec<SpanBucketEntry>>,
+}
+
+impl SingleSpanIndex {
+    fn build(spans: impl IntoIterator<Item = (f32, f32)>) -> Self {
+        let mut raw: HashMap<(i64, i64), Vec<(f32, f32)>> = HashMap::new();
+        for (x0, x1) in spans {
+            if let Some(key) = span_bucket_key(x0, x1) {
+                raw.entry(key).or_default().push((x0, x1));
+            }
+        }
+        let mut buckets = HashMap::with_capacity(raw.len());
+        for (key, mut pts) in raw {
+            crate::sort::stable(&mut pts, &mut |a, b| {
+                a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1))
+            });
+            pts.dedup_by(|a, b| a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits());
+            let n = pts.len();
+            let mut entries = Vec::with_capacity(n);
+            let mut pmin = f32::INFINITY;
+            let mut pmax = f32::NEG_INFINITY;
+            for &(x0, x1) in &pts {
+                pmin = pmin.min(x1);
+                pmax = pmax.max(x1);
+                entries.push(SpanBucketEntry {
+                    x0,
+                    prefix_min_x1: pmin,
+                    prefix_max_x1: pmax,
+                    suffix_min_x1: f32::INFINITY,
+                    suffix_max_x1: f32::NEG_INFINITY,
+                });
+            }
+            let mut smin = f32::INFINITY;
+            let mut smax = f32::NEG_INFINITY;
+            for i in (0..n).rev() {
+                let x1 = pts[i].1;
+                smin = smin.min(x1);
+                smax = smax.max(x1);
+                entries[i].suffix_min_x1 = smin;
+                entries[i].suffix_max_x1 = smax;
+            }
+            buckets.insert(key, entries);
+        }
+        Self { buckets }
+    }
+
+    fn has_match(&self, x_min: f32, x_max: f32) -> bool {
+        let Some((qbx, qby)) = span_bucket_key(x_min, x_max) else {
+            return false;
+        };
+        let tol = RULE_SPAN_TOLERANCE;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(entries) = self.buckets.get(&(qbx + dx, qby + dy)) else {
+                    continue;
+                };
+                if entries.is_empty() {
+                    continue;
+                }
+                let matched = match (dx, dy) {
+                    // Same bucket: every entry is within `tol` on both axes.
+                    (0, 0) => true,
+                    (-1, 0) => (x_min - entries[entries.len() - 1].x0).abs() <= tol,
+                    (1, 0) => (entries[0].x0 - x_min).abs() <= tol,
+                    (0, -1) => (x_max - entries[0].suffix_max_x1).abs() <= tol,
+                    (0, 1) => (entries[0].suffix_min_x1 - x_max).abs() <= tol,
+                    (-1, -1) => {
+                        let idx = entries.partition_point(|e| x_min - e.x0 > tol);
+                        idx < entries.len() && (x_max - entries[idx].suffix_max_x1).abs() <= tol
+                    }
+                    (-1, 1) => {
+                        let idx = entries.partition_point(|e| x_min - e.x0 > tol);
+                        idx < entries.len() && (entries[idx].suffix_min_x1 - x_max).abs() <= tol
+                    }
+                    (1, -1) => {
+                        let end = entries.partition_point(|e| e.x0 - x_min <= tol);
+                        end > 0 && (x_max - entries[end - 1].prefix_max_x1).abs() <= tol
+                    }
+                    (1, 1) => {
+                        let end = entries.partition_point(|e| e.x0 - x_min <= tol);
+                        end > 0 && (entries[end - 1].prefix_min_x1 - x_max).abs() <= tol
+                    }
+                    _ => false,
+                };
+                if matched {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// markitai: merge same-y horizontal segments that together span ≥ 75% of an
 /// existing full-width rule's [x_left, x_right] envelope (e.g. a segmented
 /// booktabs bottom rule with one un-underlined column gap).
@@ -668,11 +812,11 @@ fn logical_rules_with_segmented_envelopes(logical_rules: &[HorizontalRule]) -> V
             by_y.push(vec![rule]);
         }
     }
-    let single_spans: Vec<(f32, f32)> = by_y
-        .iter()
-        .filter(|g| g.len() == 1 && g[0].2 - g[0].1 >= 80.0)
-        .map(|g| (g[0].1, g[0].2))
-        .collect();
+    let single_spans = SingleSpanIndex::build(
+        by_y.iter()
+            .filter(|g| g.len() == 1 && g[0].2 - g[0].1 >= 80.0)
+            .map(|g| (g[0].1, g[0].2)),
+    );
     let mut out = Vec::with_capacity(logical_rules.len());
     for group in by_y {
         if group.len() >= 2 {
@@ -681,12 +825,8 @@ fn logical_rules_with_segmented_envelopes(logical_rules: &[HorizontalRule]) -> V
             let x_max = group.iter().map(|r| r.2).fold(f32::NEG_INFINITY, f32::max);
             let env_w = x_max - x_min;
             let covered: f32 = group.iter().map(|r| (r.2 - r.1).max(0.0)).sum();
-            let matches_full = env_w >= 80.0
-                && covered >= env_w * 0.72
-                && single_spans.iter().any(|&(sx0, sx1)| {
-                    (sx0 - x_min).abs() <= RULE_SPAN_TOLERANCE
-                        && (sx1 - x_max).abs() <= RULE_SPAN_TOLERANCE
-                });
+            let matches_full =
+                env_w >= 80.0 && covered >= env_w * 0.72 && single_spans.has_match(x_min, x_max);
             if matches_full {
                 out.push((y, x_min, x_max));
                 continue;
@@ -836,10 +976,7 @@ fn build_booktabs_table(
         for rule in &rules[1..rules.len() - 1] {
             let above_cnt = band_rows.iter().filter(|(y, _)| *y > rule.0).count();
             let below_cnt = band_rows.iter().filter(|(y, _)| *y < rule.0).count();
-            if (1..=5).contains(&above_cnt)
-                && below_cnt >= 2
-                && (y_top_rule - rule.0) <= 115.0
-            {
+            if (1..=5).contains(&above_cnt) && below_cnt >= 2 && (y_top_rule - rule.0) <= 115.0 {
                 chosen_mid = Some(rule.0);
                 break;
             }
@@ -883,14 +1020,10 @@ fn build_booktabs_table(
         return None;
     }
 
-    let header_rows: Vec<&AnchoredRow<'_>> = all_rows
-        .iter()
-        .filter(|(y, _)| *y > mid_rule_y)
-        .collect();
-    let body_rows: Vec<&AnchoredRow<'_>> = all_rows
-        .iter()
-        .filter(|(y, _)| *y < mid_rule_y)
-        .collect();
+    let header_rows: Vec<&AnchoredRow<'_>> =
+        all_rows.iter().filter(|(y, _)| *y > mid_rule_y).collect();
+    let body_rows: Vec<&AnchoredRow<'_>> =
+        all_rows.iter().filter(|(y, _)| *y < mid_rule_y).collect();
     if header_rows.is_empty() || header_rows.len() > 5 || body_rows.len() < 2 {
         return None;
     }
@@ -1025,40 +1158,43 @@ fn build_booktabs_table(
 
     // Extract occupied peaks from a histogram given a noise cap, minimum
     // valley width (in 1pt bins), and minimum peak contrast above `noise_cap`.
-    let extract_peaks =
-        |hist: &[u32], noise_cap: u32, min_valley_bins: usize, min_peak: u32| -> Vec<(usize, usize, u32)> {
-            let mut peaks: Vec<(usize, usize, u32)> = Vec::new();
-            let mut i = 0;
-            while i < n_bins {
-                if hist[i] > noise_cap {
-                    let start = i;
-                    let mut peak_max = hist[i];
-                    while i < n_bins && hist[i] > noise_cap {
-                        peak_max = peak_max.max(hist[i]);
-                        i += 1;
-                    }
-                    peaks.push((start, i, peak_max));
-                } else {
+    let extract_peaks = |hist: &[u32],
+                         noise_cap: u32,
+                         min_valley_bins: usize,
+                         min_peak: u32|
+     -> Vec<(usize, usize, u32)> {
+        let mut peaks: Vec<(usize, usize, u32)> = Vec::new();
+        let mut i = 0;
+        while i < n_bins {
+            if hist[i] > noise_cap {
+                let start = i;
+                let mut peak_max = hist[i];
+                while i < n_bins && hist[i] > noise_cap {
+                    peak_max = peak_max.max(hist[i]);
                     i += 1;
                 }
+                peaks.push((start, i, peak_max));
+            } else {
+                i += 1;
             }
-            if peaks.len() < 2 {
-                return peaks;
+        }
+        if peaks.len() < 2 {
+            return peaks;
+        }
+        let mut merged: Vec<(usize, usize, u32)> = vec![peaks[0]];
+        for p in peaks.into_iter().skip(1) {
+            let last = merged.last_mut().unwrap();
+            let valley_bins = p.0.saturating_sub(last.1);
+            let enough_contrast = last.2.min(p.2) >= min_peak;
+            if valley_bins < min_valley_bins || !enough_contrast {
+                last.1 = p.1;
+                last.2 = last.2.max(p.2);
+            } else {
+                merged.push(p);
             }
-            let mut merged: Vec<(usize, usize, u32)> = vec![peaks[0]];
-            for p in peaks.into_iter().skip(1) {
-                let last = merged.last_mut().unwrap();
-                let valley_bins = p.0.saturating_sub(last.1);
-                let enough_contrast = last.2.min(p.2) >= min_peak;
-                if valley_bins < min_valley_bins || !enough_contrast {
-                    last.1 = p.1;
-                    last.2 = last.2.max(p.2);
-                } else {
-                    merged.push(p);
-                }
-            }
-            merged
-        };
+        }
+        merged
+    };
 
     // Start from zero-occupancy valleys in `body_hist` alone so a merged
     // spanning header run cannot bridge cleanly separated body columns.
@@ -1169,9 +1305,8 @@ fn build_booktabs_table(
     let mut prev_header_y: Option<f32> = None;
     let mut prev_header_len: usize = 0;
     for row in &header_rows {
-        let rule_separated = prev_header_y.is_some_and(|py| {
-            header_sub_rules.iter().any(|&ry| ry < py && ry > row.0)
-        });
+        let rule_separated = prev_header_y
+            .is_some_and(|py| header_sub_rules.iter().any(|&ry| ry < py && ry > row.0));
         let banner_separated = prev_header_len == 1 && row.1.len() >= 2;
         if (rule_separated || banner_separated) && !current_band.is_empty() {
             let y = current_band_y.unwrap_or(row.0);
@@ -1224,7 +1359,8 @@ fn build_booktabs_table(
 
     let row_baselines: Vec<f32> = logical_rows.iter().map(|(y, _)| *y).collect();
     let mut cells = vec![vec![String::new(); num_cols]; logical_rows.len()];
-    let mut last_items: Vec<Vec<Option<&TextItem>>> = vec![vec![None; num_cols]; logical_rows.len()];
+    let mut last_items: Vec<Vec<Option<&TextItem>>> =
+        vec![vec![None; num_cols]; logical_rows.len()];
     let mut item_indices = Vec::new();
     for (row_idx, (_, row_items)) in logical_rows.iter().enumerate() {
         let mut sorted_items = row_items.clone();
@@ -1302,7 +1438,11 @@ fn build_booktabs_table(
         .last()
         .map_or(0, |r| r.iter().filter(|c| !c.is_empty()).count());
     if leaf_header_filled < 2 {
-        log::trace!("detect_lines p{}: booktabs reject leaf_header_filled={}", page, leaf_header_filled);
+        log::trace!(
+            "detect_lines p{}: booktabs reject leaf_header_filled={}",
+            page,
+            leaf_header_filled
+        );
         return None;
     }
 
@@ -1340,7 +1480,9 @@ fn build_booktabs_table(
 
     // Open-top 2-rule tables (missing `\toprule`) require stronger structural
     // and numeric confirmation so decorative divider lines never misfire.
-    if open_top && (num_cols < 3 || dense_body_rows < 2 || numeric_body_cells * 10 < body_cells.len() * 3) {
+    if open_top
+        && (num_cols < 3 || dense_body_rows < 2 || numeric_body_cells * 10 < body_cells.len() * 3)
+    {
         return None;
     }
 
@@ -1350,7 +1492,13 @@ fn build_booktabs_table(
     let filled_cells = cells.iter().flatten().filter(|c| !c.is_empty()).count();
     let min_density = if num_cols >= 6 { 0.18 } else { 0.28 };
     if (filled_cells as f32 / total_cells.max(1) as f32) < min_density {
-        log::trace!("detect_lines p{}: booktabs reject density {}/{} < {}", page, filled_cells, total_cells, min_density);
+        log::trace!(
+            "detect_lines p{}: booktabs reject density {}/{} < {}",
+            page,
+            filled_cells,
+            total_cells,
+            min_density
+        );
         return None;
     }
 
@@ -1535,11 +1683,7 @@ fn detect_text_anchor_rule_tables(
                     .then(|| build_booktabs_table(items, &raw_logical_rules, &rules, page))
                     .flatten()
             }) {
-                let eff_y_top = table
-                    .rows
-                    .first()
-                    .copied()
-                    .map_or(y_top, |r| r.max(y_top));
+                let eff_y_top = table.rows.first().copied().map_or(y_top, |r| r.max(y_top));
                 log::debug!(
                     "detect_lines p{}: accepted text-anchor/booktabs rule table {}x{} from {} rules",
                     page,
@@ -5040,10 +5184,10 @@ mod tests {
         // 3-rule LaTeX booktabs table with a `\cmidrule` sub-rule inside the
         // header and raised superscript footnote markers (`SE^a`, `p-Value^b`).
         let lines = vec![
-            make_hline(700.0, 50.0, 450.0, 1), // \toprule
+            make_hline(700.0, 50.0, 450.0, 1),  // \toprule
             make_hline(682.0, 210.0, 445.0, 1), // \cmidrule
-            make_hline(660.0, 50.0, 450.0, 1), // \midrule
-            make_hline(590.0, 50.0, 450.0, 1), // \bottomrule
+            make_hline(660.0, 50.0, 450.0, 1),  // \midrule
+            make_hline(590.0, 50.0, 450.0, 1),  // \bottomrule
         ];
         let mut sup_a = make_item("a", 232.0, 672.0, 1);
         sup_a.font_size = 6.0;
@@ -5081,7 +5225,10 @@ mod tests {
         assert_eq!(tables[0].cells[0].len(), 4);
         assert_eq!(tables[0].cells[1][1], "SE<sup>a</sup>");
         assert_eq!(tables[0].cells[1][3], "p-Value<sup>b</sup>");
-        assert_eq!(tables[0].cells[2], vec!["Baseline", "0.18", "-13.7", "0.001"]);
+        assert_eq!(
+            tables[0].cells[2],
+            vec!["Baseline", "0.18", "-13.7", "0.001"]
+        );
     }
 
     #[test]
@@ -5125,7 +5272,10 @@ mod tests {
 
         let tables = detect_booktabs_tables_from_lines(&items, &lines, 1);
         assert_eq!(tables.len(), 1);
-        assert_eq!(tables[0].cells[0], vec!["Contrast", "Area", "SE", "p-Value"]);
+        assert_eq!(
+            tables[0].cells[0],
+            vec!["Contrast", "Area", "SE", "p-Value"]
+        );
         assert_eq!(
             tables[0].cells.last().unwrap(),
             &vec!["L-R", "Precuneus", "0.19", "0.003"]
@@ -5198,5 +5348,81 @@ mod tests {
         let full = detect_tables_from_lines(&grid_items, &grid_lines, 1);
         assert_eq!(full.len(), 1);
         assert_eq!(full[0].cells.len(), 2);
+    }
+
+    #[test]
+    fn test_segmented_envelope_index_matches_naive_and_scales_subquadratically() {
+        // Exact equivalence on boundary, corner, negative, and non-matching spans.
+        let single_spans = vec![
+            (50.0, 450.0),
+            (57.9, 457.9),
+            (42.0, 442.0),
+            (100.0, 200.0),
+            (100.0, 200.0),
+            (-20.0, 120.0),
+            (7.5, 107.5),
+            (0.0, 100.0),
+            (16.0, 116.0),
+        ];
+        let index = SingleSpanIndex::build(single_spans.iter().copied());
+        let queries = [
+            (50.0, 450.0),
+            (58.0, 458.0),
+            (58.01, 458.0),
+            (42.0, 450.0),
+            (50.0, 442.0),
+            (50.0, 458.0),
+            (41.9, 442.0),
+            (8.0, 108.0),
+            (8.01, 108.01),
+            (-12.0, 128.0),
+            (-11.9, 128.0),
+            (200.0, 300.0),
+            (f32::NAN, 100.0),
+        ];
+        for (q0, q1) in queries {
+            let naive = single_spans.iter().any(|&(sx0, sx1)| {
+                (sx0 - q0).abs() <= RULE_SPAN_TOLERANCE && (sx1 - q1).abs() <= RULE_SPAN_TOLERANCE
+            });
+            assert_eq!(
+                index.has_match(q0, q1),
+                naive,
+                "mismatch for query ({q0}, {q1})"
+            );
+        }
+
+        // Adversarial O(N^2) trigger: N single rules at [0, 100] + N segmented
+        // pairs at [200, 245] + [255, 300] at distinct Y coordinates, plus one
+        // matching segmented pair at [0, 45] + [55, 100].
+        let n = 4000usize;
+        let mut rules = Vec::with_capacity(n * 3 + 2);
+        for i in 0..n {
+            let y_single = 100_000.0 - i as f32 * 10.0;
+            rules.push((y_single, 0.0, 100.0));
+            let y_seg = 50_000.0 - i as f32 * 10.0;
+            rules.push((y_seg, 200.0, 245.0));
+            rules.push((y_seg, 255.0, 300.0));
+        }
+        rules.push((100.0, 0.0, 45.0));
+        rules.push((100.0, 55.0, 100.0));
+        let merged = logical_rules_with_segmented_envelopes(&rules);
+        // The matching pair at y=100 collapses into (100.0, 0.0, 100.0); the N
+        // non-matching segmented pairs stay unmerged.
+        assert_eq!(merged.len(), n * 3 + 1);
+        assert!(merged
+            .iter()
+            .any(|&(y, x0, x1)| (y - 100.0).abs() < 0.01 && x0 == 0.0 && x1 == 100.0));
+        // `group_rules_by_span` also stays fast on N distinct spans.
+        let distinct: Vec<HorizontalRule> = (0..n)
+            .map(|i| {
+                (
+                    100_000.0 - i as f32 * 10.0,
+                    i as f32 * 25.0,
+                    i as f32 * 25.0 + 100.0,
+                )
+            })
+            .collect();
+        let grouped = group_rules_by_span(&distinct);
+        assert_eq!(grouped.len(), n);
     }
 }

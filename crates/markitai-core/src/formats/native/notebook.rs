@@ -403,93 +403,177 @@ impl Notebook {
     }
 
     /// A markdown cell with its attached images (`![](attachment:name.png)`)
-    /// pointing at assets. Matches complete attachment destinations so a shorter
-    /// name (`a.png`) never rewrites a longer prefix-sharing name (`a.png.old`).
+    /// pointing at assets. Scans the cell once in O(N) time, short-circuiting
+    /// when no `"attachment:"` token appears, and matches complete attachment
+    /// destinations so a shorter name (`a.png`) never rewrites a longer
+    /// prefix-sharing name (`a.png.old`).
     fn markdown_cell(&mut self, source: &str, attachments: Option<&Value>) -> String {
-        let mut text = source.trim_end().to_owned();
+        let text = source.trim_end();
         let Some(attachments) = attachments.and_then(Value::as_object) else {
-            return text;
+            return text.to_owned();
         };
-        let is_complete_match = |haystack: &str, before: &str, spelled: &str| -> bool {
-            let needle = format!("{before}attachment:{spelled}");
-            let mut from = 0;
-            while let Some(rel) = haystack[from..].find(&needle) {
-                let after = from + rel + needle.len();
-                let next = haystack.as_bytes().get(after).copied();
-                let ok = match before {
-                    "](" => matches!(next, Some(b')' | b' ' | b'\t')),
-                    "=\"" => next == Some(b'"'),
-                    "='" => next == Some(b'\''),
-                    _ => false,
-                };
-                if ok {
-                    return true;
-                }
-                from = from + rel + 1;
+        if attachments.is_empty() || !text.contains("attachment:") {
+            return text.to_owned();
+        }
+        let mut max_encoded_len = 0usize;
+        let mut max_spaces = 0usize;
+        for key in attachments.keys() {
+            let spaces = key.bytes().filter(|&b| b == b' ').count();
+            max_spaces = max_spaces.max(spaces);
+            max_encoded_len = max_encoded_len.max(key.len().saturating_add(spaces * 2));
+        }
+        let max_spaces_checked = max_spaces.min(64);
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        let mut copied = 0usize;
+        let mut scan = 0usize;
+        let mut resolved: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut cached_dq: Option<usize> = None;
+        let mut no_dq = false;
+        let mut cached_sq: Option<usize> = None;
+        let mut no_sq = false;
+
+        let try_key = |raw: &str| -> Option<String> {
+            if attachments.contains_key(raw) {
+                return Some(raw.to_owned());
             }
-            false
-        };
-        let replace_complete =
-            |haystack: &str, before: &str, spelled: &str, target: &str| -> String {
-                let needle = format!("{before}attachment:{spelled}");
-                let replacement = format!("{before}{target}");
-                let mut out = String::with_capacity(haystack.len());
-                let mut copied = 0;
-                let mut from = 0;
-                while let Some(rel) = haystack[from..].find(&needle) {
-                    let start = from + rel;
-                    let after = start + needle.len();
-                    let next = haystack.as_bytes().get(after).copied();
-                    let ok = match before {
-                        "](" => matches!(next, Some(b')' | b' ' | b'\t')),
-                        "=\"" => next == Some(b'"'),
-                        "='" => next == Some(b'\''),
-                        _ => false,
-                    };
-                    if ok {
-                        out.push_str(&haystack[copied..start]);
-                        out.push_str(&replacement);
-                        copied = after;
-                        from = after;
-                    } else {
-                        from = start + 1;
-                    }
+            if raw.contains("%20") {
+                let unescaped = raw.replace("%20", " ");
+                if attachments.contains_key(&unescaped) {
+                    return Some(unescaped);
                 }
-                out.push_str(&haystack[copied..]);
-                out
-            };
-        for (name, bundle) in attachments {
-            // Spaces in a name are percent-encoded in a Markdown destination.
-            let spellings = [name.clone(), name.replace(' ', "%20")];
-            let used = spellings.iter().any(|spelled| {
-                ["](", "=\"", "='"]
-                    .iter()
-                    .any(|before| is_complete_match(&text, before, spelled))
-            });
-            if !used {
+            }
+            None
+        };
+
+        while let Some(rel) = text[scan..].find("attachment:") {
+            let att_start = scan + rel;
+            let val_start = att_start + "attachment:".len();
+            if att_start < 2 {
+                scan = val_start;
                 continue;
             }
-            for (mime, extension) in IMAGE_TYPES {
-                let Some(encoded) = bundle.get(mime).and_then(lenient_text) else {
-                    continue;
-                };
-                let Some(reference) = self.image(&encoded, extension, "") else {
-                    break;
-                };
-                let target = reference
-                    .strip_prefix("![](")
-                    .and_then(|rest| rest.strip_suffix(')'))
-                    .unwrap_or_default()
-                    .to_owned();
-                for spelled in &spellings {
-                    for before in ["](", "=\"", "='"] {
-                        text = replace_complete(&text, before, spelled, &target);
+            let prefix = &bytes[att_start - 2..att_start];
+            let is_md = prefix == b"](";
+            let is_dq = prefix == b"=\"";
+            let is_sq = prefix == b"='";
+            if !(is_md || is_dq || is_sq) {
+                scan = val_start;
+                continue;
+            }
+            let search_end = val_start
+                .saturating_add(max_encoded_len)
+                .saturating_add(1)
+                .min(bytes.len());
+
+            let mut matched: Option<(usize, String)> = None;
+            if is_md {
+                let mut spaces_seen = 0usize;
+                for (offset, &b) in bytes[val_start..search_end].iter().enumerate() {
+                    if matches!(b, b')' | b' ' | b'\t') {
+                        let pos = val_start + offset;
+                        if let Some(key) = try_key(&text[val_start..pos]) {
+                            matched = Some((pos, key));
+                            break;
+                        }
+                        if b == b')' {
+                            break;
+                        }
+                        spaces_seen += 1;
+                        if spaces_seen > max_spaces_checked {
+                            break;
+                        }
+                    } else if matches!(b, b'\n' | b'\r') {
+                        break;
                     }
                 }
-                break;
+            } else if is_dq {
+                if !no_dq {
+                    let close = if let Some(c) = cached_dq.filter(|&c| c >= val_start) {
+                        Some(c)
+                    } else {
+                        match memchr::memchr(b'"', &bytes[val_start..]) {
+                            Some(rel_end) => {
+                                let abs = val_start + rel_end;
+                                cached_dq = Some(abs);
+                                Some(abs)
+                            }
+                            None => {
+                                no_dq = true;
+                                None
+                            }
+                        }
+                    };
+                    if let Some(end) = close
+                        && end <= search_end
+                        && let Some(key) = try_key(&text[val_start..end])
+                    {
+                        matched = Some((end, key));
+                    }
+                }
+            } else if !no_sq {
+                let close = if let Some(c) = cached_sq.filter(|&c| c >= val_start) {
+                    Some(c)
+                } else {
+                    match memchr::memchr(b'\'', &bytes[val_start..]) {
+                        Some(rel_end) => {
+                            let abs = val_start + rel_end;
+                            cached_sq = Some(abs);
+                            Some(abs)
+                        }
+                        None => {
+                            no_sq = true;
+                            None
+                        }
+                    }
+                };
+                if let Some(end) = close
+                    && end <= search_end
+                    && let Some(key) = try_key(&text[val_start..end])
+                {
+                    matched = Some((end, key));
+                }
             }
+
+            let Some((val_end, key)) = matched else {
+                scan = val_start;
+                continue;
+            };
+
+            let target = resolved
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let bundle = attachments.get(&key)?;
+                    for (mime, extension) in IMAGE_TYPES {
+                        let Some(encoded) = bundle.get(mime).and_then(lenient_text) else {
+                            continue;
+                        };
+                        let reference = self.image(&encoded, extension, "")?;
+                        return reference
+                            .strip_prefix("![](")
+                            .and_then(|rest| rest.strip_suffix(')'))
+                            .map(str::to_owned);
+                    }
+                    None
+                })
+                .clone();
+
+            if let Some(target) = target {
+                if out.is_empty() {
+                    out.reserve(text.len());
+                }
+                out.push_str(&text[copied..att_start]);
+                out.push_str(&target);
+                copied = val_end;
+            }
+            scan = val_end;
         }
-        text
+        if copied == 0 {
+            return text.to_owned();
+        }
+        out.push_str(&text[copied..]);
+        out
     }
 }
 

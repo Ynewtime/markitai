@@ -1,6 +1,7 @@
 //! Conservative geometry for ruled tables, list marks and vector charts.
 use lopdf::{Object, ObjectId, content::Content};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Read exact-arity graphics operands without allocating per point.
 fn numbers<const N: usize>(op: &lopdf::content::Operation) -> Option<[f32; N]> {
@@ -267,17 +268,16 @@ fn neutral_state(pdf: &lopdf::Document, state: &lopdf::Dictionary) -> bool {
     })
 }
 
+const MAX_TEXT_ONLY_FORM_BYTES: usize = 64 * 1024;
+
 /// True when a Form XObject contains only text/state/marked-content operators
 /// and paints no paths, shadings, or nested XObjects (e.g. an InDesign/Acrobat
 /// running-header artifact Form). Skipping such a Form in `shapes()` is safe
 /// because it cannot contribute table rules or charts.
 fn is_text_only_form(stream: &lopdf::Stream) -> bool {
-    let Ok(bytes) = super::decoded(stream) else {
+    let Ok(bytes) = super::decoded_with_limit(stream, MAX_TEXT_ONLY_FORM_BYTES) else {
         return false;
     };
-    if bytes.len() > 64 * 1024 {
-        return false;
-    }
     let Ok(content) = Content::decode(&bytes) else {
         return false;
     };
@@ -304,6 +304,7 @@ pub(super) fn rule_resources(pdf: &lopdf::Document, id: ObjectId) -> RuleResourc
     };
     let mut seen_states = HashSet::new();
     let mut seen_objects = HashSet::new();
+    let mut text_only_form_cache: HashMap<ObjectId, bool> = HashMap::new();
     for resources in direct
         .into_iter()
         .chain(ids.iter().filter_map(|id| pdf.get_dictionary(*id).ok()))
@@ -336,7 +337,10 @@ pub(super) fn rule_resources(pdf: &lopdf::Document, id: ObjectId) -> RuleResourc
                 if !seen_objects.insert(name.clone()) {
                     continue;
                 }
-                let Some(stream) = resolved(pdf, value).and_then(|v| v.as_stream().ok()) else {
+                let Ok((obj_id, obj)) = pdf.dereference(value) else {
+                    continue;
+                };
+                let Ok(stream) = obj.as_stream() else {
                     continue;
                 };
                 let dict = &stream.dict;
@@ -344,11 +348,18 @@ pub(super) fn rule_resources(pdf: &lopdf::Document, id: ObjectId) -> RuleResourc
                     Ok(b"Image") => {
                         found.images.insert(name.clone());
                     }
-                    Ok(b"Form") if !requires_compositing(stream) && is_text_only_form(stream) => {
-                        found.text_forms.insert(name.clone());
-                    }
-                    Ok(b"Form") if !dict.has(b"Matrix") && !requires_compositing(stream) => {
-                        if let Some(bounds) = dict.get(b"BBox").ok().and_then(rectangle) {
+                    Ok(b"Form") if !requires_compositing(stream) => {
+                        let is_text_only = match obj_id {
+                            Some(form_id) => *text_only_form_cache
+                                .entry(form_id)
+                                .or_insert_with(|| is_text_only_form(stream)),
+                            None => is_text_only_form(stream),
+                        };
+                        if is_text_only {
+                            found.text_forms.insert(name.clone());
+                        } else if !dict.has(b"Matrix")
+                            && let Some(bounds) = dict.get(b"BBox").ok().and_then(rectangle)
+                        {
                             found.forms.insert(name.clone(), bounds);
                         }
                     }
@@ -1010,6 +1021,45 @@ fn form_local_resources<'a>(
     }
 }
 
+const MAX_FORM_DECODES_PER_PAGE: usize = 64;
+const MAX_FORM_DECODED_BYTES_PER_PAGE: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct FormDecodeCache {
+    decoded_forms: HashMap<ObjectId, Option<Arc<Content>>>,
+    decoded_bytes: usize,
+}
+
+impl FormDecodeCache {
+    fn decode(&mut self, id: ObjectId, stream: &lopdf::Stream) -> Option<Arc<Content>> {
+        if let Some(existing) = self.decoded_forms.get(&id) {
+            return existing.clone();
+        }
+        let parsed = if self.decoded_forms.len() >= MAX_FORM_DECODES_PER_PAGE
+            || self.decoded_bytes >= MAX_FORM_DECODED_BYTES_PER_PAGE
+        {
+            None
+        } else {
+            let remaining = MAX_FORM_DECODED_BYTES_PER_PAGE.saturating_sub(self.decoded_bytes);
+            if let Ok(bytes) = super::decoded_with_limit(stream, remaining) {
+                self.decoded_bytes = self.decoded_bytes.saturating_add(bytes.len());
+                if self.decoded_bytes <= MAX_FORM_DECODED_BYTES_PER_PAGE {
+                    Content::decode(&bytes)
+                        .ok()
+                        .filter(|c| c.operations.len() <= 200_000)
+                        .map(Arc::new)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        self.decoded_forms.insert(id, parsed.clone());
+        parsed
+    }
+}
+
 /// Two readers share the page's resources and placement rules. Only
 /// resolve Form XObjects on pages that actually invoke an XObject. Keep
 /// the walk lazy so a page repeating a Form cannot fill a placement list.
@@ -1018,6 +1068,8 @@ pub(super) struct PageForms<'a> {
     frame: Frame,
     resources: Vec<&'a lopdf::Dictionary>,
     operations: &'a [lopdf::content::Operation],
+    form_cache: FormDecodeCache,
+    cs_cache: super::sanitize::ColorSpaceCache,
 }
 
 struct Placement<'a> {
@@ -1050,160 +1102,14 @@ impl<'a> PageForms<'a> {
             frame,
             resources,
             operations,
+            form_cache: FormDecodeCache::default(),
+            cs_cache: super::sanitize::ColorSpaceCache::default(),
         }
-    }
-
-    /// Resolve and transform all four corners. A rotated form may have
-    /// neither of its extrema on the original diagonal.
-    fn place(
-        &self,
-        op: &lopdf::content::Operation,
-        ctm: [f32; 6],
-        clip: [f32; 4],
-    ) -> Option<Placement<'a>> {
-        let name = op.operands.first()?.as_name().ok()?;
-        let id = super::named_resource(self.pdf, &self.resources, b"XObject", name)?
-            .as_reference()
-            .ok()?;
-        let stream = self.pdf.get_object(id).ok()?.as_stream().ok()?;
-        if stream.dict.get(b"Subtype").ok()?.as_name().ok()? != b"Form" {
-            return None;
-        }
-        let entry = |key: &[u8]| resolved(self.pdf, stream.dict.get(key).ok()?);
-        let bbox = rectangle(entry(b"BBox")?)?;
-        let matrix = match entry(b"Matrix") {
-            Some(m) => concat_matrix(ctm, matrix_array(m)?),
-            None => ctm,
-        };
-        let [left, bottom, right, top] = bbox;
-        let mut bounds = [
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        ];
-        for (x, y) in [(left, bottom), (right, bottom), (right, top), (left, top)] {
-            let [x, y] = transform_point(matrix, x, y)?;
-            bounds[0] = bounds[0].min(x);
-            bounds[1] = bounds[1].min(y);
-            bounds[2] = bounds[2].max(x);
-            bounds[3] = bounds[3].max(y);
-        }
-        let clip = [
-            bounds[0].max(clip[0]),
-            bounds[1].max(clip[1]),
-            bounds[2].min(clip[2]),
-            bounds[3].min(clip[3]),
-        ];
-        Some(Placement {
-            id,
-            stream,
-            bbox,
-            matrix,
-            clip,
-        })
-    }
-
-    fn placements(&self) -> impl Iterator<Item = Placement<'a>> {
-        let frame = self.frame;
-        #[derive(Clone, Copy)]
-        struct Walk {
-            matrix: [f32; 6],
-            clip: [f32; 4],
-        }
-        let mut state = Walk {
-            matrix: [1., 0., 0., 1., -frame.x, -frame.y],
-            clip: [0., 0., frame.width, frame.height],
-        };
-        let mut stack = Vec::new();
-        let mut path_bounds: Option<[f32; 4]> = None;
-        let mut pending_clip = false;
-
-        let extend = |bounds: &mut Option<[f32; 4]>, p: [f32; 2]| {
-            *bounds = Some(match *bounds {
-                Some([x0, y0, x1, y1]) => [x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])],
-                None => [p[0], p[1], p[0], p[1]],
-            });
-        };
-
-        let mut operations = self.operations.iter();
-        std::iter::from_fn(move || {
-            for op in operations.by_ref() {
-                match op.operator.as_str() {
-                    "q" => {
-                        if stack.len() >= 64 {
-                            break;
-                        }
-                        stack.push(state);
-                    }
-                    "Q" => {
-                        let Some(saved) = stack.pop() else {
-                            break;
-                        };
-                        state = saved;
-                    }
-                    "cm" => {
-                        if let Some(matrix) = numbers(op) {
-                            state.matrix = concat_matrix(state.matrix, matrix);
-                        }
-                    }
-                    "m" | "l" => {
-                        if let Some([x, y]) = &numbers(op)
-                            && let Some(p) = transform_point(state.matrix, *x, *y)
-                        {
-                            extend(&mut path_bounds, p);
-                        }
-                    }
-                    "re" => {
-                        if let Some([x, y, w, h]) = &numbers(op) {
-                            for (px, py) in
-                                [(*x, *y), (*x + *w, *y), (*x + *w, *y + *h), (*x, *y + *h)]
-                            {
-                                if let Some(p) = transform_point(state.matrix, px, py) {
-                                    extend(&mut path_bounds, p);
-                                }
-                            }
-                        }
-                    }
-                    "c" | "v" | "y" => {
-                        if let Some([x, y]) = &curve_end(op)
-                            && let Some(p) = transform_point(state.matrix, *x, *y)
-                        {
-                            extend(&mut path_bounds, p);
-                        }
-                    }
-                    "W" | "W*" => {
-                        pending_clip = true;
-                    }
-                    "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
-                        if pending_clip {
-                            if let Some(b) = path_bounds {
-                                state.clip = [
-                                    state.clip[0].max(b[0]),
-                                    state.clip[1].max(b[1]),
-                                    state.clip[2].min(b[2]),
-                                    state.clip[3].min(b[3]),
-                                ];
-                            }
-                            pending_clip = false;
-                        }
-                        path_bounds = None;
-                    }
-                    "Do" => {
-                        if let Some(placement) = self.place(op, state.matrix, state.clip) {
-                            return Some(placement);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        })
     }
 
     /// Vector charts and composited masked images, including charts
     /// embedded through LaTeX `\includegraphics`.
-    pub(super) fn figures(&self) -> Vec<FormFigure> {
+    pub(super) fn figures(&mut self) -> Vec<FormFigure> {
         let frame = self.frame;
         let mut figures = Vec::new();
         let mut non_figure_forms = HashSet::new();
@@ -1214,7 +1120,7 @@ impl<'a> PageForms<'a> {
             bbox,
             matrix: form_matrix,
             clip: [x0, y0, x1, y1],
-        } in self.placements()
+        } in form_placements(self.pdf, self.frame, &self.resources, self.operations)
         {
             if non_figure_forms.contains(&id) {
                 continue;
@@ -1232,6 +1138,8 @@ impl<'a> PageForms<'a> {
                 bbox,
                 form_matrix,
                 [x0, y0, x1, y1],
+                &mut self.form_cache,
+                &mut self.cs_cache,
             ) {
                 figures.push(figure);
             } else {
@@ -1247,16 +1155,12 @@ impl<'a> PageForms<'a> {
 
     /// Tables can use only areas not already claimed by charts.
     pub(super) fn tables(
-        &self,
+        &mut self,
         charts: &[Chart],
         marks: &mut PageMarks,
     ) -> (Vec<Grid>, Vec<HorizontalBand>) {
-        const MAX_FORM_DECODES_PER_PAGE: usize = 64;
-        const MAX_FORM_DECODED_BYTES_PER_PAGE: usize = 32 * 1024 * 1024;
         let mut grids = Vec::new();
         let mut bands = Vec::new();
-        let mut decoded_forms = HashMap::<ObjectId, Option<Content>>::new();
-        let mut decoded_bytes = 0usize;
         let mut form_invocations = 0usize;
         for Placement {
             id,
@@ -1264,7 +1168,7 @@ impl<'a> PageForms<'a> {
             matrix: form_matrix,
             clip: [x0, y0, x1, y1],
             ..
-        } in self.placements()
+        } in form_placements(self.pdf, self.frame, &self.resources, self.operations)
         {
             if grids.len() + bands.len() >= 16 || form_invocations >= 256 {
                 break;
@@ -1281,35 +1185,17 @@ impl<'a> PageForms<'a> {
                 continue;
             }
             form_invocations += 1;
-            if !decoded_forms.contains_key(&id) {
-                let parsed = if decoded_forms.len() >= MAX_FORM_DECODES_PER_PAGE
-                    || decoded_bytes >= MAX_FORM_DECODED_BYTES_PER_PAGE
-                {
-                    None
-                } else if let Ok(bytes) = super::decoded(stream) {
-                    decoded_bytes = decoded_bytes.saturating_add(bytes.len());
-                    if decoded_bytes <= MAX_FORM_DECODED_BYTES_PER_PAGE {
-                        Content::decode(&bytes)
-                            .ok()
-                            .filter(|c| c.operations.len() <= 200_000)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                decoded_forms.insert(id, parsed);
-            }
-            let Some(Some(form_content)) = decoded_forms.get(&id) else {
+            let Some(form_content) = self.form_cache.decode(id, stream) else {
                 continue;
             };
             let Some(raw_edges) = form_rule_edges(
                 self.pdf,
                 stream,
-                form_content,
+                &form_content,
                 &self.resources,
                 form_matrix,
                 [x0, y0, x1, y1],
+                &mut self.cs_cache,
             ) else {
                 continue;
             };
@@ -1324,6 +1210,160 @@ impl<'a> PageForms<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_form<'a>(
+    pdf: &'a lopdf::Document,
+    resources: &[&'a lopdf::Dictionary],
+    op: &lopdf::content::Operation,
+    ctm: [f32; 6],
+    clip: [f32; 4],
+) -> Option<Placement<'a>> {
+    let name = op.operands.first()?.as_name().ok()?;
+    let id = super::named_resource(pdf, resources, b"XObject", name)?
+        .as_reference()
+        .ok()?;
+    let stream = pdf.get_object(id).ok()?.as_stream().ok()?;
+    if stream.dict.get(b"Subtype").ok()?.as_name().ok()? != b"Form" {
+        return None;
+    }
+    let entry = |key: &[u8]| resolved(pdf, stream.dict.get(key).ok()?);
+    let bbox = rectangle(entry(b"BBox")?)?;
+    let matrix = match entry(b"Matrix") {
+        Some(m) => concat_matrix(ctm, matrix_array(m)?),
+        None => ctm,
+    };
+    let [left, bottom, right, top] = bbox;
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (x, y) in [(left, bottom), (right, bottom), (right, top), (left, top)] {
+        let [x, y] = transform_point(matrix, x, y)?;
+        bounds[0] = bounds[0].min(x);
+        bounds[1] = bounds[1].min(y);
+        bounds[2] = bounds[2].max(x);
+        bounds[3] = bounds[3].max(y);
+    }
+    let clip = [
+        bounds[0].max(clip[0]),
+        bounds[1].max(clip[1]),
+        bounds[2].min(clip[2]),
+        bounds[3].min(clip[3]),
+    ];
+    Some(Placement {
+        id,
+        stream,
+        bbox,
+        matrix,
+        clip,
+    })
+}
+
+fn form_placements<'a, 'b>(
+    pdf: &'a lopdf::Document,
+    frame: Frame,
+    resources: &'b [&'a lopdf::Dictionary],
+    operations: &'a [lopdf::content::Operation],
+) -> impl Iterator<Item = Placement<'a>> + use<'a, 'b> {
+    #[derive(Clone, Copy)]
+    struct Walk {
+        matrix: [f32; 6],
+        clip: [f32; 4],
+    }
+    let mut state = Walk {
+        matrix: [1., 0., 0., 1., -frame.x, -frame.y],
+        clip: [0., 0., frame.width, frame.height],
+    };
+    let mut stack = Vec::new();
+    let mut path_bounds: Option<[f32; 4]> = None;
+    let mut pending_clip = false;
+
+    let extend = |bounds: &mut Option<[f32; 4]>, p: [f32; 2]| {
+        *bounds = Some(match *bounds {
+            Some([x0, y0, x1, y1]) => [x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])],
+            None => [p[0], p[1], p[0], p[1]],
+        });
+    };
+
+    let mut ops = operations.iter();
+    std::iter::from_fn(move || {
+        for op in ops.by_ref() {
+            match op.operator.as_str() {
+                "q" => {
+                    if stack.len() >= 64 {
+                        break;
+                    }
+                    stack.push(state);
+                }
+                "Q" => {
+                    let Some(saved) = stack.pop() else {
+                        break;
+                    };
+                    state = saved;
+                }
+                "cm" => {
+                    if let Some(matrix) = numbers(op) {
+                        state.matrix = concat_matrix(state.matrix, matrix);
+                    }
+                }
+                "m" | "l" => {
+                    if let Some([x, y]) = &numbers(op)
+                        && let Some(p) = transform_point(state.matrix, *x, *y)
+                    {
+                        extend(&mut path_bounds, p);
+                    }
+                }
+                "re" => {
+                    if let Some([x, y, w, h]) = &numbers(op) {
+                        for (px, py) in [(*x, *y), (*x + *w, *y), (*x + *w, *y + *h), (*x, *y + *h)]
+                        {
+                            if let Some(p) = transform_point(state.matrix, px, py) {
+                                extend(&mut path_bounds, p);
+                            }
+                        }
+                    }
+                }
+                "c" | "v" | "y" => {
+                    if let Some([x, y]) = &curve_end(op)
+                        && let Some(p) = transform_point(state.matrix, *x, *y)
+                    {
+                        extend(&mut path_bounds, p);
+                    }
+                }
+                "W" | "W*" => {
+                    pending_clip = true;
+                }
+                "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                    if pending_clip {
+                        if let Some(b) = path_bounds {
+                            state.clip = [
+                                state.clip[0].max(b[0]),
+                                state.clip[1].max(b[1]),
+                                state.clip[2].min(b[2]),
+                                state.clip[3].min(b[3]),
+                            ];
+                        }
+                        pending_clip = false;
+                    }
+                    path_bounds = None;
+                }
+                "Do" => {
+                    if let Some(placement) =
+                        place_form(pdf, resources, op, state.matrix, state.clip)
+                    {
+                        return Some(placement);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_form_figure(
     pdf: &lopdf::Document,
     id: ObjectId,
@@ -1332,12 +1372,10 @@ fn analyze_form_figure(
     bbox: [f32; 4],
     form_matrix: [f32; 6],
     page_rect: [f32; 4],
+    form_cache: &mut FormDecodeCache,
+    cs_cache: &mut super::sanitize::ColorSpaceCache,
 ) -> Option<FormFigure> {
-    let bytes = super::decoded(stream).ok()?;
-    let form_content = Content::decode(&bytes).ok()?;
-    if form_content.operations.len() > 200_000 {
-        return None;
-    }
+    let form_content = form_cache.decode(id, stream)?;
     let form_resources = form_local_resources(pdf, stream, parent_resources)?;
     let form_frame = Frame {
         x: bbox[0],
@@ -1345,7 +1383,7 @@ fn analyze_form_figure(
         width: bbox[2] - bbox[0],
         height: bbox[3] - bbox[1],
     };
-    let is_vector_chart = form_has_chart(pdf, &form_content, form_frame, &form_resources);
+    let is_vector_chart = form_has_chart(pdf, &form_content, form_frame, &form_resources, cs_cache);
     let mut masked_images = Vec::new();
     let mut seen = HashSet::from([id]);
     collect_form_masked_images(
@@ -1354,6 +1392,7 @@ fn analyze_form_figure(
         &form_resources,
         &mut seen,
         0,
+        form_cache,
         &mut masked_images,
     );
     if !is_vector_chart && masked_images.is_empty() {
@@ -1380,6 +1419,7 @@ fn collect_form_masked_images(
     resources: &[&lopdf::Dictionary],
     seen_forms: &mut HashSet<ObjectId>,
     depth: usize,
+    form_cache: &mut FormDecodeCache,
     out: &mut Vec<ObjectId>,
 ) {
     if depth > 8 || content.operations.len() > 200_000 {
@@ -1408,12 +1448,19 @@ fn collect_form_masked_images(
                 }
             }
             Some(b"Form") if seen_forms.insert(id) => {
-                if let (Ok(bytes), Some(local)) = (
-                    super::decoded(stream),
+                if let (Some(nested), Some(local)) = (
+                    form_cache.decode(id, stream),
                     form_local_resources(pdf, stream, resources),
-                ) && let Ok(nested) = Content::decode(&bytes)
-                {
-                    collect_form_masked_images(pdf, &nested, &local, seen_forms, depth + 1, out);
+                ) {
+                    collect_form_masked_images(
+                        pdf,
+                        &nested,
+                        &local,
+                        seen_forms,
+                        depth + 1,
+                        form_cache,
+                        out,
+                    );
                 }
                 seen_forms.remove(&id);
             }
@@ -1431,8 +1478,9 @@ fn form_has_chart(
     content: &Content,
     frame: Frame,
     resources: &[&lopdf::Dictionary],
+    cs_cache: &mut super::sanitize::ColorSpaceCache,
 ) -> bool {
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct FormState {
         matrix: [f32; 6],
         clip: [f32; 4],
@@ -1501,7 +1549,7 @@ fn form_has_chart(
                 if stack.len() >= 64 {
                     return false;
                 }
-                stack.push(state);
+                stack.push(state.clone());
             }
             "Q" => {
                 let Some(saved) = stack.pop() else {
@@ -1521,8 +1569,8 @@ fn form_has_chart(
                     "rg" => super::sanitize::ColorSpace::Rgb,
                     _ => super::sanitize::ColorSpace::Cmyk,
                 };
-                state.fill_space = space;
                 state.white_fill = space.white(&op.operands);
+                state.fill_space = space;
             }
             "G" | "RG" | "K" => {
                 let space = match op.operator.as_str() {
@@ -1530,15 +1578,17 @@ fn form_has_chart(
                     "RG" => super::sanitize::ColorSpace::Rgb,
                     _ => super::sanitize::ColorSpace::Cmyk,
                 };
-                state.stroke_space = space;
                 state.white_stroke = space.white(&op.operands);
+                state.stroke_space = space;
             }
             "cs" | "CS" => {
                 let space = op
                     .operands
                     .last()
                     .and_then(|v| v.as_name().ok())
-                    .map(|name| super::sanitize::ColorSpace::named(pdf, resources, name))
+                    .map(|name| {
+                        super::sanitize::ColorSpace::named_cached(pdf, resources, name, cs_cache)
+                    })
                     .unwrap_or(super::sanitize::ColorSpace::Unknown);
                 if op.operator == "cs" {
                     state.fill_space = space;
@@ -2220,9 +2270,10 @@ fn form_rule_edges(
     parent_resources: &[&lopdf::Dictionary],
     form_matrix: [f32; 6],
     form_clip: [f32; 4],
+    cs_cache: &mut super::sanitize::ColorSpaceCache,
 ) -> Option<Vec<Edge>> {
     let form_resources = form_local_resources(pdf, stream, parent_resources)?;
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct RuleState {
         matrix: [f32; 6],
         clip: [f32; 4],
@@ -2289,7 +2340,7 @@ fn form_rule_edges(
                 if stack.len() >= 64 {
                     return None;
                 }
-                stack.push(state);
+                stack.push(state.clone());
             }
             "Q" => {
                 state = stack.pop()?;
@@ -2304,8 +2355,8 @@ fn form_rule_edges(
                     "rg" => super::sanitize::ColorSpace::Rgb,
                     _ => super::sanitize::ColorSpace::Cmyk,
                 };
-                state.fill_space = space;
                 state.white_fill = space.white(&op.operands);
+                state.fill_space = space;
             }
             "G" | "RG" | "K" => {
                 let space = match op.operator.as_str() {
@@ -2313,15 +2364,22 @@ fn form_rule_edges(
                     "RG" => super::sanitize::ColorSpace::Rgb,
                     _ => super::sanitize::ColorSpace::Cmyk,
                 };
-                state.stroke_space = space;
                 state.white_stroke = space.white(&op.operands);
+                state.stroke_space = space;
             }
             "cs" | "CS" => {
                 let space = op
                     .operands
                     .last()
                     .and_then(|v| v.as_name().ok())
-                    .map(|name| super::sanitize::ColorSpace::named(pdf, &form_resources, name))
+                    .map(|name| {
+                        super::sanitize::ColorSpace::named_cached(
+                            pdf,
+                            &form_resources,
+                            name,
+                            cs_cache,
+                        )
+                    })
                     .unwrap_or(super::sanitize::ColorSpace::Unknown);
                 if op.operator == "cs" {
                     state.fill_space = space;

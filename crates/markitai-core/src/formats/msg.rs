@@ -224,6 +224,12 @@ struct Reader<'a> {
     path_buf: String,
 }
 
+enum PropRead<T> {
+    Present(T),
+    Absent,
+    ExceedsLimit,
+}
+
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > MAX_INPUT {
@@ -274,20 +280,20 @@ impl<'a> Reader<'a> {
             .map(|i| self.entries[i].1)
     }
 
-    fn read_prop(
+    fn read_prop_capped(
         &mut self,
         storage: &Path,
         id: u16,
         kind: u16,
         limit: u64,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<PropRead<Vec<u8>>> {
         if !self.has_unindexed
             && let Some(dir) = storage.to_str()
             && let Some(sk) = storage_key(dir)
         {
             let tag = (u32::from(id) << 16) | u32::from(kind);
             match self.lookup_entry(pack_entry_key(sk, tag)) {
-                None => return Ok(None),
+                None => return Ok(PropRead::Absent),
                 Some(false) => {
                     return Err(error(format!(
                         "{} is not a stream",
@@ -304,14 +310,33 @@ impl<'a> Reader<'a> {
                     }
                     let _ = write!(&mut self.path_buf, "__substg1.0_{id:04X}{kind:04X}");
                     let path = std::mem::take(&mut self.path_buf);
-                    let res = self.read_unchecked(Path::new(&path), limit);
+                    let res = self.read_unchecked_capped(Path::new(&path), limit);
                     self.path_buf = path;
                     return res;
                 }
             }
         }
         let path = storage.join(format!("__substg1.0_{id:04X}{kind:04X}"));
-        self.read_unchecked(&path, limit)
+        self.read_unchecked_capped(&path, limit)
+    }
+
+    fn read_prop(
+        &mut self,
+        storage: &Path,
+        id: u16,
+        kind: u16,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        match self.read_prop_capped(storage, id, kind, limit)? {
+            PropRead::Present(bytes) => Ok(Some(bytes)),
+            PropRead::Absent => Ok(None),
+            PropRead::ExceedsLimit => Err(error(format!(
+                "{} exceeds its {limit}-byte limit",
+                storage
+                    .join(format!("__substg1.0_{id:04X}{kind:04X}"))
+                    .display()
+            ))),
+        }
     }
 
     fn read(&mut self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
@@ -329,19 +354,27 @@ impl<'a> Reader<'a> {
     }
 
     fn read_unchecked(&mut self, path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+        match self.read_unchecked_capped(path, limit)? {
+            PropRead::Present(bytes) => Ok(Some(bytes)),
+            PropRead::Absent => Ok(None),
+            PropRead::ExceedsLimit => Err(error(format!(
+                "{} exceeds its {limit}-byte limit",
+                path.display()
+            ))),
+        }
+    }
+
+    fn read_unchecked_capped(&mut self, path: &Path, limit: u64) -> Result<PropRead<Vec<u8>>> {
         let mut stream = match self.compound.open_stream(path) {
             Ok(stream) => stream,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PropRead::Absent),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 return Err(error(format!("{} is not a stream", path.display())));
             }
             Err(e) => return Err(error(e)),
         };
         if stream.len() > limit {
-            return Err(error(format!(
-                "{} exceeds its {limit}-byte limit",
-                path.display()
-            )));
+            return Ok(PropRead::ExceedsLimit);
         }
         let remaining = MAX_TOTAL_READ.saturating_sub(self.total_read);
         if stream.len() > remaining {
@@ -352,7 +385,7 @@ impl<'a> Reader<'a> {
         let mut bytes = Vec::new();
         stream.read_to_end(&mut bytes).map_err(error)?;
         self.total_read += bytes.len() as u64;
-        Ok(Some(bytes))
+        Ok(PropRead::Present(bytes))
     }
 
     fn properties(&mut self, storage: &Path, header: usize) -> Result<Properties> {
@@ -371,6 +404,36 @@ impl<'a> Reader<'a> {
 
     fn binary(&mut self, storage: &Path, id: u16, limit: u64) -> Result<Option<Vec<u8>>> {
         self.read_prop(storage, id, 0x0102, limit)
+    }
+
+    fn binary_capped(&mut self, storage: &Path, id: u16, limit: u64) -> Result<PropRead<Vec<u8>>> {
+        self.read_prop_capped(storage, id, 0x0102, limit)
+    }
+
+    fn string_capped(
+        &mut self,
+        storage: &Path,
+        id: u16,
+        codepage: Option<u32>,
+        warnings: &mut Vec<String>,
+    ) -> Result<PropRead<String>> {
+        match self.read_prop_capped(storage, id, 0x001F, MAX_TEXT)? {
+            PropRead::Present(bytes) => {
+                let text = unicode(&bytes)?;
+                if !text.is_empty() {
+                    return Ok(PropRead::Present(text));
+                }
+            }
+            PropRead::ExceedsLimit => return Ok(PropRead::ExceedsLimit),
+            PropRead::Absent => {}
+        }
+        match self.read_prop_capped(storage, id, 0x001E, MAX_TEXT)? {
+            PropRead::Present(bytes) => {
+                Ok(PropRead::Present(decode_ansi(&bytes, codepage, warnings)?))
+            }
+            PropRead::ExceedsLimit => Ok(PropRead::ExceedsLimit),
+            PropRead::Absent => Ok(PropRead::Absent),
+        }
     }
 
     fn string(
@@ -709,7 +772,7 @@ struct Attachment {
 }
 
 struct EmbeddedMessage {
-    label: String,
+    heading: String,
     markdown: String,
 }
 
@@ -718,13 +781,50 @@ struct MessageAttachments {
     embedded: Vec<EmbeddedMessage>,
 }
 
-#[derive(Default)]
 struct ExtractState {
     next_asset_index: usize,
     embedded_count: usize,
+    remaining_markdown: usize,
+    remaining_expanded_rtf: usize,
+    budget_exceeded: bool,
     assets: Vec<Asset>,
     originals: HashSet<String>,
     warnings: Vec<String>,
+}
+
+impl Default for ExtractState {
+    fn default() -> Self {
+        Self {
+            next_asset_index: 0,
+            embedded_count: 0,
+            remaining_markdown: MAX_MARKDOWN,
+            remaining_expanded_rtf: MAX_MARKDOWN,
+            budget_exceeded: false,
+            assets: Vec::new(),
+            originals: HashSet::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl ExtractState {
+    fn charge_markdown(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.remaining_markdown {
+            self.budget_exceeded = true;
+            return Err(error("rendered message exceeds the 32 MiB limit"));
+        }
+        self.remaining_markdown -= bytes;
+        Ok(())
+    }
+
+    fn charge_expanded_rtf(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.remaining_expanded_rtf {
+            self.budget_exceeded = true;
+            return Err(error("expanded RTF body exceeds the 32 MiB limit"));
+        }
+        self.remaining_expanded_rtf -= bytes;
+        Ok(())
+    }
 }
 
 fn safe_name(name: &str, index: usize) -> String {
@@ -861,7 +961,14 @@ fn read_attachments(
                     if label.is_empty() {
                         label = sanitize_display_name(&embedded_subject);
                     }
-                    Ok::<_, Error>(Extracted::Embedded(EmbeddedMessage { label, markdown }))
+                    let heading = if label.is_empty() {
+                        "### Forwarded Message".to_owned()
+                    } else {
+                        format!("### Forwarded Message: {}", mail::safe_header(&label))
+                    };
+                    let wrap_overhead = embedded_wrap_overhead(&heading, &markdown);
+                    state.charge_markdown(wrap_overhead)?;
+                    Ok::<_, Error>(Extracted::Embedded(EmbeddedMessage { heading, markdown }))
                 }
                 _ => Err(error(format!(
                     "attachment method {method} is not supported (only by-value binary and embedded message attachments are extracted)"
@@ -871,6 +978,7 @@ fn read_attachments(
         match result {
             Ok(Extracted::File(attachment)) => files.push(attachment),
             Ok(Extracted::Embedded(msg)) => embedded.push(msg),
+            Err(e) if state.budget_exceeded => return Err(e),
             Err(e) => state.warnings.push(format!(
                 "MSG attachment {} was not extracted: {e}",
                 index + 1
@@ -884,24 +992,33 @@ fn read_attachments(
 /// are stripped, controls and angle brackets are handled as in a header, and
 /// brackets and backslashes are escaped so the Markdown link cannot break.
 fn attachment_label(value: &str) -> String {
-    let clean = sanitize_display_name(value);
-    mail::safe_header(&clean.replace('\\', "\\\\"))
-        .replace('[', "\\[")
-        .replace(']', "\\]")
+    mail::safe_header(&sanitize_display_name(value))
 }
 
-fn quote(markdown: &str) -> String {
-    markdown
-        .lines()
-        .map(|line| {
-            if line.trim().is_empty() {
-                ">".to_owned()
-            } else {
-                format!("> {line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn embedded_wrap_overhead(heading: &str, markdown: &str) -> usize {
+    // `\n\n` + heading, plus `\n\n` and `> ` / `>` quoting per line when non-empty.
+    let mut extra = heading.len().saturating_add(2);
+    if !markdown.trim().is_empty() {
+        extra = extra.saturating_add(2);
+        for line in markdown.lines() {
+            extra = extra.saturating_add(if line.trim().is_empty() { 1 } else { 2 });
+        }
+    }
+    extra
+}
+
+fn push_quoted(out: &mut String, markdown: &str) {
+    for (idx, line) in markdown.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.trim().is_empty() {
+            out.push('>');
+        } else {
+            out.push_str("> ");
+            out.push_str(line);
+        }
+    }
 }
 
 fn filetime(value: u64) -> Option<String> {
@@ -1003,10 +1120,45 @@ fn render_message(
     }
 
     let plain = reader.string(root, 0x1000, codepage, &mut state.warnings)?;
-    let html_raw = if let Some(bytes) = reader.binary(root, 0x1013, MAX_TEXT)? {
-        decode_ansi(&bytes, html_codepage, &mut state.warnings)?
-    } else {
-        reader.string(root, 0x1013, html_codepage, &mut state.warnings)?
+    let mut html_oversized = false;
+    let html_raw = match reader.binary_capped(root, 0x1013, MAX_TEXT)? {
+        PropRead::Present(bytes) => decode_ansi(&bytes, html_codepage, &mut state.warnings)?,
+        PropRead::ExceedsLimit => {
+            if !plain.is_empty() {
+                html_oversized = true;
+                state.warnings.push(
+                    "MSG HTML body exceeds the 16 MiB property limit; fell back to plain-text body."
+                        .into(),
+                );
+                String::new()
+            } else {
+                return Err(error(format!(
+                    "{} exceeds its {MAX_TEXT}-byte limit",
+                    root.join("__substg1.0_10130102").display()
+                )));
+            }
+        }
+        PropRead::Absent => {
+            match reader.string_capped(root, 0x1013, html_codepage, &mut state.warnings)? {
+                PropRead::Present(text) => text,
+                PropRead::Absent => String::new(),
+                PropRead::ExceedsLimit => {
+                    if !plain.is_empty() {
+                        html_oversized = true;
+                        state.warnings.push(
+                            "MSG HTML body exceeds the 16 MiB property limit; fell back to plain-text body."
+                                .into(),
+                        );
+                        String::new()
+                    } else {
+                        return Err(error(format!(
+                            "{} exceeds its {MAX_TEXT}-byte limit",
+                            root.join("__substg1.0_1013").display()
+                        )));
+                    }
+                }
+            }
+        }
     };
     let html = html_raw.trim_start_matches('\u{feff}');
 
@@ -1063,29 +1215,60 @@ fn render_message(
     // encapsulated HTML (\fromhtml1) also takes precedence over plain stub text.
     let mut native_rtf_bytes: Option<Vec<u8>> = None;
     let mut rtf_decode_failed = false;
-    if body.is_empty()
-        && let Some(rtf_compressed) = reader.binary(root, 0x1009, MAX_TEXT)?
-    {
-        match decompress_rtf(&rtf_compressed) {
-            Some(rtf_bytes) => {
-                if let Some(encapsulated_html) =
-                    extract_encapsulated_html(&rtf_bytes, html_codepage)
-                {
-                    if let Ok((rendered, candidate_shown, candidate_warnings)) =
-                        render_html(&encapsulated_html)
-                        && !rendered.trim().is_empty()
-                    {
-                        shown = candidate_shown;
-                        state.warnings.extend(candidate_warnings);
-                        body = rendered;
+    if body.is_empty() && !html_oversized {
+        match reader.binary_capped(root, 0x1009, MAX_TEXT)? {
+            PropRead::Present(rtf_compressed) => {
+                match decompress_rtf(&rtf_compressed, state.remaining_expanded_rtf) {
+                    RtfDecompress::Ok(rtf_bytes) => {
+                        state.charge_expanded_rtf(rtf_bytes.len())?;
+                        if let Some(encapsulated_html) =
+                            extract_encapsulated_html(&rtf_bytes, html_codepage)
+                        {
+                            if let Ok((rendered, candidate_shown, candidate_warnings)) =
+                                render_html(&encapsulated_html)
+                                && !rendered.trim().is_empty()
+                            {
+                                shown = candidate_shown;
+                                state.warnings.extend(candidate_warnings);
+                                body = rendered;
+                            }
+                        } else {
+                            native_rtf_bytes = Some(rtf_bytes);
+                        }
                     }
-                } else {
-                    native_rtf_bytes = Some(rtf_bytes);
+                    RtfDecompress::ExceedsPropertyLimit => {
+                        if !plain.is_empty() {
+                            state.warnings.push(
+                                "MSG compressed RTF body exceeds the 16 MiB property limit; fell back to plain-text body."
+                                    .into(),
+                            );
+                        } else {
+                            rtf_decode_failed = true;
+                        }
+                    }
+                    RtfDecompress::ExceedsTreeBudget => {
+                        state.budget_exceeded = true;
+                        return Err(error("expanded RTF body exceeds the 32 MiB limit"));
+                    }
+                    RtfDecompress::Invalid => {
+                        rtf_decode_failed = true;
+                    }
                 }
             }
-            None => {
-                rtf_decode_failed = true;
+            PropRead::ExceedsLimit => {
+                if !plain.is_empty() {
+                    state.warnings.push(
+                        "MSG compressed RTF body exceeds the 16 MiB property limit; fell back to plain-text body."
+                            .into(),
+                    );
+                } else {
+                    return Err(error(format!(
+                        "{} exceeds its {MAX_TEXT}-byte limit",
+                        root.join("__substg1.0_10090102").display()
+                    )));
+                }
             }
+            PropRead::Absent => {}
         }
     }
 
@@ -1181,58 +1364,80 @@ fn render_message(
         state.assets.push(attachment.asset);
     }
 
+    // Charge this message's own headers, body and file links against the shared
+    // 32 MiB tree budget before assembling already-budgeted embedded children.
+    state.charge_markdown(markdown.len())?;
+
     for embedded in msg_attachments.embedded {
-        let heading = if embedded.label.is_empty() {
-            "### Forwarded Message".to_owned()
-        } else {
-            format!(
-                "### Forwarded Message: {}",
-                mail::safe_header(&embedded.label)
-            )
-        };
         if !markdown.is_empty() {
             markdown.push_str("\n\n");
         }
-        markdown.push_str(&heading);
+        markdown.push_str(&embedded.heading);
         if !embedded.markdown.trim().is_empty() {
             markdown.push_str("\n\n");
-            markdown.push_str(&quote(&embedded.markdown));
+            push_quoted(&mut markdown, &embedded.markdown);
         }
     }
 
     if markdown.len() > MAX_MARKDOWN {
+        state.budget_exceeded = true;
         return Err(error("rendered message exceeds the 32 MiB limit"));
     }
 
     Ok((markdown, subject))
 }
 
+enum RtfDecompress {
+    Ok(Vec<u8>),
+    ExceedsPropertyLimit,
+    ExceedsTreeBudget,
+    Invalid,
+}
+
 /// Decompress an MS-OXRTFCP `PidTagRtfCompressed` (`0x10090102`) payload.
 ///
 /// Supports both `MELA` (uncompressed) and `LZFu` (LZ77 with the standard
 /// 207-byte preloaded RTF dictionary in a 4096-byte ring buffer), capping the
-/// expanded output at [`MAX_TEXT`] bytes.
-fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
+/// expanded output at [`MAX_TEXT`] per property and `remaining_budget` across
+/// the message tree.
+fn decompress_rtf(data: &[u8], remaining_budget: usize) -> RtfDecompress {
     if data.len() < 16 {
-        return None;
+        return RtfDecompress::Invalid;
     }
-    let comp_size = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
-    let raw_size = u32::from_le_bytes(data[4..8].try_into().ok()?) as usize;
+    let Some(comp_size) = data[0..4].try_into().ok().map(u32::from_le_bytes) else {
+        return RtfDecompress::Invalid;
+    };
+    let Some(raw_size) = data[4..8].try_into().ok().map(u32::from_le_bytes) else {
+        return RtfDecompress::Invalid;
+    };
+    let comp_size = comp_size as usize;
+    let raw_size = raw_size as usize;
     let magic = &data[8..12];
     let max_out = MAX_TEXT as usize;
-    if raw_size == 0 || raw_size > max_out || comp_size < 12 {
-        return None;
+    if raw_size == 0 || comp_size < 12 {
+        return RtfDecompress::Invalid;
     }
-    let declared_end = comp_size.checked_add(4)?;
+    if raw_size > max_out {
+        return RtfDecompress::ExceedsPropertyLimit;
+    }
+    if raw_size > remaining_budget {
+        return RtfDecompress::ExceedsTreeBudget;
+    }
+    let Some(declared_end) = comp_size.checked_add(4) else {
+        return RtfDecompress::Invalid;
+    };
     if declared_end > data.len() {
-        return None;
+        return RtfDecompress::Invalid;
     }
     match magic {
         b"MELA" => {
-            if declared_end < 16usize.checked_add(raw_size)? {
-                return None;
+            let Some(need) = 16usize.checked_add(raw_size) else {
+                return RtfDecompress::Invalid;
+            };
+            if declared_end < need {
+                return RtfDecompress::Invalid;
             }
-            Some(data[16..16 + raw_size].to_vec())
+            RtfDecompress::Ok(data[16..16 + raw_size].to_vec())
         }
         b"LZFu" => {
             const INIT_DICT: &[u8] = b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}\
@@ -1254,17 +1459,21 @@ fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
                     }
                     if (flags >> bit) & 1 != 0 {
                         if pos + 2 > end {
-                            return None;
+                            return RtfDecompress::Invalid;
                         }
                         let reference = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
                         pos += 2;
                         let mut offset = (reference >> 4) & 0x0FFF;
                         let length = (reference & 0x0F) + 2;
                         if offset == write_pos {
-                            return (out.len() == raw_size).then_some(out);
+                            return if out.len() == raw_size {
+                                RtfDecompress::Ok(out)
+                            } else {
+                                RtfDecompress::Invalid
+                            };
                         }
                         if out.len().saturating_add(length) > raw_size {
-                            return None;
+                            return RtfDecompress::Invalid;
                         }
                         for _ in 0..length {
                             let byte = ring[offset];
@@ -1282,9 +1491,13 @@ fn decompress_rtf(data: &[u8]) -> Option<Vec<u8>> {
                     }
                 }
             }
-            (out.len() == raw_size).then_some(out)
+            if out.len() == raw_size {
+                RtfDecompress::Ok(out)
+            } else {
+                RtfDecompress::Invalid
+            }
         }
-        _ => None,
+        _ => RtfDecompress::Invalid,
     }
 }
 
@@ -2143,7 +2356,10 @@ mod tests {
         // 3. Truncated LZFu payload whose output stops short of raw_size is rejected.
         let mut truncated = pack_lzfu_literals(encap_rtf);
         truncated.truncate(truncated.len() - 10);
-        assert!(decompress_rtf(&truncated).is_none());
+        assert!(matches!(
+            decompress_rtf(&truncated, MAX_MARKDOWN),
+            RtfDecompress::Invalid
+        ));
     }
 
     #[test]

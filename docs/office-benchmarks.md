@@ -7,20 +7,20 @@ pageClass: compact-tables
 Markitai converts 9 Office, OpenDocument, and RTF formats (`DOCX`, `PPTX`, `XLSX`, `ODT`, `ODS`, `ODP`, `RTF`, legacy `DOC`, and `XLS`) natively in Rust with zero Python, Node, or LibreOffice runtime. It prioritizes structural fidelity, display-formatted numbers, explicit hidden-content warnings, and fast single-binary startup over raw float dumps or heavyweight ML pipelines.
 
 > [!NOTE]
-> **Measurement scope:** All 8 configurations ran in one single-session interleaved warm run (`WARM_ROUNDS=3`) on `Darwin arm64`, plus a separate 5-round interleaved cold single-shot CLI startup sweep. Markitai uses its own native PresentationML reader (`crates/markitai-core/src/formats/office.rs`) for `PPTX` and embeds patched `anydoc 0.2.4` (`vendor/anydoc/MARKITAI-PATCH.md`) plus custom Markdown rendering, OLE2 repair, and metadata extraction for the remaining 8 formats; unpatched crates.io `anydoc-stock 0.2.4` is benchmarked side by side.
+> **Measurement scope:** All 8 configurations ran in one single-session interleaved warm run (`WARM_ROUNDS=3`) on `Darwin arm64`, plus a separate 5-round interleaved cold single-file benchmark-driver startup sweep (for Markitai, invoking the dedicated library-only Rust driver `markitai-office-bench` built with `default-features=false`, not the full packaged `markitai` CLI binary). Markitai uses its own native PresentationML reader (`crates/markitai-core/src/formats/office.rs`) for `PPTX` and embeds patched `anydoc 0.2.4` (`vendor/anydoc/MARKITAI-PATCH.md`) plus custom Markdown rendering, OLE2 repair, and metadata extraction for the remaining 8 formats; unpatched crates.io `anydoc-stock 0.2.4` is benchmarked side by side.
 
 ## Key Takeaways {#key-takeaways}
 
 - **Zero errors across all `263` documents and `9` formats:** Only tool with `0` errors and `0` panics across Canonical (`76`), `SpreadsheetBench V2` (`60`), and `jgm/pandoc` Torture (`127`). Both `anydoc-stock` and `kreuzberg` failed `3/3` legacy `.doc` files, and `kreuzberg` errored on `1/82` Pandoc DOCX files.
 - **#1 unbiased on Pandoc DOCX Torture (`0.912`) & top Canonical quality:** Tied or sole #1 on 7 of 9 canonical formats (`1.000` S3-F1 on `DOCX`, `ODT`, `ODP`, `RTF`, `DOC`, `XLS`; `0.892` on `ODS`), `100.0%` (`70/70`) Title/Author exact match across all 7 OOXML/ODF/RTF formats, and sole tool preserving Excel cell hyperlinks (`1.000`) and uncalculated formula text (`0.613`).
-- **`7.6–10.1 ms` cold CLI startup (`11–15 MiB` RSS):** Roughly `6×–8×` faster cold start than `kreuzberg` (`60–64 ms`), `47×–55×` faster than `markitdown` (`431–477 ms`), and **`160×–220×` faster than `docling` (`1.62–1.74 s`, `359–365 MiB`)**. Warm library median is `0.09–1.77 ms` across canonical formats and `0.74 ms` on real-world financial spreadsheets.
-- **Clear trade-offs on raw floats and niche AST structures:** On `SpreadsheetBench V2`, Markitai applies Excel `number_format` (such as `$618m`, `22%`), so strict raw-float token F1 (`0.642`) trails `kreuzberg` (`0.819`, which echoes raw IEEE-754 floats); accounting for display rounding raises Markitai to `1.0000` text recall and `0.9862` cached-number recall. `pandoc` remains the ceiling on its own `.native` torture fixtures, and `docling` skips hidden slides/sheets by default.
+- **`7.6–10.1 ms` cold single-file benchmark-driver startup (`11–15 MiB` RSS):** Measuring the dedicated library-only Rust driver (`markitai-office-bench`, `default-features=false`; not the full packaged `markitai` CLI binary), cold single-file execution is roughly `6×–8×` faster than `kreuzberg` (`60–64 ms`), `47×–55×` faster than `markitdown` (`431–477 ms`), and **`160×–220×` faster than `docling` (`1.62–1.74 s`, `359–365 MiB`)**. Warm library median is `0.09–1.77 ms` across canonical formats and `0.74 ms` on real-world financial spreadsheets.
+- **Clear trade-offs on raw floats and niche AST structures:** On `SpreadsheetBench V2`, Markitai applies Excel `number_format` (such as `$618m`, `22%`), so strict raw-float token F1 (`0.642`) trails `kreuzberg` (`0.819`, which echoes raw IEEE-754 floats); accounting for display rounding raises Markitai to `1.0000` text recall (`n=53`) and `0.9862` tolerant cached-number presence (`0.9856` consuming 1-to-1 multiset recall across `n=29` numeric workbooks; ground truth is capped at `400×40` cells/sheet). `pandoc` remains the ceiling on its own `.native` torture fixtures, and `docling` skips hidden slides/sheets by default.
 
 ## Which Tool Fits Your Workload? {#which-tool}
 
 | If you need… | Consider |
 |---|---|
-| Broad 9-format Office/ODF/RTF/legacy `DOC`·`XLS` coverage, `~8–10 ms` cold CLI, display-formatted Excel, and `100%` Title/Author metadata | **Markitai** |
+| Broad 9-format Office/ODF/RTF/legacy `DOC`·`XLS` coverage, `~8–10 ms` cold native driver latency, display-formatted Excel, and `100%` Title/Author metadata | **Markitai** |
 | Raw unformatted IEEE-754 floats from `XLSX` without Excel display rounding | **Kreuzberg** |
 | Deepest Pandoc-style `DOCX`/`ODT` AST fidelity when `~90–190 ms` per-file Haskell CLI cost and GPL-2.0+ licensing are acceptable | **Pandoc** |
 | Strict hidden-slide and hidden-sheet omission by default (at `~1.6–1.7 s` cold startup) | **Docling** |
@@ -48,9 +48,9 @@ Programmatic CC0 round-trip suite (`16 DOCX`, `14 PPTX`, `14 XLSX`, `8 ODT`, `6 
 
 ### Real-World Stress: Pandoc Torture (`n=127`) & `SpreadsheetBench V2` (`n=60`) {#real-world-stress}
 
-On Pandoc Torture, reference Markdown derives from Pandoc's own golden `.native` ASTs (`pandoc*` is ceiling reference only). On `SpreadsheetBench V2`, `openpyxl(data_only=True)` ground truth emits raw IEEE-754 floats; `Disp-Num` shows display-rounding-aware cached number recall (`n=28` cached-only numeric workbooks).
+On Pandoc Torture, reference Markdown derives from Pandoc's own golden `.native` ASTs (`pandoc*` is ceiling reference only). On `SpreadsheetBench V2`, `openpyxl(data_only=True)` ground truth emits raw IEEE-754 floats capped at `400` rows × `40` columns per sheet (`13/60` workbooks contain a sheet exceeding `400` rows, while extractors emit complete sheets); `Disp-Num` shows document-wide tolerant cached-number presence (`n=29` cached-only numeric workbooks; non-consuming matching — consuming 1-to-1 multiset recall is `0.9856` for Markitai and `anydoc-stock`, `1.0000` for `kreuzberg`, `0.9998` for `markitdown`, and `0.9962` for `docling`).
 
-| Tool | Pandoc DOCX S3-F1 (82) | Pandoc ODT S3-F1 (45) | SB2 S3-F1 (60) | SB2 Sheet-Comp | SB2 Disp-Num (28) | SB2 Uncalc-Formula (7) |
+| Tool | Pandoc DOCX S3-F1 (82) | Pandoc ODT S3-F1 (45) | SB2 S3-F1 (60) | SB2 Sheet-Comp | SB2 Disp-Num (29) | SB2 Uncalc-Formula (7) |
 |---|---:|---:|---:|---:|---:|---:|
 | **Markitai (`025421bf`)** | **0.912** | **0.916** | 0.642 | **1.000** | 0.9862 | **0.613** |
 | `anydoc-stock 0.2.4` | 0.896 | **0.916** | 0.678 | 0.583 | 0.9858 | 0.000 |
@@ -63,9 +63,9 @@ On Pandoc Torture, reference Markdown derives from Pandoc's own golden `.native`
 - On `SpreadsheetBench V2` cached-only workbooks (`n=53`), Markitai achieves **`1.0000` Text-Word Recall** (tied with `kreuzberg`, ahead of `markitdown` `0.9894`, `anydoc-stock` `0.9176`, and `docling` `0.9150`).
 - On the `7` workbooks containing uncalculated formulas (missing `<v>`), Markitai is the **only** tool that retains `=FORMULA` text (`0.613` vs `0.000` for all peers), which trades against strict raw-value F1 on that 7-file split (`0.443`).
 
-### Cold CLI Startup and Warm Latency {#latency-and-memory}
+### Cold Single-File Benchmark-Driver Startup and Warm Latency {#latency-and-memory}
 
-Cold single-shot CLI measures full process spawn-to-exit wall time (`5` interleaved runs; `p50` ms and peak RSS). Warm library timings show `p50` ms across single-thread persistent workers (`3` interleaved rounds) and worker peak RSS across the full run.
+Cold single-file startup measures full process spawn-to-exit wall time (`5` interleaved runs; `p50` ms and peak RSS). For Markitai, this invokes the dedicated library-only Rust benchmark driver (`markitai-office-bench`, `default-features=false`), not the full packaged `markitai` CLI binary. Warm library timings show `p50` ms across single-thread persistent workers (`3` interleaved rounds) and worker peak RSS across the full run.
 
 | Tool | Cold DOCX (ms / MiB) ↓ | Cold PPTX (ms) ↓ | Cold XLSX (ms) ↓ | Warm SB2 p50 / p95 (ms) ↓ | Warm Pandoc DOCX p50 (ms) ↓ | Worker RSS (MiB) ↓ |
 |---|---:|---:|---:|---:|---:|---:|
@@ -77,7 +77,7 @@ Cold single-shot CLI measures full process spawn-to-exit wall time (`5` interlea
 | `markitdown` | 476.6 / 159 | 434.2 | 431.2 | 23.5 / 1119.0 | 6.74 | 436.1 |
 | `docling` | 1681.2 / 365 | 1622.6 | 1736.9 | 10.6 / 764.0 | 4.06 | 588.7 |
 
-On `ODT` and `RTF`, Markitai cold CLI startup is `7.57 ms` (`12 MiB`) and `7.73 ms` (`11 MiB`) vs `kreuzberg` `63.7 / 63.9 ms` and `pandoc` `172.3 / 176.2 ms`. For batch concurrency and caching behavior, see [Conversion performance](./performance.md).
+On `ODT` and `RTF`, Markitai's cold benchmark-driver startup is `7.57 ms` (`12 MiB`) and `7.73 ms` (`11 MiB`) vs `kreuzberg` `63.7 / 63.9 ms` and `pandoc` `172.3 / 176.2 ms`. For batch concurrency and caching behavior, see [Conversion performance](./performance.md).
 
 ## What Improved Since Baseline (`84fdad67` → `025421bf`) {#before-vs-after}
 
@@ -88,7 +88,7 @@ Paired interleaved comparison inside the exact same session between clean baseli
 - **Native PPTX inline styles & escaping (`0.916 → 0.925` S3-F1, `0.962 → 0.986` Head-F1):** `formats/office.rs` now reads `<a:rPr>` bold/italic/strike/monospace runs and escapes literal `#` headings and `<T>` angle brackets (`canon_pptx_12_inline_styles_escapes`: `0.8718 → 1.0000`).
 - **International currency & FactSet `veryHidden` cache protection:** Unquoted Unicode currency symbols (`¥#,##0`, `€`, `£`, `₩`, `₹`) now format with symbol and grouping (`canon_xlsx_09_cjk_headers_data`: `0.7500 → 1.0000`, lifting canonical XLSX `0.906 → 0.924` and `Tbl-Cell` `0.932 → 0.951`). Skipping enterprise `veryHidden` add-in cache sheets (`__FDSCACHE__`, `XLinkMeta`) with an explicit warning lifted `sb2_052_Task_126_input` from `0.0192 → 0.7210` (`SpreadsheetBench V2` overall `0.630 → 0.642`, `Head-F1` `0.962 → 0.980`).
 - **Legacy `.doc` fixture provenance note:** `canon_doc_02_textedit_table_links.doc` was produced via macOS `textutil`, which strips `<a href>` URL bytes when exporting Word 97 `.doc` (emitting only blue underline `sprmCKul=1` with no `HYPERLINK` fields or `Data` stream). `Link-R = 0.000` reflects the macOS exporter; real Word 97 `HYPERLINK` fields and `Data`-stream hyperlink records are verified directly by `vendor/anydoc` unit tests.
-- **Small latency cost:** Adding metadata parsing and style coalescing added `+0.009–0.045 ms` matched warm median on OOXML/ODF/RTF (`-0.016 ms` faster on `.doc`, flat on Pandoc ODT) and `~0.1–1.1 ms` on cold CLI startup (`7.57–10.1 ms` vs `7.37–9.01 ms`).
+- **Small latency cost & mixed cold deltas:** Adding metadata parsing and style coalescing added `+0.019–0.045 ms` matched warm median on canonical OOXML/ODF/RTF (`+0.009 ms` on `SpreadsheetBench V2`, `+0.013 ms` on Pandoc DOCX, `+0.006 ms` on `.xls`, `-0.016 ms` faster on `.doc`, and flat `-0.000 ms` on Pandoc ODT). On cold single-file benchmark-driver startup, `ODT` **improved** from `8.18 ms` to `7.57 ms` (`-0.61 ms`), while `DOCX`/`PPTX`/`XLSX`/`RTF` added `+0.06–1.1 ms` (`7.73–10.1 ms` vs `7.37–9.01 ms`).
 
 <details>
 <summary>Full matched-document 84fdad67 → 025421bf audit table (all 12 slices)</summary>
@@ -194,7 +194,7 @@ Expand any section below for per-format breakdowns, spreadsheet sub-splits, hidd
 <summary>All 60 workbooks, cached-only (n=53) vs. uncalculated-formula (n=7) sub-splits, and display-format audit</summary>
 
 > [!NOTE]
-> **Display-format vs. raw-float disclosure:** `openpyxl(data_only=True)` emits raw IEEE-754 floats (for example `151.05052187500002` and `0.21818181818181817`). Tools that ignore Excel `number_format` (`kreuzberg`, `markitdown`) match raw floats verbatim here while scoring `0.298`/`0.390` on Canonical `canon_xlsx_05_formatted_numbers` (where Markitai scores `1.000`). Tools that apply Excel display formatting (`markitai`, `anydoc-stock`, `docling` → `151.1`, `22%`, `$618m`) diverge on strict float tokens while achieving near-`100%` value fidelity once display rounding is accounted for.
+> **Display-format, GT cap & numeric-matching disclosures:** `openpyxl(data_only=True)` emits raw IEEE-754 floats (for example `151.05052187500002` and `0.21818181818181817`) and caps ground-truth scanning at **`400` rows × `40` columns per sheet** (`13` of `60` workbooks contain a sheet exceeding `400` rows, while extractors emit complete sheets without that cap, which can penalize precision and absolute F1). Tools that ignore Excel `number_format` (`kreuzberg`, `markitdown`) match raw floats verbatim here while scoring `0.298`/`0.390` on Canonical `canon_xlsx_05_formatted_numbers` (where Markitai scores `1.000`). Tools that apply Excel display formatting (`markitai`, `anydoc-stock`, `docling` → `151.1`, `22%`, `$618m`) diverge on strict float tokens. The `Disp-Rounding Num` column below (`n=29` cached-only numeric workbooks) measures document-wide tolerant numeric presence (non-consuming across Markdown tokens rather than cell-coordinate-bound); recomputing with consuming one-to-one multiset matching gives `0.9856` for Markitai and `anydoc-stock`, `1.0000` for `kreuzberg`, `0.9998` for `markitdown`, and `0.9962` for `docling`.
 
 #### All `SpreadsheetBench V2` Workbooks (`n=60`; Cached-Formula-R `n=33`, Uncalc-Formula-Ret `n=7`)
 
@@ -209,14 +209,14 @@ Expand any section below for per-format breakdowns, spreadsheet sub-splits, hidd
 
 #### Sub-Splits & Display-Rounding-Aware Audit (`n=53` Cached-Only vs. `n=7` Uncalculated Formulas)
 
-| Tool | Cached-Only S3-F1 (53) | Cached-Only Tbl-Cell | Text-Word Recall (53) | Disp-Rounding Num Recall (28) | Uncalc-Split S3-F1 (7) | Uncalc-Formula-Ret (7) |
+| Tool | Cached-Only S3-F1 (53) | Cached-Only Tbl-Cell | Text-Word Recall (53) | Disp-Rounding Num Presence / 1-to-1 (29) | Uncalc-Split S3-F1 (7) | Uncalc-Formula-Ret (7) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0.668 | 0.698 | **1.0000** | 0.9862 | 0.443 | **0.613** |
-| `markitai-baseline-84fdad67` | 0.655 | 0.698 | **1.0000** | 0.9862 | 0.443 | **0.613** |
-| `anydoc-stock` | 0.677 | 0.717 | 0.9176 | 0.9858 | 0.686 | 0.000 |
-| `kreuzberg` | **0.811** | **0.823** | **1.0000** | **1.0000** | **0.879** | 0.000 |
-| `markitdown` | 0.458 | 0.509 | 0.9894 | 0.9998 | 0.276 | 0.000 |
-| `docling` | 0.655 | 0.747 | 0.9150 | 0.9962 | 0.599 | 0.000 |
+| **`markitai-025421bf`** | 0.668 | 0.698 | **1.0000** | 0.9862 / 0.9856 | 0.443 | **0.613** |
+| `markitai-baseline-84fdad67` | 0.655 | 0.698 | **1.0000** | 0.9862 / 0.9856 | 0.443 | **0.613** |
+| `anydoc-stock` | 0.677 | 0.717 | 0.9176 | 0.9858 / 0.9856 | 0.686 | 0.000 |
+| `kreuzberg` | **0.811** | **0.823** | **1.0000** | **1.0000 / 1.0000** | **0.879** | 0.000 |
+| `markitdown` | 0.458 | 0.509 | 0.9894 | 0.9998 / 0.9998 | 0.276 | 0.000 |
+| `docling` | 0.655 | 0.747 | 0.9150 | 0.9962 / 0.9962 | 0.599 | 0.000 |
 
 </details>
 
@@ -276,12 +276,14 @@ Reported separately from visible-content fidelity so intentional security and de
 
 </details>
 
-### Cold Startup & Markitai vs. Upstream `anydoc-stock 0.2.4` {#cold-and-anydoc-delta}
+### Cold Benchmark-Driver Startup & Markitai vs. Upstream `anydoc-stock 0.2.4` {#cold-and-anydoc-delta}
 
 <details>
-<summary>Full 5-format cold CLI matrix and patched vs. unpatched anydoc 0.2.4 comparison</summary>
+<summary>Full 5-format cold benchmark-driver matrix and patched vs. unpatched anydoc 0.2.4 comparison</summary>
 
-#### Cold Single-Shot CLI Startup Latency (`5` Interleaved Runs, Spawn → Exit: `p50 / p95 ms (RSS MiB)`)
+#### Cold Single-File Benchmark-Driver Startup Latency (`5` Interleaved Runs, Spawn → Exit: `p50 / p95 ms (RSS MiB)`)
+
+For Markitai, cold timings measure the dedicated library-only Rust benchmark driver (`markitai-office-bench`, `default-features=false`), not the full packaged `markitai` CLI executable.
 
 | Format | `markitai-025421bf` | `markitai-84fdad67` | `anydoc-stock` | `kreuzberg` | `markitdown` | `docling` | `mammoth` | `pandoc` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

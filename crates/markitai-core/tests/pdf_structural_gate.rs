@@ -971,60 +971,120 @@ fn embedded_jpeg_asset_never_duplicates_jpg_extension() {
 }
 
 fn synthetic_scaling_pdf(num_pages: usize) -> Vec<u8> {
-    let mut streams = Vec::with_capacity(num_pages);
+    let mut pdf = LopdfDoc::with_version("1.7");
+    let pages_id = pdf.new_object_id();
+    let f1 = pdf.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let f2 = pdf.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica-Bold",
+    });
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => f1, "F2" => f2 },
+    };
+    let mut kids = Vec::with_capacity(num_pages);
     for p in 0..num_pages {
         let mut s = String::new();
         s.push_str(&text_op(
             "F2",
             14.0,
             56.0,
-            745.0,
+            758.0,
             &format!("Section {} Synthetic Metrics", p + 1),
         ));
-        for line in 0..10 {
+        for line in 0..24 {
             s.push_str(&text_op(
                 "F1",
-                10.5,
+                9.5,
                 56.0,
-                715.0 - line as f32 * 16.0,
+                736.0 - line as f32 * 13.0,
                 &format!(
-                    "Page {} paragraph line {} records deterministic numeric throughput across linear workloads.",
+                    "Page {} paragraph line {} records deterministic numeric throughput across linear workloads and table grids.",
                     p + 1,
                     line + 1
                 ),
             ));
         }
-        // Small 3-column ruled table on every page.
-        s.push_str("0 0 0 RG 0.75 w\n");
-        for r in 0..=4 {
-            s.push_str(&hline(56.0, 446.0, 520.0 - r as f32 * 22.0));
+        // Two 3-column ruled tables on every page so single-threaded extraction
+        // does substantial real geometry + layout work per page while staying
+        // well below the 16-page and 64 KiB parallel thresholds.
+        for table_idx in 0..2 {
+            let y_top = 410.0 - table_idx as f32 * 175.0;
+            let row_h = 20.0;
+            let rows = 6usize;
+            let y_bot = y_top - rows as f32 * row_h;
+            s.push_str("0 0 0 RG 0.75 w\n");
+            for r in 0..=rows {
+                s.push_str(&hline(56.0, 446.0, y_top - r as f32 * row_h));
+            }
+            for x in [56.0, 186.0, 316.0, 446.0] {
+                s.push_str(&vline(x, y_bot, y_top));
+            }
+            s.push_str("0 g\n");
+            s.push_str(&text_op("F2", 9.0, 64.0, y_top - 14.0, "Metric"));
+            s.push_str(&text_op("F2", 9.0, 194.0, y_top - 14.0, "Baseline"));
+            s.push_str(&text_op("F2", 9.0, 324.0, y_top - 14.0, "Current"));
+            for r in 1..rows {
+                let y = y_top - r as f32 * row_h - 14.0;
+                s.push_str(&text_op(
+                    "F1",
+                    9.0,
+                    64.0,
+                    y,
+                    &format!("T{}-Row-{}", table_idx + 1, r),
+                ));
+                s.push_str(&text_op("F1", 9.0, 194.0, y, &format!("{}.12", p + r)));
+                s.push_str(&text_op("F1", 9.0, 324.0, y, &format!("{}.45", p + r + 1)));
+            }
         }
-        for x in [56.0, 186.0, 316.0, 446.0] {
-            s.push_str(&vline(x, 432.0, 520.0));
-        }
-        s.push_str("0 g\n");
-        s.push_str(&text_op("F2", 9.5, 64.0, 505.0, "Metric"));
-        s.push_str(&text_op("F2", 9.5, 194.0, 505.0, "Baseline"));
-        s.push_str(&text_op("F2", 9.5, 324.0, 505.0, "Current"));
-        for r in 0..3 {
-            let y = 483.0 - r as f32 * 22.0;
-            s.push_str(&text_op("F1", 9.5, 64.0, y, &format!("Row-{}", r + 1)));
-            s.push_str(&text_op("F1", 9.5, 194.0, y, &format!("{}.12", p + r)));
-            s.push_str(&text_op("F1", 9.5, 324.0, y, &format!("{}.45", p + r + 1)));
-        }
-        streams.push(s);
+        let mut stream = Stream::new(Dictionary::new(), s.into_bytes());
+        stream.compress().expect("compress synthetic scaling page");
+        let content_id = pdf.add_object(stream);
+        let page_id = pdf.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources.clone(),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        kids.push(Object::Reference(page_id));
     }
-    build_pdf_pages(&streams)
+    pdf.objects.insert(
+        pages_id,
+        dictionary! {
+            "Type" => "Pages",
+            "Count" => kids.len() as i64,
+            "Kids" => kids,
+        }
+        .into(),
+    );
+    let catalog = pdf.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    pdf.trailer.set("Root", catalog);
+    save_pdf(&mut pdf)
 }
 
 fn extract_pdf_path_with_deadline(
     path: &std::path::Path,
+    iters: usize,
     deadline: Duration,
 ) -> (markitai_core::Document, Duration) {
     let owned = path.to_path_buf();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let (res, cpu) = measure_thread_cpu(|| extract(&owned));
+        let (res, cpu) = measure_thread_cpu(|| {
+            let mut last = None;
+            for _ in 0..iters {
+                last = Some(extract(&owned));
+            }
+            last.expect("at least one iteration")
+        });
         let _ = tx.send((res, cpu));
     });
     let (res, cpu) = rx
@@ -1036,37 +1096,636 @@ fn extract_pdf_path_with_deadline(
 #[test]
 fn pdf_structural_extraction_scales_linearly() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let bytes_n = synthetic_scaling_pdf(20);
-    let bytes_2n = synthetic_scaling_pdf(40);
+    // Stay strictly below both the 16-page and 64 KiB parallel inspection
+    // thresholds so N and 2N execute 100% single-threaded on the calling thread
+    // with zero parallelism jumps or unmeasured worker-thread CPU.
+    let bytes_n = synthetic_scaling_pdf(6);
+    let bytes_2n = synthetic_scaling_pdf(12);
+    assert!(
+        bytes_2n.len() < 64 * 1024,
+        "2N scaling PDF must stay below 64 KiB single-thread threshold, got {} B",
+        bytes_2n.len()
+    );
     let path_n = dir.path().join("scale_n.pdf");
     let path_2n = dir.path().join("scale_2n.pdf");
     std::fs::write(&path_n, &bytes_n).expect("write N");
     std::fs::write(&path_2n, &bytes_2n).expect("write 2N");
 
     let deadline = Duration::from_secs(20);
-    // Warm up once before timed ABBA pairs.
-    let (doc_n, _) = extract_pdf_path_with_deadline(&path_n, deadline);
-    assert!(doc_n.markdown.contains("Section 20 Synthetic Metrics"));
-    let (doc_2n, _) = extract_pdf_path_with_deadline(&path_2n, deadline);
-    assert!(doc_2n.markdown.contains("Section 40 Synthetic Metrics"));
+    // Warm up once before measuring a warm single-iteration baseline so cold
+    // OnceLock/regex initialization never under-calibrates `iters`.
+    let (doc_n, _) = extract_pdf_path_with_deadline(&path_n, 1, deadline);
+    assert!(doc_n.markdown.contains("Section 6 Synthetic Metrics"));
+    let (doc_2n, _) = extract_pdf_path_with_deadline(&path_2n, 1, deadline);
+    assert!(doc_2n.markdown.contains("Section 12 Synthetic Metrics"));
+
+    let (_, warm_n_cpu) = extract_pdf_path_with_deadline(&path_n, 1, deadline);
+    let target_n = Duration::from_millis(40);
+    let iters = if warm_n_cpu >= target_n {
+        1
+    } else {
+        let single_secs = warm_n_cpu.as_secs_f64().max(0.0005);
+        ((target_n.as_secs_f64() / single_secs).ceil() as usize).clamp(1, 64)
+    };
 
     let mut samples = Vec::with_capacity(7);
     for round in 0..7 {
         let (t_n, t_2n) = if round % 2 == 0 {
-            let (_, tn) = extract_pdf_path_with_deadline(&path_n, deadline);
-            let (_, t2n) = extract_pdf_path_with_deadline(&path_2n, deadline);
+            let (_, tn) = extract_pdf_path_with_deadline(&path_n, iters, deadline);
+            let (_, t2n) = extract_pdf_path_with_deadline(&path_2n, iters, deadline);
             (tn, t2n)
         } else {
-            let (_, t2n) = extract_pdf_path_with_deadline(&path_2n, deadline);
-            let (_, tn) = extract_pdf_path_with_deadline(&path_n, deadline);
+            let (_, t2n) = extract_pdf_path_with_deadline(&path_2n, iters, deadline);
+            let (_, tn) = extract_pdf_path_with_deadline(&path_n, iters, deadline);
             (tn, t2n)
         };
         samples.push((t_n, t_2n));
     }
+    let mut n_times: Vec<Duration> = samples.iter().map(|(tn, _)| *tn).collect();
+    n_times.sort();
+    assert!(
+        n_times[n_times.len() / 2] >= Duration::from_millis(16),
+        "single-threaded N workload too small to test scaling reliably: median t_n={:?} (iters={iters})",
+        n_times[n_times.len() / 2]
+    );
     assert_linear_cpu_ratios(
         "pdf-structural-ruled-tables",
         bytes_n.len(),
         bytes_2n.len(),
         &samples,
     );
+}
+
+#[test]
+fn cyclic_separation_color_spaces_never_overflow_stack() {
+    // 1) Direct self-referential `/Separation` alternate (`7 -> 7`).
+    let mut pdf = LopdfDoc::with_version("1.7");
+    let pages_id = pdf.new_object_id();
+    let f1 = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let cs_id = pdf.new_object_id();
+    let fn_id = pdf.add_object(dictionary! {
+        "FunctionType" => 2,
+        "Domain" => vec![0.into(), 1.into()],
+        "C0" => vec![0.into()],
+        "C1" => vec![1.into()],
+        "N" => 1,
+    });
+    pdf.objects.insert(
+        cs_id,
+        Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"Spot".to_vec()),
+            Object::Reference(cs_id),
+            Object::Reference(fn_id),
+        ]),
+    );
+    // 2) Two-object mutual cycle (`a -> b -> a`).
+    let cs_a = pdf.new_object_id();
+    let cs_b = pdf.new_object_id();
+    pdf.objects.insert(
+        cs_a,
+        Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"SpotA".to_vec()),
+            Object::Reference(cs_b),
+            Object::Reference(fn_id),
+        ]),
+    );
+    pdf.objects.insert(
+        cs_b,
+        Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"SpotB".to_vec()),
+            Object::Reference(cs_a),
+            Object::Reference(fn_id),
+        ]),
+    );
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => f1 },
+        "ColorSpace" => dictionary! { "CS_SELF" => cs_id, "CS_MUTUAL" => cs_a },
+    };
+    let ops = concat!(
+        "q /CS_SELF cs 0.5 scn BT /F1 11 Tf 1 0 0 1 56 720 Tm (Self cycle text survives safely.) Tj ET Q\n",
+        "q /CS_MUTUAL cs 0.5 scn BT /F1 11 Tf 1 0 0 1 56 690 Tm (Mutual cycle text survives safely.) Tj ET Q\n",
+        "BT /F1 11 Tf 1 0 0 1 56 660 Tm (Ordinary DeviceGray body paragraph remains readable.) Tj ET\n",
+    );
+    let content_id = pdf.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+    let page_id = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => resources,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+    });
+    pdf.objects.insert(
+        pages_id,
+        dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page_id)] }
+            .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    pdf.trailer.set("Root", catalog);
+
+    let doc = extract_pdf_bytes(&save_pdf(&mut pdf));
+    assert!(doc.markdown.contains("Ordinary DeviceGray body paragraph"));
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("unsupported color space")),
+        "cyclic color space should degrade cleanly to unsupported color space warning: {:?}",
+        doc.warnings
+    );
+}
+
+#[test]
+fn reversed_range_in_type0_and_type4_tint_transforms_never_panics() {
+    let mut pdf = LopdfDoc::with_version("1.7");
+    let pages_id = pdf.new_object_id();
+    let f1 = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let t0_fn = pdf.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 0,
+            "Domain" => vec![0.into(), 1.into()],
+            "Range" => vec![1.into(), 0.into()],
+            "Size" => vec![2.into()],
+            "BitsPerSample" => 8,
+        },
+        vec![0u8, 255u8],
+    ));
+    let t4_fn = pdf.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 4,
+            "Domain" => vec![0.into(), 1.into()],
+            "Range" => vec![1.into(), 0.into()],
+        },
+        b"{ dup mul }".to_vec(),
+    ));
+    let cs0 = pdf.add_object(Object::Array(vec![
+        Object::Name(b"Separation".to_vec()),
+        Object::Name(b"BadT0".to_vec()),
+        Object::Name(b"DeviceGray".to_vec()),
+        Object::Reference(t0_fn),
+    ]));
+    let cs4 = pdf.add_object(Object::Array(vec![
+        Object::Name(b"Separation".to_vec()),
+        Object::Name(b"BadT4".to_vec()),
+        Object::Name(b"DeviceGray".to_vec()),
+        Object::Reference(t4_fn),
+    ]));
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => f1 },
+        "ColorSpace" => dictionary! { "CS0" => cs0, "CS4" => cs4 },
+    };
+    let ops = concat!(
+        "q /CS0 cs 0.5 scn BT /F1 11 Tf 1 0 0 1 56 720 Tm (Type0 reversed range stays safe.) Tj ET Q\n",
+        "q /CS4 cs 0.5 scn BT /F1 11 Tf 1 0 0 1 56 690 Tm (Type4 reversed range stays safe.) Tj ET Q\n",
+        "BT /F1 11 Tf 1 0 0 1 56 660 Tm (Normal body text after reversed range functions.) Tj ET\n",
+    );
+    let content_id = pdf.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+    let page_id = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => resources,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+    });
+    pdf.objects.insert(
+        pages_id,
+        dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page_id)] }
+            .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    pdf.trailer.set("Root", catalog);
+
+    let doc = extract_pdf_bytes(&save_pdf(&mut pdf));
+    assert!(
+        doc.markdown
+            .contains("Normal body text after reversed range")
+    );
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("unsupported color space")),
+        "reversed /Range should degrade cleanly to unsupported color space: {:?}",
+        doc.warnings
+    );
+}
+
+#[test]
+fn indirect_c0_c1_and_type0_17_entry_tint_classification_are_exact() {
+    // 1) Type 2 /Separation with INDIRECT /C0=[1 1 1] (white at tint=0) and
+    //    INDIRECT /C1=[0 0 0] (black at tint=1). Ignoring indirect refs would
+    //    invert C0/C1 and wrongly strip tint=1 black text while missing tint=0 white!
+    let mut pdf = LopdfDoc::with_version("1.7");
+    let pages_id = pdf.new_object_id();
+    let f1 = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let c0_ref = pdf.add_object(Object::Array(vec![1.into(), 1.into(), 1.into()]));
+    let c1_ref = pdf.add_object(Object::Array(vec![0.into(), 0.into(), 0.into()]));
+    let t2_fn = pdf.add_object(dictionary! {
+        "FunctionType" => 2,
+        "Domain" => vec![0.into(), 1.into()],
+        "C0" => Object::Reference(c0_ref),
+        "C1" => Object::Reference(c1_ref),
+        "N" => 1,
+    });
+    let cs_t2 = pdf.add_object(Object::Array(vec![
+        Object::Name(b"Separation".to_vec()),
+        Object::Name(b"BlackInk".to_vec()),
+        Object::Name(b"DeviceRGB".to_vec()),
+        Object::Reference(t2_fn),
+    ]));
+
+    // 2) Type 0 /DeviceGray /Size [17] /BitsPerSample 8 alternating [0, 255, ...]:
+    //    sample 1 at t = 1/16 = 0.0625 is WHITE (missed by 9-knot 0/8..8/8 sampling),
+    //    while sample 0 at t = 0.0 is BLACK.
+    let samples: Vec<u8> = (0..17).map(|i| if i % 2 == 1 { 255 } else { 0 }).collect();
+    let t0_fn = pdf.add_object(Stream::new(
+        dictionary! {
+            "FunctionType" => 0,
+            "Domain" => vec![0.into(), 1.into()],
+            "Range" => vec![0.into(), 1.into()],
+            "Size" => vec![17.into()],
+            "BitsPerSample" => 8,
+        },
+        samples,
+    ));
+    let cs_t0 = pdf.add_object(Object::Array(vec![
+        Object::Name(b"Separation".to_vec()),
+        Object::Name(b"Alt17".to_vec()),
+        Object::Name(b"DeviceGray".to_vec()),
+        Object::Reference(t0_fn),
+    ]));
+
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => f1 },
+        "ColorSpace" => dictionary! { "CST2" => cs_t2, "CST0" => cs_t0 },
+    };
+    let ops = concat!(
+        "q /CST2 cs 1 scn BT /F1 11 Tf 1 0 0 1 56 740 Tm (INDIRECT T2 BLACK TEXT STAYS VISIBLE) Tj ET Q\n",
+        "q /CST2 cs 0 scn BT /F1 11 Tf 1 0 0 1 56 710 Tm (INDIRECT T2 WHITE INJECTION) Tj ET Q\n",
+        "q /CST0 cs 0 scn BT /F1 11 Tf 1 0 0 1 56 680 Tm (TYPE0 KNOT0 BLACK TEXT STAYS VISIBLE) Tj ET Q\n",
+        "q /CST0 cs 0.0625 scn BT /F1 11 Tf 1 0 0 1 56 650 Tm (TYPE0 ONE SIXTEENTH WHITE INJECTION) Tj ET Q\n",
+        "BT /F1 11 Tf 1 0 0 1 56 610 Tm (Ordinary visible paragraph finishes the document.) Tj ET\n",
+    );
+    let content_id = pdf.add_object(Stream::new(Dictionary::new(), ops.as_bytes().to_vec()));
+    let page_id = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => resources,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+    });
+    pdf.objects.insert(
+        pages_id,
+        dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page_id)] }
+            .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    pdf.trailer.set("Root", catalog);
+
+    let doc = extract_pdf_bytes(&save_pdf(&mut pdf));
+    assert!(
+        doc.markdown
+            .contains("INDIRECT T2 BLACK TEXT STAYS VISIBLE"),
+        "indirect C0/C1 black text must be preserved:\n{}",
+        doc.markdown
+    );
+    assert!(
+        doc.markdown
+            .contains("TYPE0 KNOT0 BLACK TEXT STAYS VISIBLE"),
+        "Type 0 black text at t=0 must be preserved:\n{}",
+        doc.markdown
+    );
+    assert!(
+        !doc.markdown.contains("INDIRECT T2 WHITE INJECTION"),
+        "indirect C0/C1 white text at t=0 must be stripped:\n{}",
+        doc.markdown
+    );
+    assert!(
+        !doc.markdown.contains("TYPE0 ONE SIXTEENTH WHITE INJECTION"),
+        "Type 0 white text at t=1/16 must be caught and stripped:\n{}",
+        doc.markdown
+    );
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("PDF hidden text: 2 span(s)")),
+        "expected hidden-text warning for both white injections: {:?}",
+        doc.warnings
+    );
+}
+
+#[test]
+fn aliased_xobjects_and_oversized_functions_are_memoized_and_budget_charged() {
+    // Construct a PDF with:
+    // 1) One compressed 128 KiB Form XObject (> 64 KiB `is_text_only_form` cap)
+    //    aliased under 64 distinct `/XObject` resource names.
+    // 2) One compressed 64 KiB Type 4 function stream (> 4 KiB cap) selected
+    //    200 times via `/CS0 cs`.
+    // Under a tight 2 MiB decompression budget, memoization + bounded
+    // decompression keep total budget consumption tiny (< 256 KiB instead of
+    // inflating 64*128 KiB + 200*64 KiB = ~21 MiB!), AND failed oversized
+    // decodes still visibly charge the shared budget.
+    let mut pdf = LopdfDoc::with_version("1.7");
+    let pages_id = pdf.new_object_id();
+    let f1 = pdf.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+    });
+    let mut big_form_bytes = b"BT /F1 10 Tf (ok) Tj ET ".to_vec();
+    big_form_bytes.resize(128 * 1024, b' ');
+    let mut big_form_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+        },
+        big_form_bytes,
+    );
+    big_form_stream.compress().expect("compress form");
+    let big_form_id = pdf.add_object(big_form_stream);
+
+    let mut xobjects = Dictionary::new();
+    for i in 0..64 {
+        xobjects.set(format!("Alias{i}"), Object::Reference(big_form_id));
+    }
+
+    let mut big_t4_bytes = b"{ dup mul }".to_vec();
+    big_t4_bytes.resize(64 * 1024, b' ');
+    let mut big_t4_stream = Stream::new(
+        dictionary! {
+            "FunctionType" => 4,
+            "Domain" => vec![0.into(), 1.into()],
+            "Range" => vec![0.into(), 1.into()],
+        },
+        big_t4_bytes,
+    );
+    big_t4_stream.compress().expect("compress type4");
+    let big_t4_id = pdf.add_object(big_t4_stream);
+    let cs0 = pdf.add_object(Object::Array(vec![
+        Object::Name(b"Separation".to_vec()),
+        Object::Name(b"OversizedT4".to_vec()),
+        Object::Name(b"DeviceGray".to_vec()),
+        Object::Reference(big_t4_id),
+    ]));
+
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => f1 },
+        "XObject" => xobjects,
+        "ColorSpace" => dictionary! { "CS0" => cs0 },
+    };
+    let mut ops = String::new();
+    for _ in 0..200 {
+        ops.push_str("/CS0 cs 0.5 scn\n");
+    }
+    ops.push_str("0 g\n");
+    ops.push_str(&text_op(
+        "F1",
+        11.0,
+        56.0,
+        700.0,
+        "Body text after aliased XObjects and repeated oversized Type4 color space.",
+    ));
+    let content_id = pdf.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+    let page_id = pdf.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Resources" => resources,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+    });
+    pdf.objects.insert(
+        pages_id,
+        dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page_id)] }
+            .into(),
+    );
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    pdf.trailer.set("Root", catalog);
+    let bytes = save_pdf(&mut pdf);
+
+    let budget_limit = 2 * 1024 * 1024;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("aliased_budget.pdf");
+    std::fs::write(&path, &bytes).expect("write aliased_budget.pdf");
+
+    let (doc, remaining_after) = lopdf::with_decompress_budget(budget_limit, || {
+        let budget = lopdf::current_decompress_budget().expect("active budget");
+        let doc = extract(&path).expect("extract aliased_budget.pdf");
+        (doc, budget.remaining())
+    });
+    assert!(doc.markdown.contains("Body text after aliased XObjects"));
+    let charged = budget_limit - remaining_after;
+    assert!(
+        charged >= 64 * 1024,
+        "oversized Form (64 KiB limit) + Type4 (4 KiB limit) failed decodes must charge the budget, got only {charged} B charged"
+    );
+    assert!(
+        charged < 512 * 1024,
+        "memoization + bounded decompression must prevent repeated re-inflation across 64 aliases / 200 cs ops, but {charged} B was charged"
+    );
+}
+
+#[test]
+fn drifting_baseline_lines_never_panic_in_dot_leader_or_margin_sorting() {
+    // 1) Staircase drifting baselines (`y` descending by 3.0 pt per item while
+    //    `x` decreases, where 0.35 * 10pt = 3.5pt made A≈B, B≈C, A≠C non-transitive)
+    //    on a dot-leader TOC recovery page.
+    let mut toc_ops = String::new();
+    toc_ops.push_str(&text_op("F2", 18.0, 56.0, 750.0, "Contents"));
+    for i in 0..24 {
+        let y = 710.0 - i as f32 * 3.0;
+        let x = 320.0 - (i % 8) as f32 * 30.0;
+        toc_ops.push_str(&text_op(
+            "F1",
+            10.0,
+            x,
+            y,
+            &format!(
+                "Item {} . . . . . . . . . . . . . . . . . . {}",
+                i + 1,
+                i + 1
+            ),
+        ));
+    }
+    let toc_doc = extract_pdf_bytes(&build_pdf_pages(&[toc_ops]));
+    assert!(toc_doc.markdown.contains("Contents"));
+    assert!(toc_doc.markdown.contains("Item 1"));
+
+    // 2) Staircase drifting baselines inside a single-page bottom margin strip.
+    let mut margin_ops = String::new();
+    for i in 0..8 {
+        margin_ops.push_str(&text_op(
+            "F1",
+            11.0,
+            56.0,
+            700.0 - i as f32 * 22.0,
+            &format!(
+                "Primary body paragraph {} ensures enough non-margin content to evaluate single-page chrome.",
+                i + 1
+            ),
+        ));
+    }
+    for i in 0..10 {
+        let y = 48.0 - i as f32 * 2.5;
+        let x = 280.0 - i as f32 * 20.0;
+        margin_ops.push_str(&text_op("F1", 9.0, x, y, &format!("seg{i}")));
+    }
+    let margin_doc = extract_pdf_bytes(&build_pdf_pages(&[margin_ops]));
+    assert!(margin_doc.markdown.contains("Primary body paragraph 1"));
+}
+
+#[test]
+fn single_page_margin_chrome_preserves_footnotes_totals_dates_and_citations() {
+    let body_block = || {
+        let mut s = String::new();
+        for idx in 0..8 {
+            s.push_str(&text_op(
+                "F1",
+                11.0,
+                56.0,
+                700.0 - idx as f32 * 24.0,
+                &format!(
+                    "Body paragraph {} provides substantive domain content well separated from the outer margin.",
+                    idx + 1
+                ),
+            ));
+        }
+        s
+    };
+
+    // 1) Numbered footnotes in smaller type at the bottom margin (`1 ...`, `2 ...`).
+    for footnote in [
+        "1 First footnote explaining sample exclusion criteria.",
+        "2 Patients withdrew consent.",
+    ] {
+        let mut ops = body_block();
+        ops.push_str(&text_op("F1", 9.0, 56.0, 32.0, footnote));
+        let doc = extract_pdf_bytes(&build_pdf_pages(&[ops]));
+        assert!(
+            doc.markdown.contains(footnote),
+            "legitimate numbered footnote must NEVER be stripped:\n{}",
+            doc.markdown
+        );
+    }
+
+    // 2) Invoice totals at the bottom margin — both `Total: $1,234.50` and
+    //    `Total Due        1250` (inline and wide-gutter inside the bottom 11% band).
+    {
+        let mut ops = body_block();
+        ops.push_str(&text_op("F1", 9.0, 56.0, 32.0, "Total: $1,234.50"));
+        let doc = extract_pdf_bytes(&build_pdf_pages(&[ops]));
+        assert!(
+            doc.markdown.contains("Total: $1,234.50"),
+            "invoice total with currency must NEVER be stripped:\n{}",
+            doc.markdown
+        );
+    }
+    {
+        let mut ops = body_block();
+        ops.push_str(&text_op("F1", 9.0, 56.0, 32.0, "Total Due        1250"));
+        let doc = extract_pdf_bytes(&build_pdf_pages(&[ops]));
+        assert!(
+            doc.markdown.contains("Total Due") && doc.markdown.contains("1250"),
+            "bottom invoice total must NEVER be stripped:\n{}",
+            doc.markdown
+        );
+    }
+    {
+        // Tall 1000pt page: y=105 lies inside running.rs's bottom 11% band (<=110pt)
+        // while staying above pdf-inspector's 100pt bare-number band, directly
+        // exercising running.rs's wide-gutter bottom Category D guard.
+        let mut pdf = LopdfDoc::with_version("1.7");
+        let pages_id = pdf.new_object_id();
+        let f1 = pdf.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let resources = dictionary! { "Font" => dictionary! { "F1" => f1 } };
+        let mut ops = String::new();
+        for idx in 0..8 {
+            ops.push_str(&text_op(
+                "F1",
+                11.0,
+                56.0,
+                900.0 - idx as f32 * 24.0,
+                &format!(
+                    "Body paragraph {} provides substantive domain content well separated from the bottom margin.",
+                    idx + 1
+                ),
+            ));
+        }
+        ops.push_str(&text_op("F1", 9.0, 56.0, 105.0, "Total Due"));
+        ops.push_str(&text_op("F1", 9.0, 480.0, 105.0, "1250"));
+        let content_id = pdf.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+        let page_id = pdf.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 1000.into()],
+            "Contents" => content_id,
+        });
+        pdf.objects.insert(
+            pages_id,
+            dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page_id)] }
+                .into(),
+        );
+        let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        pdf.trailer.set("Root", catalog);
+        let doc = extract_pdf_bytes(&save_pdf(&mut pdf));
+        assert!(
+            doc.markdown.contains("Total Due") && doc.markdown.contains("1250"),
+            "wide-gutter bottom invoice total in bottom 11% band must NEVER be stripped:\n{}",
+            doc.markdown
+        );
+    }
+
+    // 3) Standalone / revision dates at the bottom margin.
+    for date_line in ["Revised 12 May 2024", "21 April 2021"] {
+        let mut ops = body_block();
+        ops.push_str(&text_op("F1", 9.0, 56.0, 32.0, date_line));
+        let doc = extract_pdf_bytes(&build_pdf_pages(&[ops]));
+        assert!(
+            doc.markdown.contains(date_line),
+            "standalone date '{date_line}' must NEVER be stripped:\n{}",
+            doc.markdown
+        );
+    }
+
+    // 4) `doi:` and citation content lines at the bottom margin.
+    for citation in [
+        "Source: doi:10.1234/example",
+        "How to cite: Smith (2024), https://doi.org/10.1234/abc",
+    ] {
+        let mut ops = body_block();
+        ops.push_str(&text_op("F1", 9.0, 56.0, 32.0, citation));
+        let doc = extract_pdf_bytes(&build_pdf_pages(&[ops]));
+        assert!(
+            doc.markdown.contains("doi:10.1234/example") || doc.markdown.contains("10.1234/abc"),
+            "citation line '{citation}' must NEVER be stripped:\n{}",
+            doc.markdown
+        );
+    }
+
+    // 5) Genuine top-margin wide-gutter running header with edge folio STILL strips.
+    {
+        let mut ops = body_block();
+        ops.push_str(&text_op("F1", 9.0, 56.0, 764.0, "1116"));
+        ops.push_str(&text_op(
+            "F3",
+            9.0,
+            260.0,
+            764.0,
+            "K. M. Eisenhardt and J. A. Martin",
+        ));
+        let doc = extract_pdf_bytes(&build_pdf_pages(&[ops]));
+        assert!(
+            !doc.markdown.contains("Eisenhardt"),
+            "wide-gutter top running header with edge folio should still strip:\n{}",
+            doc.markdown
+        );
+        assert!(doc.markdown.contains("Body paragraph 1"));
+    }
 }

@@ -62,10 +62,12 @@ sh docs/validation/drivers/windows-check-round38/check-windows.sh clippy -- -D w
 ```
 
 - Every authorized release must rebuild clean release-commit benchmark binaries
-  (never dirty trees), run all five single-session interleaved suites under
-  `.local/benchmarks/{html,pdf,office,ocr,other}-bench/` (storing raw provenance
-  and logs in `.local/`), and refresh all 10 bilingual benchmark pages in lockstep
-  ([html](docs/html-benchmarks.md)/[zh](docs/zh/html-benchmarks.md),
+  (never dirty trees), run all five single-session suites under
+  `.local/benchmarks/{html,pdf,office,ocr,other}-bench/` into fresh `--out-dir`
+  directories (never overwriting historical `results/baseline-*` artifacts; keep raw
+  provenance and logs in `.local/`, recompute matched-subset timings from `per_doc`,
+  and disclose any cross-session comparisons), and refresh all 10 bilingual benchmark
+  pages in lockstep ([html](docs/html-benchmarks.md)/[zh](docs/zh/html-benchmarks.md),
   [pdf](docs/pdf-benchmarks.md)/[zh](docs/zh/pdf-benchmarks.md),
   [office](docs/office-benchmarks.md)/[zh](docs/zh/office-benchmarks.md),
   [ocr](docs/ocr-benchmarks.md)/[zh](docs/zh/ocr-benchmarks.md),

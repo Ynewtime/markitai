@@ -85,15 +85,15 @@ MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' py
 
 Every authorized release (`vX.Y.Z`, per [the release commit](ci.md#the-release-commit)) must run all Tier 1 in-repo regression gates and refresh all five published cross-tool benchmark suites from the clean release commit before tagging or publishing (never use `--allow-dirty` or uncommitted trees):
 
-| Suite | `.local/benchmarks/` harness | Bilingual docs pages (refresh in lockstep) |
+| Suite | `.local/benchmarks/` harness (always pass a fresh `--out-dir` / `--results-dir`) | Bilingual docs pages (refresh in lockstep) |
 |---|---|---|
-| HTML | `.local/benchmarks/html-bench/` (`build_markitai.py`, `run_bench.py`, `compare_before_after.py`) | [html-benchmarks.md](html-benchmarks.md), [zh/html-benchmarks.md](zh/html-benchmarks.md) |
-| PDF | `.local/benchmarks/pdf-bench/` (`build_drivers.py`, `run_bench.py`, `score_and_diagnose.py`) | [pdf-benchmarks.md](pdf-benchmarks.md), [zh/pdf-benchmarks.md](zh/pdf-benchmarks.md) |
-| Office / ODF / RTF | `.local/benchmarks/office-bench/` (`scripts/build_drivers.py`, `scripts/run_bench.py`, `scripts/analyze_results.py`) | [office-benchmarks.md](office-benchmarks.md), [zh/office-benchmarks.md](zh/office-benchmarks.md) |
-| Images & Local OCR | `.local/benchmarks/ocr-bench/` (`build_markitai.py`, `run_bench.py`, `scorer.py`) | [ocr-benchmarks.md](ocr-benchmarks.md), [zh/ocr-benchmarks.md](zh/ocr-benchmarks.md) |
-| Other Formats | `.local/benchmarks/other-bench/` (`scripts/build_drivers.py`, `scripts/run_bench.py`) | [format-benchmarks.md](format-benchmarks.md), [zh/format-benchmarks.md](zh/format-benchmarks.md) |
+| HTML | `.local/benchmarks/html-bench/` (`build_markitai.py`, `run_bench.py --out-dir`, `compare_before_after.py`) | [html-benchmarks.md](html-benchmarks.md), [zh/html-benchmarks.md](zh/html-benchmarks.md) |
+| PDF | `.local/benchmarks/pdf-bench/` (`build_drivers.py`, `run_bench.py --out-dir` / `run_final_*.py`, `score_and_diagnose.py --results-dir` / `score_final_*.py`) | [pdf-benchmarks.md](pdf-benchmarks.md), [zh/pdf-benchmarks.md](zh/pdf-benchmarks.md) |
+| Office / ODF / RTF | `.local/benchmarks/office-bench/` (`scripts/build_drivers.py`, `scripts/run_bench.py --out-dir --baseline-bin`, `scripts/analyze_results.py --results-dir`) | [office-benchmarks.md](office-benchmarks.md), [zh/office-benchmarks.md](zh/office-benchmarks.md) |
+| Images & Local OCR | `.local/benchmarks/ocr-bench/` (`build_markitai.py`, `run_final_bench.py --before-bin --after-bin --out-dir`, `scorer.py`) | [ocr-benchmarks.md](ocr-benchmarks.md), [zh/ocr-benchmarks.md](zh/ocr-benchmarks.md) |
+| Other Formats | `.local/benchmarks/other-bench/` (`scripts/build_drivers.py`, `scripts/run_bench.py --out-dir` / `scripts/run_final_*.py`) | [format-benchmarks.md](format-benchmarks.md), [zh/format-benchmarks.md](zh/format-benchmarks.md) |
 
-- Refresh all 10 EN/ZH benchmark pages in lockstep with verified tables, tool/toolchain versions, and provenance SHA-256 digests, keeping all raw corpora, predictions, logs, and provenance sidecars under ignored `.local/`.
+- Every runner requires an explicit fresh `--out-dir` under `results/` and refuses to overwrite archived `results/baseline-*` evidence. Refresh all 10 EN/ZH benchmark pages in lockstep with verified tables, tool/toolchain versions, matched-subset timings, and provenance SHA-256 digests, keeping all raw corpora, predictions, logs, and provenance sidecars under ignored `.local/`.
 - Keep published `docs/` pages free of personal paths and foreign `--flags` (any flag unknown to `markitai` outside `docs/tests/test_contracts.py`'s `_FOREIGN_FLAGS` fails contract tests).
 - Before committing and tagging, verify the rebuilt site, contract tests, and privacy scan (see [Validation tools](validation/README.md#release-benchmark-refresh) for exact suite commands and provenance checks):
 

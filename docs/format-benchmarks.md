@@ -12,9 +12,9 @@ Markitai converts **EPUB**, **Email** (`.eml` and Outlook `.msg`), **Apple `.num
 ## Key Takeaways {#key-takeaways}
 
 - **#1 across every EPUB metric (`42/42` valid OK):** Ranks #1 on Spine NID (`0.9694`), S3-F1 (`0.9300`), Heading F1 (`0.9883`), and OPF metadata (`0.9940`), while running `1.4×` faster total than `anydoc-stock`, **`9.9×` faster than `markitdown`**, and **`36×` faster than `pypandoc`** (`112.3 ms` vs `4,041.9 ms`).
-- **100% Email fidelity & traversal-clean labels (`.eml` `92` + `.msg` `10`):** Achieves **`1.0000`** Header Exact, Body Term Recall, and Attachment Recall plus `2/2` CID binding and **`100%` security cleanliness** (`12/12` `.eml`, `9/9` `.msg`)—running **`8×` faster** than Python stdlib on `.eml`, **`10.7×` faster** than `extract-msg`, and **`15.5×` faster** than `markitdown` on `.msg`.
+- **100% synthetic Email checks & traversal-clean labels (`.eml` `92` = `12` synthetic + `80` SpamAssassin; `.msg` `10`):** Achieves **`1.0000`** Header, Body Term, and Attachment checks plus `2/2` CID rewrites and clean output across all synthetic security fixtures (**`12/12`** synthetic `.eml` out of `92` total, **`9/9`** valid `.msg`; `0.9586` S3-F1 vs Python stdlib on the `80` SpamAssassin `easy_ham` emails; see [Methodology](#methodology) for scorer scope)—running **`8×` faster** than Python stdlib on `.eml`, **`10.7×` faster** than `extract-msg`, and **`15.5×` faster** than `markitdown` on `.msg`.
 - **Apple `.numbers` (`107` MIT fixtures, `.numbers` only): `16×` faster & `3×` lower RSS than `numbers-parser`:** Decodes **`92/93` (`98.9%`)** valid workbooks, **`4/4`** directory packages, **`92/92`** exact table counts, **`52/52`** merge spans (`14/14` files), and **`0.9963`** cell value equivalence (`134,442` cells) at `0.57 ms` p50 / `172.5 MiB` RSS (vs `9.14 ms` / `515.4 MiB` for Python `numbers-parser`).
-- **Strict security guarantees across Markup & Structured (`65` fixtures):** Blocks **`100%`** of local-file inclusion vectors (`.. include::`, `#+INCLUDE:`, `\input`, `\include`—where default `pypandoc` leaked a local canary on RST `1/2`), rejects `3/3` XML XXE/depth-cap and `2/2` JSON depth-cap inputs (`markitdown` `0/5`), and runs **`12.5×–455×` faster** than Python/Haskell peers.
+- **Output-level security & negative-fixture checks across Markup & Structured (`65` fixtures):** Emits zero canary leaks across all tested local-file inclusion fixtures (`2/2` each on `.. include::`, `#+INCLUDE:`, `\input`/`\include`—where default `pypandoc` leaked a local canary on RST `1/2`), rejects `3/3` XML XXE/depth-cap and `2/2` JSON depth-cap inputs (`markitdown` `0/5`), and runs **`12.5×–455×` faster** than Python/Haskell peers.
 - **Honest trade-offs where peers win:** `numbers-parser` reaches `93/93` valid and `1.0000` exact formatted cells (including locale duration labels vs Markitai's raw seconds); `pypandoc` provides full Pandoc AST fidelity on macro-heavy TeX/Org/RST (and `0.8788` on IPYNB); `nbconvert` provides full Jupyter template rendering (`1.0000` reference, though leaving raw ANSI/`\r` progress escapes on `0/1` clean check).
 
 ## Which Tool Fits Your Workload? {#which-tool}
@@ -28,11 +28,11 @@ Markitai converts **EPUB**, **Email** (`.eml` and Outlook `.msg`), **Apple `.num
 
 ## At a Glance {#at-a-glance}
 
-Each table shows current clean `markitai` (`025421bf`) against peers measured in the same session. `↓` means lower is better; `↑` means higher is better. Expand [Full Results](#full-results) for all 12 format tables and `84fdad67 → 025421bf` verification checks.
+Each table shows current clean `markitai` (`025421bf`) against peers measured in the same session. `↓` means lower is better; `↑` means higher is better. See [What Improved Since Baseline](#before-vs-after) for `84fdad67 → 025421bf` verification checks, and expand [Full Results](#full-results) for all 12 format tables.
 
-### EPUB (`n=43`) & Email (`.eml` `n=92`, `.msg` `n=10`) {#hero-epub-email}
+### EPUB (`n=43`) & Email (`.eml` `n=92` [`12` synth + `80` SA], `.msg` `n=10`) {#hero-epub-email}
 
-| Format & Tool | OK / Err | Neg Rej | Primary Quality | CID / Meta / Attach | Sec Clean | p50 (ms) ↓ | Peak RSS (MiB) ↓ |
+| Format & Tool | OK / Err | Neg Rej | Primary Quality | CID / Meta / Attach | Sec Clean (synth) | p50 (ms) ↓ | Peak RSS (MiB) ↓ |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `EPUB` **Markitai (`025421bf`)** | **42/0** | 1/1 | **0.9694** NID / **0.9300** S3-F1 | **0.9940** OPF / **0.9883** H-F1 | n/a | 0.27 | 58.0 |
 | `EPUB` `anydoc-stock 0.2.4` | 41/1 | 1/1 | 0.9002 NID / 0.8522 S3-F1 | 0.0000 OPF / 0.6827 H-F1 | n/a | **0.23** | **57.8** |
@@ -75,10 +75,10 @@ Measured against `masaccio/numbers-parser` (`93` valid + `14` negative fixtures;
 Paired interleaved comparison inside the same session across all `317` fixtures:
 
 - **EPUB `40/42 → 42/42` valid OK (`0` errors):** Filtering `META-INF/container.xml` `<rootfile>` entries by `application/oebps-package+xml` fixed `epub_pandoc_rootfile-pdf-first`, and handling `image/svg+xml` spine items fixed `epub_w3c_cnt-svg-support` (Spine NID `0.9678 → 0.9694`, S3-F1 `0.9264 → 0.9300`, RSS `60.4 → 58.0 MiB`).
-- **Email `.msg` body `0.8148 → 1.0000` & `100%` traversal-clean labels:** Preferring rich `PidTagHtml` over stub `PidTagBody` (`msg_01`), emitting `Cc:` in Markdown headers, recursively extracting forwarded `ATTACH_EMBEDDED_MSG` (method 5) attachments (`msg_07`), and sanitizing path-traversal display labels brought `.eml` security to `12/12` and `.msg` to `9/9`.
+- **Email `.msg` body `0.8148 → 1.0000` & traversal-clean labels:** Preferring rich `PidTagHtml` over stub `PidTagBody` (`msg_01`), emitting `Cc:` in Markdown headers, recursively extracting forwarded `ATTACH_EMBEDDED_MSG` (method 5) attachments (`msg_07`), and sanitizing path-traversal display labels raised synthetic security cleanliness to `11/12 → 12/12` on synthetic `.eml` (out of `92` total `.eml`) and `8/9 → 9/9` on valid `.msg`.
 - **Apple `.numbers` `88/93 → 92/93` valid, `1/4 → 4/4` directory packages, `44/52 → 52/52` merges:** Fixed two-corner `Some(36)` merge-range ASTs in `vendor/iwork` (`12/14 → 14/14` merge files) and added bounded nested `Index.zip` container support (`neg_rejected` also rose `11/14 → 12/14` by rejecting missing `Metadata/Properties.plist`).
 - **Markup & Structured fidelity jumps:** Stripped Org `:PROPERTIES:` drawers (`Sec 1/2 → 2/2`, F1 `0.8068 → 0.8222`), rendered RST `.. list-table::` / `.. csv-table::` into GFM tables (`0.8734 → 0.8915`), rendered spanned/booktabs TeX tables as clean HTML `<table>` (`0.6355 → 0.7215`), converted IPYNB `text/html` DataFrame outputs (`TR 0.9500 → 1.0000`, F1 `0.7251 → 0.7478`), and stopped over-escaping intraword underscores in XML (`Product_0`: `0.00 → 1.00`).
-- **Flat latency:** Large corpora stayed within `0.96×–1.01×` matched median latency (`epub 1.00×`, `eml 0.96×`, `msg 1.00×`, `numbers 1.01×`, `csv 1.01×`, `ipynb 0.93×`), while micro-fixtures under `0.1 ms` added `0.001–0.025 ms` from richer table/drawer parsing.
+- **Flat latency:** Multi-fixture and larger corpora stayed within `0.93×–1.01×` matched median latency (`ipynb 0.93×`, `eml 0.96×`, `epub 1.00×`, `msg 1.00×`, `numbers 1.01×`, `csv 1.01×`), while micro-fixtures under `0.1 ms` added `0.001–0.025 ms` from richer table/drawer parsing.
 
 <details>
 <summary>Full matched-fixture 84fdad67 → 025421bf audit table (all 12 formats)</summary>
@@ -132,7 +132,9 @@ See [Email (EML and MSG)](./formats.md#email-eml-and-msg) for Markitai's header,
 
 #### `.eml` (`92` Fixtures: `12` Synthetic + `80` SpamAssassin `easy_ham`)
 
-| Tool | OK / Err | Header Exact | Body Term Recall | CID Bound | Attach Recall | Sec Clean | SA F1 vs stdlib | p50 ms | p95 ms | Sum ms | Peak RSS (MiB) |
+Header, Body Term, CID, Attachment, and Security checks run on the `12` synthetic `.eml` fixtures; `SA F1 vs stdlib` runs on the `80` SpamAssassin `easy_ham` emails (`0.9586` for Markitai).
+
+| Tool | OK / Err | Header (12 synth) | Body Term (12 synth) | CID Bound | Attach Recall | Sec Clean (12 synth) | SA F1 vs stdlib (80) | p50 ms | p95 ms | Sum ms | Peak RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-025421bf`** | **92/0** | **1.0000** | **1.0000** | **2/2** | **1.0000** | **12/12** | 0.9586 | **0.062** | 0.125 | **6.4** | **12.9** |
 | `markitai-baseline-84fdad67` | 92/0 | 1.0000 | 1.0000 | 2/2 | 1.0000 | 11/12 | 0.9586 | 0.064 | **0.123** | 6.5 | 12.9 |
@@ -231,7 +233,7 @@ All tools ran in one single-session interleaved run (`rounds=3`, `warmup=2`, `TZ
 | `docutils` | `0.23.2` + `html2text 2025.4.15` | Python, Public Domain / BSD-2 |
 | `stdlib-email-html2text` | CPython `3.13.18` + `html2text 2025.4.15` | Python, PSF / GPL-3.0 *(local peer only)* |
 
-- **Metric definitions:** `Spine NID` measures normalized indel distance across EPUB spine reading order; `OPF Meta` measures normalized title/author/language/date coverage; `Cell Equiv` compares numeric/date values modulo formatting differences while `Cell Exact` requires exact rendered text; `Sec Clean` / `Sec No-Leak` verify zero canary file leaks (`.. include::`, `#+INCLUDE:`, `\input`/`\include`) and zero path-traversal segments (`../`) in attachment paths or labels; `Neg Rej` counts explicit error returns on corrupt, encrypted, XXE, or depth-bomb fixtures. See [Conversion performance](./performance.md) for CLI concurrency and caching behavior.
+- **Metric definitions & scorer scope:** `Spine NID` measures normalized indel distance across EPUB spine reading order; `OPF Meta` measures normalized title/author/language/date coverage; `Cell Equiv` compares numeric/date values modulo formatting differences while `Cell Exact` requires exact rendered text; `Neg Rej` counts explicit error returns on corrupt, encrypted, XXE, or depth-bomb fixtures. On synthetic `.eml` (`12` of `92`) and `.msg` (`9` valid), `Header` checks case-insensitive substring presence across rendered Markdown plus metadata, `Body Term` checks substring presence across rendered Markdown, `CID Bound` counts non-`cid:` Markdown image links up to the expected CID count (without validating exact asset-map bindings), and `Sec Clean` / `Sec No-Leak` verify absence of forbidden canary/traversal substrings (`../`, canary tokens) in rendered Markdown rather than syscall-tracing file reads. See [Conversion performance](./performance.md) for CLI concurrency and caching behavior.
 
 </details>
 

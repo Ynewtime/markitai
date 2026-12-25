@@ -1,6 +1,7 @@
 use crate::{Asset, Document, Error, Result};
 use lopdf::{Dictionary, Object, ObjectId, Stream, content::Content};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 #[path = "pdf/annotations.rs"]
 mod annotations;
@@ -92,16 +93,66 @@ fn password_required() -> Error {
 #[cfg(test)]
 use crate::titles::placeholder_title;
 
-fn decoded(stream: &Stream) -> std::result::Result<Vec<u8>, String> {
+/// Charge failed or over-limit decompression attempts against lopdf's shared
+/// thread-local decompression budget using bounded 64 KiB slices so hostile
+/// streams cannot bypass the document-wide cap by repeatedly failing just past
+/// a per-consumer limit.
+fn charge_decompress_budget(bytes: usize) {
+    let Some(budget) = lopdf::current_decompress_budget() else {
+        return;
+    };
+    let mut to_charge = bytes.min(budget.remaining());
+    if to_charge == 0 {
+        return;
+    }
+    const CHUNK: usize = 64 * 1024;
+    let chunk_len = to_charge.min(CHUNK);
+    let chunk_stream = Stream::new(Dictionary::new(), vec![0u8; chunk_len]);
+    while to_charge > 0 {
+        let remaining = budget.remaining();
+        if remaining == 0 {
+            break;
+        }
+        let step = to_charge.min(remaining);
+        if step >= chunk_len {
+            if chunk_stream
+                .decompressed_content_with_limit(chunk_len)
+                .is_err()
+            {
+                break;
+            }
+            to_charge -= chunk_len;
+        } else {
+            let tail = Stream::new(Dictionary::new(), vec![0u8; step]);
+            let _ = tail.decompressed_content_with_limit(step);
+            break;
+        }
+    }
+}
+
+fn decoded_with_limit(stream: &Stream, max_bytes: usize) -> std::result::Result<Vec<u8>, String> {
+    let limit = max_bytes.min(MAX_STREAM_BYTES);
     if !stream.dict.has(b"Filter") {
-        if stream.content.len() > MAX_STREAM_BYTES {
-            return Err("image stream exceeds the size limit".into());
+        if stream.content.len() > limit {
+            return Err("stream exceeds the size limit".into());
         }
         return Ok(stream.content.clone());
     }
-    stream
-        .decompressed_content_with_limit(MAX_STREAM_BYTES)
-        .map_err(|e| e.to_string())
+    let remaining_before = lopdf::current_decompress_budget().map(|b| b.remaining());
+    match stream.decompressed_content_with_limit(limit) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => {
+            if !matches!(err, lopdf::Error::Unimplemented(_)) {
+                let spent = remaining_before.map_or(limit, |rem| limit.min(rem));
+                charge_decompress_budget(spent);
+            }
+            Err(err.to_string())
+        }
+    }
+}
+
+fn decoded(stream: &Stream) -> std::result::Result<Vec<u8>, String> {
+    decoded_with_limit(stream, MAX_STREAM_BYTES)
 }
 
 /// Colour spaces encoded without colour conversion. ICC-based and calibrated
@@ -167,7 +218,7 @@ fn color_space(
                 .ok_or("indexed color space has an invalid maximum index")?;
             let lookup = match resolved(pdf, &items[3])? {
                 Object::String(bytes, _) => bytes.clone(),
-                Object::Stream(stream) => decoded(stream)?,
+                Object::Stream(stream) => decoded_with_limit(stream, 64 * 1024)?,
                 _ => return Err("indexed color space lookup is malformed".into()),
             };
             let channels = if base == Space::Gray { 1 } else { 3 };
@@ -315,7 +366,7 @@ fn image_bytes(
     Ok(("png", bytes))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct GraphicsState {
     render_mode: i64,
     font_size: f32,
@@ -339,6 +390,8 @@ struct GraphicsState {
     stroke_alpha: f32,
     fill_space: sanitize::ColorSpace,
     stroke_space: sanitize::ColorSpace,
+    fill_paint_unknown: bool,
+    stroke_paint_unknown: bool,
     unknown_compositing: bool,
 }
 
@@ -361,13 +414,15 @@ impl Default for GraphicsState {
             stroke_alpha: 1.0,
             fill_space: sanitize::ColorSpace::Gray,
             stroke_space: sanitize::ColorSpace::Gray,
+            fill_paint_unknown: false,
+            stroke_paint_unknown: false,
             unknown_compositing: false,
         }
     }
 }
 
 impl GraphicsState {
-    fn effective_min_axis_size(self) -> f32 {
+    fn effective_min_axis_size(&self) -> f32 {
         let combined = geometry::concat_matrix(self.matrix, self.text_matrix);
         if combined.iter().take(4).all(|v| v.is_finite()) {
             let x_axis = combined[0].hypot(combined[1]);
@@ -387,7 +442,7 @@ impl GraphicsState {
         }
     }
 
-    fn suspicious(self) -> Option<&'static str> {
+    fn suspicious(&self) -> Option<&'static str> {
         let font_scale = self.font_scale_x.min(self.font_scale_y);
         if matches!(self.render_mode, 3 | 7) {
             Some(INVISIBLE_RENDERING)
@@ -579,6 +634,13 @@ fn named_resource<'a>(
         .find_map(|resources| pdf.get_dict_in_dict(resources, kind).ok()?.get(name).ok())
 }
 
+#[derive(Default)]
+struct InspectCaches {
+    color_spaces: sanitize::ColorSpaceCache,
+    forms: HashMap<ObjectId, std::result::Result<(usize, Arc<Content>), String>>,
+    form_bytes: usize,
+}
+
 fn inspect_content(
     pdf: &lopdf::Document,
     bytes: &[u8],
@@ -587,6 +649,30 @@ fn inspect_content(
     seen_forms: &mut BTreeSet<ObjectId>,
     depth: usize,
     out: &mut PageInspection,
+) -> Option<Content> {
+    let mut caches = InspectCaches::default();
+    inspect_content_cached(
+        pdf,
+        bytes,
+        resources,
+        state,
+        seen_forms,
+        depth,
+        out,
+        &mut caches,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_content_cached(
+    pdf: &lopdf::Document,
+    bytes: &[u8],
+    resources: &[&Dictionary],
+    state: GraphicsState,
+    seen_forms: &mut BTreeSet<ObjectId>,
+    depth: usize,
+    out: &mut PageInspection,
+    caches: &mut InspectCaches,
 ) -> Option<Content> {
     if out.inspected_streams >= 256
         || bytes.len() > MAX_STREAM_BYTES.saturating_sub(out.inspected_bytes)
@@ -615,10 +701,13 @@ fn inspect_content(
         out.incomplete = true;
         return None;
     }
-    inspect_operations(pdf, &content, resources, state, seen_forms, depth, out);
+    inspect_operations(
+        pdf, &content, resources, state, seen_forms, depth, out, caches,
+    );
     Some(content)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_operations(
     pdf: &lopdf::Document,
     content: &Content,
@@ -627,6 +716,7 @@ fn inspect_operations(
     seen_forms: &mut BTreeSet<ObjectId>,
     depth: usize,
     out: &mut PageInspection,
+    caches: &mut InspectCaches,
 ) {
     let mut path = sanitize::contrast::Path::default();
     let mut states = Vec::new();
@@ -640,7 +730,7 @@ fn inspect_operations(
                     out.incomplete = true;
                     return;
                 }
-                states.push(state);
+                states.push(state.clone());
             }
             "Q" => {
                 if let Some(saved) = states.pop() {
@@ -652,7 +742,7 @@ fn inspect_operations(
                 path.visit(operation, &state, &mut out.panels);
             }
             "scn" | "SCN" if name.is_some() => {
-                state.apply_paint(pdf, resources, operation);
+                state.apply_paint(pdf, resources, operation, &mut caches.color_spaces);
                 out.warn(
                     "Pattern paint may contain raster content; pattern streams are not inspected."
                         .into(),
@@ -708,7 +798,7 @@ fn inspect_operations(
                         } else {
                             resources.to_vec()
                         };
-                        let mut form_state = state;
+                        let mut form_state = state.clone();
                         if let Some(scale) = stream
                             .dict
                             .get(b"Matrix")
@@ -724,20 +814,90 @@ fn inspect_operations(
                             }
                             form_state.ctm_scale *= scale;
                         }
-                        match decoded(stream) {
-                            Ok(bytes) => {
-                                let _ = inspect_content(
-                                    pdf,
-                                    &bytes,
-                                    &form_resources,
-                                    form_state,
-                                    seen_forms,
-                                    depth + 1,
-                                    out,
-                                );
+                        if out.inspected_streams >= 256 {
+                            out.warn(
+                                "Expanded page/Form content exceeds the inspection budget.".into(),
+                            );
+                            out.incomplete = true;
+                            seen_forms.remove(&id);
+                            continue;
+                        }
+                        let remaining = MAX_STREAM_BYTES.saturating_sub(out.inspected_bytes);
+                        let cached = if let Some(entry) = caches.forms.get(&id) {
+                            entry.clone()
+                        } else {
+                            let entry = match decoded_with_limit(stream, remaining) {
+                                Ok(bytes) => {
+                                    let len = bytes.len();
+                                    match Content::decode(&bytes) {
+                                        Ok(parsed) => Ok((len, Arc::new(parsed))),
+                                        Err(error) => Err(format!(
+                                            "Content stream inspection failed: {error}"
+                                        )),
+                                    }
+                                }
+                                Err(error) => {
+                                    Err(format!("Form stream inspection failed: {error}"))
+                                }
+                            };
+                            if caches.forms.len() < 256 {
+                                match &entry {
+                                    Ok((len, _))
+                                        if caches.form_bytes.saturating_add(*len)
+                                            <= MAX_STREAM_BYTES =>
+                                    {
+                                        caches.form_bytes += *len;
+                                        caches.forms.insert(id, entry.clone());
+                                    }
+                                    Err(_) => {
+                                        caches.forms.insert(id, entry.clone());
+                                    }
+                                    _ => {}
+                                }
                             }
-                            Err(error) => {
-                                out.warn(format!("Form stream inspection failed: {error}"));
+                            entry
+                        };
+                        match cached {
+                            Ok((len, form_content)) => {
+                                if out.inspected_streams >= 256
+                                    || len > MAX_STREAM_BYTES.saturating_sub(out.inspected_bytes)
+                                {
+                                    out.warn(
+                                        "Expanded page/Form content exceeds the inspection budget."
+                                            .into(),
+                                    );
+                                    out.incomplete = true;
+                                } else {
+                                    out.inspected_bytes += len;
+                                    out.inspected_streams += 1;
+                                    if depth + 1 > 32 {
+                                        out.warn(
+                                            "Form nesting exceeds the inspection limit.".into(),
+                                        );
+                                        out.incomplete = true;
+                                    } else if form_content.operations.len() > MAX_CONTENT_OPERATIONS
+                                    {
+                                        out.warn(
+                                            "Content stream has more operators than the inspection limit."
+                                                .into(),
+                                        );
+                                        out.incomplete = true;
+                                    } else {
+                                        inspect_operations(
+                                            pdf,
+                                            &form_content,
+                                            &form_resources,
+                                            form_state,
+                                            seen_forms,
+                                            depth + 1,
+                                            out,
+                                            caches,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(warning) => {
+                                out.warn(warning);
                                 out.incomplete = true;
                             }
                         }
@@ -751,7 +911,7 @@ fn inspect_operations(
                 }
             }
             _ => {
-                state.apply_paint(pdf, resources, operation);
+                state.apply_paint(pdf, resources, operation, &mut caches.color_spaces);
             }
         }
     }
@@ -2571,6 +2731,30 @@ fn readable_fallback(text: &str) -> bool {
     alphanumeric >= 20 && alphanumeric * 100 >= visible * 55
 }
 
+/// Sort positioned text items into visual lines (top-to-bottom, left-to-right
+/// within each baseline cluster) using strict total orders only — zero
+/// non-transitive tolerance comparators in `sort_by`.
+fn sort_items_by_visual_lines(items: &mut [&pdf_inspector::TextItem]) {
+    items.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    let mut start = 0;
+    while start < items.len() {
+        let anchor_y = items[start].y;
+        let mut max_fs = items[start].font_size.max(1.0);
+        let mut end = start + 1;
+        while end < items.len() {
+            let tol = max_fs.max(items[end].font_size).max(1.0) * 0.35;
+            if (anchor_y - items[end].y).abs() <= tol {
+                max_fs = max_fs.max(items[end].font_size);
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        items[start..end].sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| b.y.total_cmp(&a.y)));
+        start = end;
+    }
+}
+
 /// Rescue clean Table-of-Contents / index pages whose repeated dot-leaders
 /// (including spaced `. . . .` leaders) tripped the page reader's
 /// non-alphanumeric garbage heuristic.
@@ -2611,22 +2795,16 @@ fn recover_dot_leader_page(
             })
             .collect();
         if !text_items.is_empty() {
-            text_items.sort_by(|a, b| {
-                let dy = b.y - a.y;
-                if dy.abs() <= a.font_size.max(b.font_size).max(1.0) * 0.35 {
-                    a.x.total_cmp(&b.x)
-                } else {
-                    b.y.total_cmp(&a.y)
-                }
-            });
+            sort_items_by_visual_lines(&mut text_items);
             let mut sizes: Vec<f32> = text_items.iter().map(|i| i.font_size).collect();
             sizes.sort_by(f32::total_cmp);
             let median_fs = sizes[sizes.len() / 2];
             if text_items[0].font_size >= median_fs * 1.2 {
                 let first_y = text_items[0].y;
+                let first_fs = text_items[0].font_size.max(1.0);
                 let heading_line: String = text_items
                     .iter()
-                    .take_while(|i| (first_y - i.y).abs() <= i.font_size.max(1.0) * 0.35)
+                    .take_while(|i| (first_y - i.y).abs() <= first_fs.max(i.font_size) * 0.35)
                     .map(|i| i.text.trim())
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -2635,19 +2813,25 @@ fn recover_dot_leader_page(
                 }
             }
             let mut joined = String::new();
-            let mut prev_y: Option<f32> = None;
-            let mut prev_fs = 10.0f32;
+            let mut line_anchor_y: Option<f32> = None;
+            let mut line_max_fs = 10.0f32;
             for item in text_items {
-                if let Some(py) = prev_y {
-                    if (py - item.y).abs() > prev_fs.max(item.font_size).max(1.0) * 0.35 {
+                if let Some(anchor_y) = line_anchor_y {
+                    if (anchor_y - item.y).abs() > line_max_fs.max(item.font_size).max(1.0) * 0.35 {
                         joined.push('\n');
-                    } else if !joined.ends_with(' ') && !item.text.starts_with(' ') {
-                        joined.push(' ');
+                        line_anchor_y = Some(item.y);
+                        line_max_fs = item.font_size.max(1.0);
+                    } else {
+                        line_max_fs = line_max_fs.max(item.font_size);
+                        if !joined.ends_with(' ') && !item.text.starts_with(' ') {
+                            joined.push(' ');
+                        }
                     }
+                } else {
+                    line_anchor_y = Some(item.y);
+                    line_max_fs = item.font_size.max(1.0);
                 }
                 joined.push_str(&item.text);
-                prev_y = Some(item.y);
-                prev_fs = item.font_size;
             }
             joined_opt = Some(joined);
         }
@@ -3141,7 +3325,7 @@ fn extract_pages_inner(
             let (mut grids, mut bands, mut marks, charts) =
                 geometry::page_shapes_and_bands(&content.operations, frame, &resources);
             if !inspection.incomplete && inspection.visibility_unknown.is_empty() {
-                let forms = geometry::PageForms::new(pdf, id, &content.operations, frame);
+                let mut forms = geometry::PageForms::new(pdf, id, &content.operations, frame);
                 let mut chart_rects = charts;
                 if first_read {
                     let mut combined: Vec<figures::Candidate> = chart_rects

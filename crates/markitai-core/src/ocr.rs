@@ -1165,6 +1165,7 @@ fn assemble_with(
             sizes,
             &style,
             *cut,
+            &h_rules,
             slope,
             page_cx,
             &mut figures,
@@ -1567,6 +1568,7 @@ fn regions(
     sizes: Sizes,
     style: &Style,
     cut: bool,
+    h_rules: &[[f32; 4]],
     slope: f32,
     page_cx: f32,
     figures: &mut Vec<Figure>,
@@ -1648,7 +1650,7 @@ fn regions(
     // Protect horizontal-ruled tables (no internal vertical gridlines) and
     // clean unruled/zebra-shaded tabular grids from being cut out as figures
     // or having their short numeric cells swallowed as figure labels.
-    let mut table_boxes = page.horizontal_table_boxes(lines, body, slope);
+    let mut table_boxes = page.horizontal_table_boxes_with_rules(lines, h_rules, body, slope);
     table_boxes.extend(aligned_table_boxes(lines, body, slope, page_cx));
     skip.extend(table_boxes.iter().copied());
     let tabular: Vec<bool> = lines

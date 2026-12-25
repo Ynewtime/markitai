@@ -7,14 +7,14 @@ pageClass: compact-tables
 Markitai 直接在 Rust 内核中离线运行本地 OCR，不依赖 Python 或 PyTorch 运行时，同时提供跨平台便携引擎（`qppocr`，在 Apple Silicon Metal GPU 或 CPU 上运行官方 PP-OCRv6 small ONNX 权重）和隔离进程版 macOS Vision（`markitai-vision-reader`）。它优先保证零配置多语种精度、双栏阅读顺序、完整原生图片解码与极小体积，而将历史手写草书与 LaTeX 公式重建明确交由视觉大模型（`--ocr --llm`）。
 
 > [!NOTE]
-> **测试范围：** 全部 7 个套件（Suite 0–6）在 `Darwin arm64`（18 核、128 GB 内存）上通过同一次单会话交替基准运行，严格隔离 `HOME`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR` 并固定 `TZ=UTC`。洁净树编译的 release CLI 二进制 `7841d948`（`31.13 MB`，`git_dirty=false`）与洁净基线 `84fdad67` 及独立 `.venv` 中的 Python 同行（使用相同 PP-OCRv6 ONNX 权重的 `rapidocr 3.10.1`、`ocrmac 1.0.1`、`easyocr 1.7.2`）对比，每行均标注实际执行设备。
+> **测试范围与协议披露：** 洁净树编译的 release CLI 二进制 `7841d948`（`31.13 MB`，`git_dirty=false`）在 `Darwin arm64`（18 核、128 GB 内存）上与独立 `.venv` 中的 Python 同行（使用相同 PP-OCRv6 ONNX 权重的 `rapidocr 3.10.1`、`ocrmac 1.0.1`、`easyocr 1.7.2`）同场评测，严格隔离 `HOME`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR` 并固定 `TZ=UTC`，每行均标注实际执行设备。**执行顺序与基线说明：** Suite 1 的单 PDF 耗时采用 2 轮反序交替测试（Markitai 批处理另行计时），而 Suite 2–5 按固定引擎分块顺序执行（Suite 4–5 中 Markitai 为全新单次批处理进程，Python 同行则在跨 Suite 复用的常驻工作进程中运行，其 `ru_maxrss` 会延续前序套件峰值）。仅 Suite 0、1、5 中的 `markitai-qppocr-metal` 在同一次会话中与 `baseline-84fdad67` 配对运行；其余所有 `84fdad67` 对比（含全部 `markitai-vision` 基线行）均来自先前独立历史会话，下文标 `‡`。
 
 ## 先看结论 {#key-takeaways}
 
-- **`SROIE`（150 张真实票据）与 48 页合成 PDF 全面第一：** `markitai-qppocr-metal`（`Apple Silicon Metal GPU`）在 48 页合成 PDF 上达到 **`0.0022` CER / `0.9984` NID**（双栏阅读顺序 `1.0000`），并在 `SROIE` 上拿下全部指标第一：**`0` 报错、`0.1092` CER (CI)、`0.1628` WER、`0.9039` BoW F1、`0.7324` NID、4 字段实体召回 `98.8%`**（`total` `99.3%`），单张耗时 `0.097 s`——在完全相同的模型权重下比 `rapidocr-ppocrv6` **快 `7.3×`**、峰值内存 **低 `5.7×`**（`787` 对 `4,513 MiB`）。
+- **`SROIE`（150 张真实票据）与 48 页合成 PDF 精度全面第一：** `markitai-qppocr-metal`（`Apple Silicon Metal GPU`）在 48 页合成 PDF 上达到 **`0.0022` CER / `0.9984` NID**（双栏阅读顺序 `1.0000`），并在 `SROIE` 上拿下全部精度指标第一：**`0` 报错、`0.1092` CER (CI)、`0.1628` WER、`0.9039` BoW F1、`0.7324` NID、4 字段实体召回 `98.8%`**（`total` `99.3%`，匹配口径详见[评测方法](#methodology)）。在完全相同的 PP-OCRv6 权重下对比 `rapidocr-ppocrv6`（**CPU**，`0.709 s/张`），`markitai-qppocr` 在 **Metal GPU 上快 `7.3×`**（`0.097 s/张`），在**同为 CPU（NEON CPU）条件下快 `2.4×`**（`0.293 s/张`）。*（SROIE 峰值 RSS 不可直接横向比较：Python 同行工作进程跨越 Suite 1–5 复用，其 `ru_maxrss` 延续了前序套件峰值。）*
 - **唯一零配置四语混排引擎且原生解码 `20/20` 图片格式：** 默认 `ocr.lang: "en"` 在 12 张中日韩与混排图片上取得 **`0.0107` CER**（四语混排 EN+ZH+JA+KO 仅 **`0.0034`**），与显式指定语言完全持平。Markitai 两个后端均原生支持 **`20/20`** 种格式（含 HEIC、AVIF、双页 TIFF、SVG）并自动校正 `90°`/`180°`/`270°` 像素旋转（CER `0.0000–0.0035`，同行普遍为 `0.55–0.87`）。
 - **`0.148 s` 真实冷启动与 `31–76 MB` 磁盘占用：** `markitai-qppocr-metal` 真冷启动仅 **`0.148 s`**（`12 ms` 加载 + Metal），对比首次编译 E5RT 的 Apple Vision 需 **`25.0 s`**、`rapidocr-ppocrv6` 需 `1.305 s`、`easyocr-mps` 需 `3.930 s`。完整磁盘占用仅 **`31.13 MB`**（`vision`）或 **`62.88–76.37 MB`**（`qppocr`），而 `rapidocr` 为 **`340.15 MB`**（`4.5×`）、`easyocr` 为 **`1,321.27 MB`**（`17.3×`）。
-- **纯文本本地 OCR 与 VLM 的清晰边界：** 在 `olmOCR-Bench old_scans`（98 份历史扫描 PDF，含大量 18/19 世纪手写草书）上，所有本地印刷体 OCR 均触及 `12–22%` 天花板（`markitai-qppocr-metal` 居首：`115/526 = 21.9%`，`0.397 s/p`）。在 `old_scans_math`（`36` 份 / `458` 项断言）上，因官方 `MathTest` 要求 LaTeX 定界符（`$...$`/`$$...$$`），所有纯文本本地 OCR 均为 **`0/458 (0.0%)`**；辅助指标公式字母数字召回上，`rapidocr-ppocrv6`（`0.929`）高于 `markitai-qppocr`（`0.870`）。手写草书与 LaTeX 公式场景请启用 `--ocr --llm`。
+- **纯文本本地 OCR 与 VLM 的清晰边界：** 在 `olmOCR-Bench old_scans`（98 份历史扫描 PDF，含大量 18/19 世纪手写草书）上，所有本地印刷体 OCR 均触及 `12–22%` 天花板（`markitai-qppocr-metal` 居首：`115/526 = 21.9%`，`0.397 s/p`）。在 `old_scans_math`（`36` 份 / `458` 项断言）上，因 `MathTest` 要求 LaTeX 定界符（`$...$`/`$$...$$`，本套 OCR 评测按精确字符串定界符提取而非 Playwright+KaTeX 渲染），所有纯文本本地 OCR 均为 **`0/458 (0.0%)`**；辅助指标公式字母数字召回上，`rapidocr-ppocrv6`（`0.929`）高于 `markitai-qppocr`（`0.870`）。手写草书与 LaTeX 公式场景请启用 `--ocr --llm`。
 
 ## 该选哪种引擎？ {#which-tool}
 
@@ -63,43 +63,47 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 |---|---|---:|---:|---:|---:|
 | **`markitai-qppocr-metal`** | Apple Silicon **Metal GPU** | **0.148 s** | **0.148 s** | **0.134 s** *（批处理 0.050）* | 62.88 MB *（核心）* / 76.37 MB *（含韩语）* |
 | **`markitai-qppocr-cpu`** | Apple Silicon **NEON CPU** | 0.253 s | 0.253 s | 0.259 s *（批处理 0.190）* | 62.88 MB *（核心）* / 76.37 MB *（含韩语）* |
-| **`markitai-vision`** | macOS **Vision ANE/GPU** | 25.012 s *（E5RT 编译）* | 0.479 s | 0.230 s *（批处理 0.127）* | **31.13 MB** *（系统内置模型）* |
-| `ocrmac-vision` | macOS **Vision ANE/GPU** | 24.186 s *（全新 Python）* | 0.775 s | 0.133 s *（工作进程）* | 112.63 MB *（不含 Py 44.07）* |
+| **`markitai-vision`** | macOS **Vision ANE/GPU** | 25.012 s *（E5RT 编译）* | 0.479 s‡ | 0.230 s *（批处理 0.127）* | **31.13 MB** *（系统内置模型）* |
+| `ocrmac-vision` | macOS **Vision ANE/GPU** | 24.186 s§ *（全新 Python）* | 0.775 s | 0.133 s *（工作进程）* | 112.63 MB *（不含 Py 44.07）* |
 | `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | 1.305 s | 1.305 s | 0.363 s *（工作进程）* | 340.15 MB *（不含 Py 271.59）* |
 | `easyocr-mps` | Apple Silicon **MPS GPU** | 3.930 s | 3.930 s | 0.357 s *（工作进程）* | 1,321.27 MB *（不含 Py 1,252.72）* |
 
+*‡来自历史 `baseline-84fdad67` 会话实测（`7841d948` 会话未单独重测 Vision 缓存冷启动）。§来自先前全新 Python 二进制的首次 E5RT 观测值，在 `7841d948` 运行脚本中作为常量记录，未在同一次会话重测。*
+
 ## 相比基线版本的改进（`84fdad67` → `7841d948`） {#before-vs-after}
 
-全部 7 项 OCR 与图片管线修复均在同一会话内完成实证验证，**零回归**且 `qppocr-metal` 稳态耗时无任何增加（批处理前后均为 `0.050 s/p`）：
+全部 7 项 OCR 与图片管线修复均**零回归**；其中 `markitai-qppocr-metal` 在 Suite 1 与 Suite 5 中于同一次会话配对对比（批处理稳态由 `0.0499` 变为 `0.0500 s/p`，在三位小数显示精度 `0.050 s/p` 下持平），而 Suite 2–4 及全部 `markitai-vision` 基线行取自先前独立的 `baseline-84fdad67` 会话（跨会话历史对照，下文标 `‡`）：
 
-- **`qppocr` CER 降至 1/11.1（`0.0245 → 0.0022`），`vision` CER 降至 1/16.5（`0.0675 → 0.0041`）：** 保护带横线表格不被插图裁切逻辑误删（`numbers` 表格 CER 在 `qppocr` 上降低 **20.8×**、在 `vision` 上降低 **41×**；`cjk` 分别降低 **3.8×** 与 **7.4×**），同时修复双栏下方跨栏页脚归属，使 `qppocr` 双栏阅读顺序 NID 从 `0.9895` 提升至 **`1.0000`**。
-- **`SROIE` 600-DPI 报错清零（`24 → 0`，`16.0% → 0.0%`）并拿下全指标第一：** 放宽独立图片像素上限以支持 `34.81 MP` 标准 600-DPI A4 扫描（同时保留 `>64 MP` 预分配解压炸弹拦截），`qppocr-metal` CER_ci 由 `0.2392` 降至 **`0.1092`**，4 字段实体召回由 `82.2%` 升至 **`98.8%`**（`vision`：`81.0% → 96.2%`）。
-- **修复 `qppocr` `ROT180` / `ROT270` 倒置识别：** 对与整页朝向共识冲突的行重新翻转识别，将 `ROT180` CER 由 `0.3263` 降至 **`0.0035`**（`-98.9%`），`ROT270` 由 `0.1509` 降至 **`0.0035`**（`-97.7%`）。
-- **Vision 零配置 CJK 误差降至 1/4.9 且提速 `29–35%`：** 将纯数字行移出 `en-US` 置信判定后，`markitai-vision` 零配置 CJK CER 从 `0.1420` 降至 **`0.0289`**（`zh_table`：`0.318 → 0.013`，降 `24×`；四语 `mixed`：`0.419 → 0.099`，降 `4.2×`），Suite 1 批处理提速 `28.7%`（`0.178 → 0.127 s/p`），`old_scans` 提速 `35%`（`1.386 → 0.906 s/p`，通过率 `20.9% → 21.7%`）。
-- **彻底消除误判斜杠为粗斜体 `***`（`7/20 → 0/20`）：** 像素倾斜检测器现跳过非字母标点词元，`/` 分隔符不再输出 `*** / ZH / JA / ***`。
+- **`qppocr` CER 降至 1/11.3（`0.0245 → 0.0022`，`-91.2%`），`vision` CER‡ 降至 1/16.3（`0.0675 → 0.0041`，`-93.9%`）：** 保护带横线表格不被插图裁切逻辑误删（`numbers` 表格 CER 在 `qppocr` 上降低 **20.9×**、在 `vision`‡ 上降低 **40.9×**；`cjk` 分别降低 **3.8×** 与 **7.4×**‡），同时修复双栏下方跨栏页脚归属，使 `qppocr` 双栏阅读顺序 NID 从 `0.9895` 提升至 **`1.0000`**。
+- **`SROIE` 600-DPI 报错清零（`24 → 0`，`16.0% → 0.0%`）并拿下全精度指标第一：** 放宽独立图片像素上限以支持 `34.81 MP` 标准 600-DPI A4 扫描（同时保留 `>64 MP` 预分配解压炸弹拦截），`qppocr-metal` CER_ci 由 `0.2392` 降至 **`0.1092`**，4 字段实体召回由 `82.2%` 升至 **`98.8%`**（`vision`‡：`81.0% → 96.2%`）。
+- **修复 `qppocr` `ROT180` / `ROT270` 倒置识别‡：** 对与整页朝向共识冲突的行重新翻转识别，将 `ROT180` CER 由 `0.3263` 降至 **`0.0035`**（`-98.9%`），`ROT270` 由 `0.1509` 降至 **`0.0035`**（`-97.7%`）。
+- **Vision 零配置 CJK 误差降至 1/4.9 且提速 `28.9%–34.7%`‡：** 将纯数字行移出 `en-US` 置信判定后，`markitai-vision` 零配置 CJK CER 从 `0.1420` 降至 **`0.0289`**（`zh_table`：`0.318 → 0.013`，降 `24.5×`；四语 `mixed`：`0.419 → 0.099`，降 `4.2×`），Suite 1 批处理提速 `28.9%`（`0.1783 → 0.1267 s/p`），`old_scans` 提速 `34.7%`（`1.386 → 0.906 s/p`，通过率 `20.9% → 21.7%`）。
+- **Markitai 输出中误判斜杠为粗斜体 `***` 清零（`7/20 → 0/20`）‡：** 像素倾斜检测器现跳过非字母标点词元，`/` 分隔符不再输出 `*** / ZH / JA / ***`（仅统计 Markitai 输出；Suite 3 基线为跨会话对照）。
 
 <details>
 <summary>完整 84fdad67 → 7841d948 改进审计表（全部 17 项核心指标）</summary>
 
+下表所有倍率与降幅均按原始全精度 JSON 数值计算。标 `‡` 的行对比先前独立的 `baseline-84fdad67` 会话，而非同场配对基线二进制。
+
 | 套件 / 指标 | 后端 | 基线（`84fdad67`） | 终版（`7841d948`） | 变化 |
 |---|---|---:|---:|---|
-| Suite 1：48 页合成 PDF 汇总 CER ↓ | `qppocr-metal` | 0.0245 | **0.0022** | 误差 -91.0%（11.1× 降低） |
-| Suite 1：48 页合成 PDF WER / NID | `qppocr-metal` | 0.0300 / 0.9872 | **0.0078 / 0.9984** | WER -74.0% / NID +1.12 pp |
-| Suite 1：`numbers` 表格 CER ↓ | `qppocr-metal` | 0.0645 | **0.0031** | 误差 -95.2%（20.8× 降低） |
+| Suite 1：48 页合成 PDF 汇总 CER ↓ | `qppocr-metal` | 0.0245 | **0.0022** | 误差 -91.2%（11.3× 降低） |
+| Suite 1：48 页合成 PDF WER / NID | `qppocr-metal` | 0.0300 / 0.9872 | **0.0078 / 0.9984** | WER -73.9% / NID +1.12 pp |
+| Suite 1：`numbers` 表格 CER ↓ | `qppocr-metal` | 0.0645 | **0.0031** | 误差 -95.2%（20.9× 降低） |
 | Suite 1：`cjk` 扫描 PDF CER ↓ | `qppocr-metal` | 0.0377 | **0.0099** | 误差 -73.7%（3.8× 降低） |
 | Suite 1：`columns` 阅读顺序 NID ↑ | `qppocr-metal` | 0.9895 | **1.0000** | +1.05 pp（100% 完美） |
-| Suite 1：48 页合成 PDF 汇总 CER ↓ | `vision`（默认） | 0.0675 | **0.0041** | 误差 -93.9%（16.5× 降低） |
-| Suite 1：`numbers` / `cjk` CER ↓ | `vision`（默认） | 0.217 / 0.217 | **0.0053 / 0.0293** | 误差分别降 41× / 7.4× |
-| Suite 1：48 页批处理热态速度 ↓ | `vision`（默认） | 0.178 s/p | **0.127 s/p** | 提速 -28.7% |
-| Suite 2：零配置 CJK（12 图）CER ↓ | `vision`（默认） | 0.1420 | **0.0289** | 误差 -79.6%（4.9× 降低） |
-| Suite 2：`zh_table` / `mixed`（4 语）CER ↓ | `vision`（默认） | 0.318 / 0.419 | **0.013 / 0.099** | 误差分别降 24× / 4.2× |
-| Suite 3：`ROT180` / `ROT270` CER ↓ | `qppocr-metal` | 0.3263 / 0.1509 | **0.0035 / 0.0035** | 误差 -98.9% / -97.7% |
-| Suite 3：误判斜杠 `***` 图片数 ↓ | `qppocr` & `vision` | 7 / 20 张 | **0 / 20 张** | 100% 消除 |
-| Suite 4：`olmOCR old_scans`（526 断言） ↑ | `qppocr-metal` | 112/526 (21.3%) | **115/526 (21.9%)** | +0.6 pp（全场第一） |
-| Suite 4：`olmOCR old_scans` 通过 / 速度 | `vision`（默认） | 110 (20.9%), 1.386 s/p | **114 (21.7%), 0.906 s/p** | +0.8 pp 且提速 35% |
-| Suite 5：`SROIE`（150 票据）报错数 ↓ | `qppocr` & `vision` | 24 / 150 (16.0%) | **0 / 150 (0.0%)** | 600-DPI A4 全数修复 |
-| Suite 5：`SROIE` CER_ci / WER / BoW / Ent4 | `qppocr-metal` | 0.2392 / 0.2832 / 0.8403 / 82.2% | **0.1092 / 0.1628 / 0.9039 / 98.8%** | 全部工具所有指标第一 |
-| Suite 5：`SROIE` CER_ci / WER / BoW / Ent4 | `vision`（默认） | 0.2467 / 0.2926 / 0.8353 / 81.0% | **0.1213 / 0.1831 / 0.8910 / 96.2%** | CER -50.8% / Ent4 +15.2 pp |
+| Suite 1：48 页合成 PDF 汇总 CER ↓‡ | `vision`（默认） | 0.0675‡ | **0.0041** | 误差 -93.9%（16.3× 降低）‡ |
+| Suite 1：`numbers` / `cjk` CER ↓‡ | `vision`（默认） | 0.217 / 0.217‡ | **0.0053 / 0.0293** | 误差分别降 40.9× / 7.4×‡ |
+| Suite 1：48 页批处理热态速度 ↓‡ | `vision`（默认） | 0.1783 s/p‡ | **0.1267 s/p** | 提速 -28.9%‡ |
+| Suite 2：零配置 CJK（12 图）CER ↓‡ | `vision`（默认） | 0.1420‡ | **0.0289** | 误差 -79.6%（4.9× 降低）‡ |
+| Suite 2：`zh_table` / `mixed`（4 语）CER ↓‡ | `vision`（默认） | 0.318 / 0.419‡ | **0.013 / 0.099** | 误差分别降 24.5× / 4.2×‡ |
+| Suite 3：`ROT180` / `ROT270` CER ↓‡ | `qppocr-metal` | 0.3263 / 0.1509‡ | **0.0035 / 0.0035** | 误差 -98.9% / -97.7%‡ |
+| Suite 3：误判斜杠 `***` 图片数 ↓‡ | `qppocr` & `vision` | 7 / 20 张‡ | **0 / 20 张** | 100% 消除（仅查 Markitai）‡ |
+| Suite 4：`olmOCR old_scans`（526 断言） ↑‡ | `qppocr-metal` | 112/526 (21.3%)‡ | **115/526 (21.9%)** | +0.6 pp（全场第一）‡ |
+| Suite 4：`olmOCR old_scans` 通过 / 速度‡ | `vision`（默认） | 110 (20.9%), 1.386 s/p‡ | **114 (21.7%), 0.906 s/p** | +0.8 pp 且提速 -34.7%‡ |
+| Suite 5：`SROIE`（150 票据）报错数 ↓ | `qppocr` & `vision`‡ | 24 / 150 (16.0%) | **0 / 150 (0.0%)** | 600-DPI A4 全数修复 |
+| Suite 5：`SROIE` CER_ci / WER / BoW / Ent4 | `qppocr-metal` | 0.2392 / 0.2832 / 0.8403 / 82.2% | **0.1092 / 0.1628 / 0.9039 / 98.8%** | 全部工具精度指标第一 |
+| Suite 5：`SROIE` CER_ci / WER / BoW / Ent4‡ | `vision`（默认） | 0.2467 / 0.2926 / 0.8353 / 81.0%‡ | **0.1213 / 0.1831 / 0.8910 / 96.2%** | CER -50.8% / Ent4 +15.2 pp‡ |
 
 </details>
 
@@ -118,12 +122,12 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 |---|---|---:|---:|---:|---:|---:|
 | **`markitai-qppocr-metal`** | Apple Silicon **Metal GPU** | **0.148 s** *（12 ms 加载 + Metal）* | **0.148 s** | **0.134 s** CLI / **0.050 s/p** 批处理 | **0.409 s** CLI | 277 |
 | **`markitai-qppocr-cpu`** | Apple Silicon **NEON CPU** | 0.253 s | 0.253 s | 0.259 s CLI / 0.190 s/p 批处理 | 0.547 s CLI | 531 |
-| **`markitai-vision`** | macOS **Vision ANE/GPU** | 25.012 s *（新 CDHash E5RT：24,469 ms）* | 0.479 s | 0.230 s CLI / 0.127 s/p 批处理 | 0.722 s CLI | **37*** |
+| **`markitai-vision`** | macOS **Vision ANE/GPU** | 25.012 s *（新 CDHash E5RT：24,469 ms）* | 0.479 s‡ | 0.230 s CLI / 0.127 s/p 批处理 | 0.722 s CLI | **37*** |
 | `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | 1.305 s *（0.716 初始化 + 0.588 首推）* | 1.305 s | 0.363 s *（工作进程）* | 0.553 s *（工作进程）* | 1,659 |
-| `ocrmac-vision` | macOS **Vision ANE/GPU** | 24.186 s *（全新 Python 首次运行）* | 0.775 s *（0.541 + 0.234）* | 0.133 s *（工作进程）* | 0.829 s *（工作进程）* | 466 |
+| `ocrmac-vision` | macOS **Vision ANE/GPU** | 24.186 s§ *（全新 Python 首次运行）* | 0.775 s *（0.541 + 0.234）* | 0.133 s *（工作进程）* | 0.829 s *（工作进程）* | 466 |
 | `easyocr-mps` | Apple Silicon **MPS GPU** | 3.930 s *（3.342 初始化 + 0.587 首推）* | 3.930 s | 0.357 s *（工作进程）* | 1.001 s *（工作进程）* | 1,575 |
 
-*\*父进程 CLI RSS；`markitai-vision` 将 Apple Vision 隔离在可终止的 `markitai-vision-reader` 子进程内（详见[本地 OCR 说明](../ocr.md#backends)）。*
+*\*父进程 CLI RSS；`markitai-vision` 将 Apple Vision 隔离在可终止的 `markitai-vision-reader` 子进程内（详见[本地 OCR 说明](../ocr.md#backends)）。‡来自历史 `baseline-84fdad67` 会话实测（`7841d948` 会话未单独重测）。§来自先前全新 Python 二进制的首次 E5RT 观测值，在 `7841d948` 运行脚本中作为常量记录，未在同一次会话重测。*
 
 </details>
 
@@ -180,16 +184,16 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 
 #### Suite 3：独立图片格式解码与朝向矩阵（`20` 张图）
 
-测试格式：`PNG`、`JPEG`、`WebP`、`HEIC`、`TIFF`（单页与双页）、`AVIF`、`GIF`、`BMP`、`SVG`，外加 `90°`/`180°`/`270°` 像素旋转与 `JPEG EXIF-6`。格式边界详见[图片与共享资源](../images.md#format-specifics)。
+测试格式：`PNG`、`JPEG`、`WebP`、`HEIC`、`TIFF`（单页与双页）、`AVIF`、`GIF`、`BMP`、`SVG`，外加 `90°`/`180°`/`270°` 像素旋转与 `JPEG EXIF-6`。格式边界详见[图片与共享资源](../images.md#format-specifics)。归档的 `7841d948` 运行脚本仅在 Markitai 输出上检查 `***`（任意字面 `***` 出现次数），因此同行行记为 `n/m`（未测）。
 
-| 引擎 | 成功解码 | 原生支持格式 | 英文格式 CER ↓ | 多语卡片 CER ↓ | 双页 TIFF BoW F1 ↑ | `ROT90` CER ↓ | `ROT180` CER ↓ | `ROT270` CER ↓ | `EXIF-6` CER ↓ | 误判 `***` |
+| 引擎 | 成功解码 | 原生支持格式 | 英文格式 CER ↓ | 多语卡片 CER ↓ | 双页 TIFF BoW F1 ↑ | `ROT90` CER ↓ | `ROT180` CER ↓ | `ROT270` CER ↓ | `EXIF-6` CER ↓ | Markitai `***` |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`markitai-qppocr-metal`** | **20/20** | 全部 10 种含 HEIC/AVIF/双页 TIFF/**SVG** | 0.0058 | **0.0057** | **0.9707** | **0.0000** | **0.0035** | **0.0035** | 0.0070 | **0** |
 | **`markitai-qppocr-cpu`** | **20/20** | 全部 10 种含 HEIC/AVIF/双页 TIFF/**SVG** | 0.0058 | **0.0057** | **0.9707** | **0.0000** | **0.0035** | **0.0035** | 0.0070 | **0** |
 | **`markitai-vision`** | **20/20** | 全部 10 种含 HEIC/AVIF/双页 TIFF/**SVG** | **0.0000** | 0.1477 | 0.8858 | **0.0000** | **0.0000** | **0.0000** | **0.0000** | **0** |
-| `rapidocr-ppocrv6` | 19/20 | 9/10 *（不支持 SVG；HEIC 依赖 `pillow-heif`）* | 0.0039 | 0.1307 | 0.9032 | 0.7228 | 0.7228 | 0.5579 | 0.0070 | 0 |
-| `ocrmac-vision` | 19/20 | 9/10 *（不支持 SVG；HEIC 依赖 `pillow-heif`）* | **0.0000** | 0.3684 | 0.6519 | 0.7228 | 0.7193 | 0.5544 | **0.0000** | 0 |
-| `easyocr-mps` | 19/20 | 9/10 *（不支持 SVG；HEIC 依赖 `pillow-heif`）* | 0.0596 | 0.5010 | 0.5949 | 0.8596 | 0.8596 | 0.8702 | 0.0912 | 0 |
+| `rapidocr-ppocrv6` | 19/20 | 9/10 *（不支持 SVG；HEIC 依赖 `pillow-heif`）* | 0.0039 | 0.1307 | 0.9032 | 0.7228 | 0.7228 | 0.5579 | 0.0070 | n/m |
+| `ocrmac-vision` | 19/20 | 9/10 *（不支持 SVG；HEIC 依赖 `pillow-heif`）* | **0.0000** | 0.3684 | 0.6519 | 0.7228 | 0.7193 | 0.5544 | **0.0000** | n/m |
+| `easyocr-mps` | 19/20 | 9/10 *（不支持 SVG；HEIC 依赖 `pillow-heif`）* | 0.0596 | 0.5010 | 0.5949 | 0.8596 | 0.8596 | 0.8702 | 0.0912 | n/m |
 
 </details>
 
@@ -199,7 +203,7 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 <summary>98 份历史 PDF（526 项断言）与 36 份数学扫描 PDF（458 项断言；纯本地 OCR 公平口径）</summary>
 
 > [!NOTE]
-> **纯文本本地 OCR 与 VLM 的边界说明：** `old_scans` 包含大量 18/19 世纪手写草书信件，所有本地印刷体 OCR 引擎均受限于 `~12–22%` 天花板。`old_scans_math` 的官方 `olmOCR-Bench` `MathTest` 要求输出 LaTeX 定界符（`$...$` / `$$...$$`），纯文本本地 OCR 均不生成 LaTeX（全部工具如实为 `0/458`）。评测时在 `old_scans_math` 上关闭了 `ocr.per_page_routing`（`false`），以保证 15 份带隐藏文本层的混合 PDF 按纯 OCR 口径公平对比。手写草书与 LaTeX 公式场景请启用 `--ocr --llm`。
+> **纯文本本地 OCR 边界与评分器口径：** `old_scans` 包含大量 18/19 世纪手写草书信件，所有本地印刷体 OCR 引擎均受限于 `~12–22%` 天花板。`old_scans_math` 的 `olmOCR-Bench` `MathTest` 要求输出 LaTeX 定界符（`$...$` / `$$...$$`）；本套 OCR 评测采用精确 LaTeX 定界符字符串提取而非启动 Playwright+KaTeX（不同于完整 [PDF 抽取基准](./pdf-benchmarks.md) 评分器），且所有纯文本本地 OCR 均输出零个公式块（两种口径下均为 `0/458`）。评测时在 `old_scans_math` 上关闭了 `ocr.per_page_routing`（`false`），以保证 15 份带隐藏文本层的混合 PDF 按纯 OCR 口径公平对比。Suite 4 与 Suite 5 按固定引擎分块顺序执行，将全新 Markitai 批处理进程与跨套件复用的常驻 Python 工作进程对比（后者 `ru_maxrss` 延续前序套件峰值，下文标 `†`）。手写草书与 LaTeX 公式场景请启用 `--ocr --llm`。
 
 #### Part B1：`old_scans`（`98` 份历史 PDF，`526` 项官方断言）
 
@@ -208,20 +212,20 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 | **`markitai-qppocr-metal`** | Apple Silicon **Metal GPU** | **115/526 (21.9%)** | **44 (15.8%)** | 47 (67.1%) | **24 (13.6%)** | **0.397** | **38.9** | 3,601 |
 | **`markitai-qppocr-cpu`** | Apple Silicon **NEON CPU** | **115/526 (21.9%)** | **44 (15.8%)** | 47 (67.1%) | **24 (13.6%)** | 0.919 | 90.1 | 3,405 |
 | **`markitai-vision`** | macOS **Vision ANE/GPU** | 114/526 (21.7%) | 42 (15.1%) | 54 (77.1%) | 18 (10.2%) | 0.906 | 88.7 | 2,737 |
-| `ocrmac-vision` | macOS **Vision ANE/GPU**（原生） | 102/526 (19.4%) | 40 (14.3%) | 47 (67.1%) | 15 (8.5%) | 1.228 | 120.3 | **2,486** |
-| `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | 97/526 (18.4%) | 40 (14.3%) | 37 (52.9%) | 20 (11.3%) | 0.803 | 78.7 | 4,513 |
-| `easyocr-mps` | Apple Silicon **MPS GPU** | 62/526 (11.8%) | 4 (1.4%) | **55 (78.6%)** | 3 (1.7%) | 1.818 | 178.2 | 4,595 |
+| `ocrmac-vision` | macOS **Vision ANE/GPU**（原生） | 102/526 (19.4%) | 40 (14.3%) | 47 (67.1%) | 15 (8.5%) | 1.228 | 120.3 | 2,486† |
+| `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | 97/526 (18.4%) | 40 (14.3%) | 37 (52.9%) | 20 (11.3%) | 0.803 | 78.7 | 4,513† |
+| `easyocr-mps` | Apple Silicon **MPS GPU** | 62/526 (11.8%) | 4 (1.4%) | **55 (78.6%)** | 3 (1.7%) | 1.818 | 178.2 | 4,595† |
 
-#### Part B2：`old_scans_math`（`36` 份历史数学扫描，`458` 项官方 `math` 断言）
+#### Part B2：`old_scans_math`（`36` 份历史数学扫描，`458` 项 `math` 断言）
 
-| 引擎 | 设备标签 | 官方 `olmOCR` Math 通过 ↑ | 辅助诊断：公式字母数字词元召回 | 均值 s/p ↓ | 峰值内存 (MiB) |
+| 引擎 | 设备标签 | 精确公式定界符通过 ↑ | 辅助诊断：公式字母数字词元召回 | 均值 s/p ↓ | 峰值内存 (MiB) |
 |---|---|---:|---:|---:|---:|
 | **`markitai-qppocr-metal`** | Apple Silicon **Metal GPU** | 0/458 (0.0%) | 0.870 | 0.192 | 1,042 |
 | **`markitai-qppocr-cpu`** | Apple Silicon **NEON CPU** | 0/458 (0.0%) | 0.870 | 0.549 | 1,272 |
 | **`markitai-vision`** | macOS **Vision ANE/GPU** | 0/458 (0.0%) | 0.694 | 0.443 | **648** |
-| `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | 0/458 (0.0%) | **0.929** | 0.595 | 4,513 |
-| `ocrmac-vision` | macOS **Vision ANE/GPU**（原生） | 0/458 (0.0%) | 0.837 | **0.124** | 2,486 |
-| `easyocr-mps` | Apple Silicon **MPS GPU** | 0/458 (0.0%) | 0.768 | 0.460 | 4,616 |
+| `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | 0/458 (0.0%) | **0.929** | 0.595 | 4,513† |
+| `ocrmac-vision` | macOS **Vision ANE/GPU**（原生） | 0/458 (0.0%) | 0.837 | **0.124** | 2,486† |
+| `easyocr-mps` | Apple Silicon **MPS GPU** | 0/458 (0.0%) | 0.768 | 0.460 | 4,616† |
 
 </details>
 
@@ -238,9 +242,11 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 | **`markitai-qppocr-cpu`** | Apple Silicon **NEON CPU** | **0** | **0.1092** | **0.1628** | **0.9039** | **0.7324** | **98.8%** | **99.3%** | 0.293 | 910 |
 | **`markitai-vision`** | macOS **Vision ANE/GPU** | **0** | 0.1213 | 0.1831 | 0.8910 | 0.7259 | 96.2% | 98.0% | 0.344 | **353** |
 | `markitai-baseline-84fdad67` *（参考）* | Apple Silicon **Metal GPU** | *24* | *0.2392* | *0.2832* | *0.8403* | *0.6850* | *82.2%* | *83.3%* | *0.056* | *533* |
-| `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | **0** | 0.1125 | 0.1754 | 0.8900 | 0.7312 | 98.2% | **99.3%** | 0.709 | 4,513 |
-| `ocrmac-vision` | macOS **Vision ANE/GPU** | **0** | 0.1867 | 0.2562 | 0.8934 | 0.6999 | 96.8% | 97.3% | 0.610 | 3,186 |
-| `easyocr-mps` | Apple Silicon **MPS GPU** | **0** | 0.2065 | 0.4653 | 0.6631 | 0.6602 | 84.5% | 74.7% | 0.510 | 5,518 |
+| `rapidocr-ppocrv6` | Apple Silicon **CPU**（ONNX） | **0** | 0.1125 | 0.1754 | 0.8900 | 0.7312 | 98.2% | **99.3%** | 0.709 | 4,513† |
+| `ocrmac-vision` | macOS **Vision ANE/GPU** | **0** | 0.1867 | 0.2562 | 0.8934 | 0.6999 | 96.8% | 97.3% | 0.610 | 3,186† |
+| `easyocr-mps` | Apple Silicon **MPS GPU** | **0** | 0.2065 | 0.4653 | 0.6631 | 0.6602 | 84.5% | 74.7% | 0.510 | 5,518† |
+
+*†Python 同行工作进程在 Suite 1–5 期间保持常驻，其 `ru_maxrss` 延续了前序套件的历史峰值（例如 `rapidocr-ppocrv6` 在 Suite 4 与 Suite 5 均停留在 `4,513 MiB`），而 Markitai 每个套件独立启动新批处理进程。`SROIE` 速度对比：`markitai-qppocr-metal`（Metal GPU，`0.097 s/张`）比 `rapidocr-ppocrv6`（CPU，`0.709 s/张`）快 `7.3×`，而同为 CPU 对比下 `markitai-qppocr-cpu`（NEON CPU，`0.293 s/张`）快 `2.4×`。*
 
 `markitai-qppocr`（`7841d948`）的分字段实体召回：`company` `98.7%`、`date` `98.7%`、`address` `98.7%`、`total` `99.3%`（4 字段均值 `98.8%`）。
 
@@ -262,7 +268,7 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
 <details>
 <summary>工具版本、设备隔离、PDF 光栅化一致性与指标定义</summary>
 
-- **环境与隔离：** `Darwin arm64`（18 核、128 GB 内存）单会话交替运行，`rustc 1.100.1`，各 Python 同行分别安装在独立 `.venv`（Python `3.12.16`），严格隔离 `HOME`/`USERPROFILE`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR` 并固定 `TZ=UTC`。
+- **环境、执行顺序与进程生命周期：** 在 `Darwin arm64`（18 核、128 GB 内存）上运行，`rustc 1.100.1`，各 Python 同行分别安装在独立 `.venv`（Python `3.12.16`），严格隔离 `HOME`/`USERPROFILE`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR` 并固定 `TZ=UTC`。Suite 1 的单 PDF 耗时采用 2 轮反序交替测试（Markitai 批处理另行计时），而 Suite 2–5 按固定引擎分块顺序执行；Suite 4–5 中 Markitai 每次独立启动单批处理进程，Python 同行则在跨越 Suite 1–5 复用的常驻工作进程内运行（导致 `ru_maxrss` 峰值延续至后续套件）。仅 Suite 0、1、5 中的 `markitai-qppocr-metal` 与 `baseline-84fdad67` 同场配对运行，其余 `84fdad67` 对比行均来自先前独立历史会话。
 - **PDF 光栅化一致：** 全部 Python 同行均使用 `pypdfium2 5.16.0` 按 `150 DPI` 渲染 PDF 页面，与 Markitai `pdf_media.rs` 中的 `DPI = 150.0` 保持一致。
 - **参评引擎配置：**
   - `markitai-qppocr-metal` / `markitai-qppocr-cpu`（`7841d948`，`31.13 MB`，默认 macOS release 特性）：纯 Rust `qppocr`，加载 4 个经校验的 Apache-2.0 ONNX 模型（共 `45.24 MB`：`31.75 MB` PP-OCRv6 EN/ZH/JA 核心 + `13.49 MB` 韩语回退）。
@@ -270,7 +276,7 @@ Suite 1（`8` 份扫描 PDF 共 `48` 页，涵盖 `prose`/`numbers`/`cjk`/`colum
   - `rapidocr-ppocrv6`：`rapidocr 3.10.1` + `onnxruntime 1.32.0`（`CPUExecutionProvider`），运行与 `markitai-qppocr` 完全相同的 PP-OCRv6 small ONNX 权重。
   - `ocrmac-vision`：`ocrmac 1.0.1` + `pyobjc-framework-vision 13.1`（独立原生 Apple Vision 框序）。
   - `easyocr-mps`：`easyocr 1.7.2` + `torch 2.16.0`（`gpu=True`，Apple Silicon MPS GPU）。
-- **指标定义：** `CER` / `CER (CI)`（SROIE 忽略大小写）、`WER` 与 `BoW F1` 均在剥离 Markdown 标记后按 CJK 感知口径计算；`Reading-Order NID` 按归一化编辑距离惩罚跨栏错序；`olmOCR-Bench` 直接执行官方 `present`/`absent`/`order`/`math` 断言；`SROIE` 4 字段实体召回衡量 `company`/`date`/`address`/`total` 还原率。运行调优见[本地图片 OCR](../ocr.md)与[转换性能](./performance.md)。
+- **指标定义与评分口径说明：** `CER` / `CER (CI)`（SROIE 忽略大小写）、`WER` 与 `BoW F1` 均在剥离 Markdown 标记后按 CJK 感知口径计算；`Reading-Order NID` 按归一化编辑距离惩罚跨栏错序。`olmOCR-Bench` 的 `present`/`absent`/`order` 直接执行上游单元断言，而 `old_scans_math` 按精确 LaTeX 定界符字符串匹配（未启动 Playwright+KaTeX，不同于 [PDF 抽取基准](./pdf-benchmarks.md)；所有纯文本引擎均输出零个 LaTeX 公式块）。在 `SROIE` 上，归档的 `7841d948` 评分脚本（`scorer_sha256` `d896fd06…`）对 `total` 使用去除符号后的数字子串包含匹配（可能令较短金额匹配进更大数字中）、将缺失参考字段计为通过，并对 `company`/`address` 采用 `partial_ratio >= 85`、`date` 采用精确或 `partial_ratio >= 90` 模糊阈值。运行调优见[本地图片 OCR](../ocr.md)与[转换性能](./performance.md)。
 
 </details>
 
@@ -293,7 +299,7 @@ cargo test -p markitai-core --locked ocr_image_gate
 
 第三方扫描数据集绝不提交进仓库。如需在本地复现 Tier 2 结果，请在独立隔离的 `.venv` 中安装可选同行工具（`rapidocr`、`ocrmac`、`easyocr`、`pypdfium2`），通过 `markitai doctor --fix` 预下载 Markitai 的 Apache-2.0 ONNX 模型，并拉取下表锁定的公开数据集：
 
-| 语料 | 上游公开来源 | 锁定版本 | 许可证 | 规模 / 摘要（前缀） |
+| 语料 | 上游公开来源 | 锁定版本 | 许可证 | 规模 / SHA-256（前缀） |
 |---|---|---|---|---|
 | Part A1：合成扫描件 | 评测框架生成器 + `docs/validation/drivers/portable-raster-r1/make-scanned.py` | 仓库内置 | CC0-1.0 | 48 图 / 8 PDF（`c20e80acec604a34`） |
 | Part A2：格式与旋转矩阵 | 评测框架生成器（10 格式 + 旋转） | 评测框架内置 | CC0-1.0 | 20 张图（`6224f84f5fb5e718`） |

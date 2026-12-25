@@ -4,10 +4,12 @@
 
 use super::numerals::Numeral;
 use crate::error::ConvertError;
+use crate::package::limits;
 use crate::package::xml::{Element, ns};
 use crate::shared::list::MarkerKind;
 use crate::shared::numbering::{NumberPattern, NumberText, composite_label, parse_percent_pattern};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub const LEVELS: usize = 9;
 
@@ -24,7 +26,9 @@ pub struct LevelDef {
     /// `ilvl < n` appears.
     pub restart: Option<u32>,
     /// `w:lvlText` (with `w:isLgl`) as the shared pattern IR.
-    pub pattern: NumberPattern,
+    /// markitai: shared via `Rc` so `startOverride` clones stay O(1) without
+    /// duplicating large `lvlText` patterns.
+    pub pattern: Rc<NumberPattern>,
     /// markitai: the level's own indent (`w:pPr/w:ind`), which a paragraph
     /// numbered at it takes over its style's: where its lines start and
     /// the first line's offset from that, in twips.
@@ -42,7 +46,7 @@ impl Default for LevelDef {
             numeral: None,
             start: 1,
             restart: None,
-            pattern: NumberPattern::default(),
+            pattern: Rc::new(NumberPattern::default()),
             left: None,
             first_line: None,
             checkbox: None,
@@ -51,17 +55,21 @@ impl Default for LevelDef {
 }
 
 #[derive(Debug, Clone)]
-struct AbstractNum {
-    levels: [LevelDef; LEVELS],
+struct AbstractNum<'a> {
+    levels: Rc<[Rc<LevelDef>; LEVELS]>,
     /// Paragraph style each level binds to via `w:lvl > w:pStyle`.
-    pstyles: [Option<String>; LEVELS],
-    num_style_link: Option<String>,
+    pstyles: Rc<[Option<Rc<str>>; LEVELS]>,
+    num_style_link: Option<&'a str>,
 }
 
+/// markitai: share immutable abstract definitions via `Rc` with copy-on-write
+/// `lvlOverride` mutations so thousands of `w:num` instances referencing the
+/// same `abstractNum` cost O(1) memory per instance instead of cloning style
+/// strings and level arrays.
 #[derive(Debug, Clone)]
 pub struct Instance {
-    pub levels: [LevelDef; LEVELS],
-    pstyles: [Option<String>; LEVELS],
+    pub levels: Rc<[Rc<LevelDef>; LEVELS]>,
+    pstyles: Rc<[Option<Rc<str>>; LEVELS]>,
 }
 
 impl Instance {
@@ -89,23 +97,26 @@ pub fn parse(
     root: &Element,
     style_num_id: &impl Fn(&str) -> Option<u64>,
 ) -> Result<Numbering, ConvertError> {
-    let mut abstracts: HashMap<&str, AbstractNum> = HashMap::new();
+    let default_level = Rc::new(LevelDef::default());
+    let mut abstracts: HashMap<&str, AbstractNum<'_>> = HashMap::new();
     for abs in root.find_all(ns::W, "abstractNum") {
         let Some(id) = abs.attr(ns::W, "abstractNumId") else {
             continue;
         };
-        let mut levels: [LevelDef; LEVELS] = std::array::from_fn(|_| LevelDef::default());
-        let mut pstyles: [Option<String>; LEVELS] = Default::default();
+        let mut levels: [Rc<LevelDef>; LEVELS] = std::array::from_fn(|_| Rc::clone(&default_level));
+        let mut pstyles: [Option<Rc<str>>; LEVELS] = Default::default();
         for lvl in abs.find_all(ns::W, "lvl") {
             let ilvl: usize = lvl.attr(ns::W, "ilvl").and_then(|v| v.parse().ok()).unwrap_or(0);
             if ilvl < LEVELS {
-                levels[ilvl] = parse_level(lvl);
+                levels[ilvl] = Rc::new(parse_level(lvl));
                 pstyles[ilvl] = level_pstyle(lvl);
             }
         }
-        let num_style_link =
-            abs.find(ns::W, "numStyleLink").and_then(|e| e.attr(ns::W, "val")).map(str::to_string);
-        abstracts.insert(id, AbstractNum { levels, pstyles, num_style_link });
+        let num_style_link = abs.find(ns::W, "numStyleLink").and_then(|e| e.attr(ns::W, "val"));
+        abstracts.insert(
+            id,
+            AbstractNum { levels: Rc::new(levels), pstyles: Rc::new(pstyles), num_style_link },
+        );
     }
 
     // First pass: direct abstract references per numId.
@@ -120,14 +131,27 @@ pub fn parse(
         direct.insert(num_id, (abs_id, num));
     }
 
+    // markitai: memoize resolved `numStyleLink` chains across all instances so
+    // an acyclic chain of N abstracts resolves in O(N) total work instead of O(N^3).
+    let mut resolved_abstracts: HashMap<&str, Option<&str>> =
+        HashMap::with_capacity(abstracts.len());
     let mut numbering = Numbering::default();
+    let mut allocated_bytes: u64 = 0;
     for (&num_id, &(abs_id, num_elem)) in &direct {
-        let Some(abs) = resolve_abstract(abs_id, &abstracts, &direct, style_num_id)? else {
+        let Some(target_abs_id) =
+            resolve_abstract(abs_id, &abstracts, &direct, style_num_id, &mut resolved_abstracts)?
+        else {
             log::warn!("numbering instance {num_id} references unknown abstract {abs_id:?}");
             continue;
         };
-        let mut levels = abs.levels.clone();
-        let mut pstyles = abs.pstyles.clone();
+        let Some(abs) = abstracts.get(target_abs_id) else {
+            log::warn!("numbering instance {num_id} references unknown abstract {abs_id:?}");
+            continue;
+        };
+        let mut levels = Rc::clone(&abs.levels);
+        let mut pstyles = Rc::clone(&abs.pstyles);
+        let mut cloned_levels = false;
+        let mut cloned_pstyles = false;
         for over in num_elem.find_all(ns::W, "lvlOverride") {
             let ilvl: usize = over.attr(ns::W, "ilvl").and_then(|v| v.parse().ok()).unwrap_or(0);
             if ilvl >= LEVELS {
@@ -136,15 +160,45 @@ pub fn parse(
             // A nested w:lvl replaces the level wholesale; startOverride is
             // applied last so it survives the replacement.
             if let Some(lvl) = over.find(ns::W, "lvl") {
-                levels[ilvl] = parse_level(lvl);
-                pstyles[ilvl] = level_pstyle(lvl);
+                if !cloned_levels {
+                    charge_numbering_bytes(
+                        &mut allocated_bytes,
+                        std::mem::size_of::<[Rc<LevelDef>; LEVELS]>(),
+                    )?;
+                    cloned_levels = true;
+                }
+                if !cloned_pstyles {
+                    charge_numbering_bytes(
+                        &mut allocated_bytes,
+                        std::mem::size_of::<[Option<Rc<str>>; LEVELS]>(),
+                    )?;
+                    cloned_pstyles = true;
+                }
+                let parsed = parse_level(lvl);
+                let pstyle = level_pstyle(lvl);
+                charge_numbering_bytes(
+                    &mut allocated_bytes,
+                    std::mem::size_of::<LevelDef>() + pstyle.as_deref().map_or(0, str::len),
+                )?;
+                Rc::make_mut(&mut levels)[ilvl] = Rc::new(parsed);
+                Rc::make_mut(&mut pstyles)[ilvl] = pstyle;
             }
             if let Some(start) = over
                 .find(ns::W, "startOverride")
                 .and_then(|e| e.attr(ns::W, "val"))
                 .and_then(parse_start)
             {
-                levels[ilvl].start = start;
+                if !cloned_levels {
+                    charge_numbering_bytes(
+                        &mut allocated_bytes,
+                        std::mem::size_of::<[Rc<LevelDef>; LEVELS]>(),
+                    )?;
+                    cloned_levels = true;
+                }
+                charge_numbering_bytes(&mut allocated_bytes, std::mem::size_of::<LevelDef>())?;
+                let mut overridden = levels[ilvl].as_ref().clone();
+                overridden.start = start;
+                Rc::make_mut(&mut levels)[ilvl] = Rc::new(overridden);
             }
         }
         numbering.instances.insert(num_id, Instance { levels, pstyles });
@@ -152,42 +206,71 @@ pub fn parse(
     Ok(numbering)
 }
 
+fn charge_numbering_bytes(budget: &mut u64, bytes: usize) -> Result<(), ConvertError> {
+    *budget = budget.saturating_add(bytes as u64);
+    if *budget > limits::MAX_EXPANSION_TEXT_BYTES {
+        return Err(ConvertError::ResourceLimit {
+            limit: "max_expansion_text_bytes",
+            detail: format!(
+                "DOCX numbering overrides exceed {} bytes",
+                limits::MAX_EXPANSION_TEXT_BYTES
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Resolve an abstract definition, following `numStyleLink` indirection:
 /// abstract -> numbering style -> that style's `numId` -> its abstract.
-fn resolve_abstract<'n>(
-    abs_id: &str,
-    abstracts: &'n HashMap<&str, AbstractNum>,
-    direct: &HashMap<u64, (&str, &Element)>,
+/// markitai: memoizes every node visited along acyclic paths and uses a
+/// hash-based visiting set for cycle breaking so resolution across all
+/// instances runs in O(N) time with zero String allocations.
+fn resolve_abstract<'a>(
+    abs_id: &'a str,
+    abstracts: &HashMap<&'a str, AbstractNum<'a>>,
+    direct: &HashMap<u64, (&'a str, &'a Element)>,
     style_num_id: &impl Fn(&str) -> Option<u64>,
-) -> Result<Option<&'n AbstractNum>, ConvertError> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut current = abs_id.to_string();
-    loop {
-        if seen.contains(&current) {
+    resolved: &mut HashMap<&'a str, Option<&'a str>>,
+) -> Result<Option<&'a str>, ConvertError> {
+    if let Some(&cached) = resolved.get(abs_id) {
+        return Ok(cached);
+    }
+    let mut visiting: HashSet<&'a str> = HashSet::new();
+    let mut path: Vec<&'a str> = Vec::new();
+    let mut current = abs_id;
+    let outcome = loop {
+        if let Some(&cached) = resolved.get(current) {
+            break cached;
+        }
+        if !visiting.insert(current) {
             return Err(ConvertError::malformed(format!(
                 "numbering indirection cycle at abstract {current:?}"
             )));
         }
-        seen.push(current.clone());
-        let Some(abs) = abstracts.get(current.as_str()) else {
-            return Ok(None);
+        path.push(current);
+        let Some(abs) = abstracts.get(current) else {
+            break None;
         };
-        let Some(style_id) = &abs.num_style_link else {
-            return Ok(Some(abs));
+        let Some(style_id) = abs.num_style_link else {
+            break Some(current);
         };
         let linked = style_num_id(style_id)
             .and_then(|num_id| direct.get(&num_id))
-            .map(|(abs_id, _)| abs_id.to_string());
+            .map(|&(next_abs, _)| next_abs);
         match linked {
             Some(next) => current = next,
-            None => return Ok(Some(abs)),
+            None => break Some(current),
         }
+    };
+    for node in path {
+        resolved.insert(node, outcome);
     }
+    Ok(outcome)
 }
 
 /// The paragraph style a `w:lvl` binds to (`w:pStyle`).
-fn level_pstyle(lvl: &Element) -> Option<String> {
-    lvl.find(ns::W, "pStyle").and_then(|e| e.attr(ns::W, "val")).map(str::to_string)
+fn level_pstyle(lvl: &Element) -> Option<Rc<str>> {
+    lvl.find(ns::W, "pStyle").and_then(|e| e.attr(ns::W, "val")).map(Rc::<str>::from)
 }
 
 /// `ST_DecimalNumber` is `xsd:int`; values are clamped to the non-negative
@@ -255,7 +338,7 @@ fn parse_level(lvl: &Element) -> LevelDef {
         numeral,
         start,
         restart,
-        pattern: NumberPattern { text, legal },
+        pattern: Rc::new(NumberPattern { text, legal }),
         left,
         first_line,
         checkbox,
@@ -387,5 +470,131 @@ impl Counters {
             })
         });
         (value, label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::xml::parse_xml;
+    use std::rc::Rc;
+
+    const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    #[test]
+    fn thousands_of_num_instances_share_abstract_definitions_without_cloning_strings() {
+        // P0-4 regression: 10,000 w:num instances referencing one abstractNum
+        // with a 64 KiB w:pStyle and 64 KiB w:lvlText must share Rc storage in
+        // O(1) per instance instead of cloning into >4 GiB.
+        let huge_style = "S".repeat(65_536);
+        let huge_text = format!("%1.{}", "x".repeat(65_500));
+        let mut xml = format!(
+            r#"<w:numbering {W}>
+            <w:abstractNum w:abstractNumId="0">
+              <w:lvl w:ilvl="0">
+                <w:start w:val="1"/>
+                <w:numFmt w:val="decimal"/>
+                <w:pStyle w:val="{huge_style}"/>
+                <w:lvlText w:val="{huge_text}"/>
+              </w:lvl>
+            </w:abstractNum>"#
+        );
+        const INSTANCES: u64 = 10_000;
+        for id in 1..=INSTANCES {
+            if id == INSTANCES {
+                // One instance with a startOverride still shares the huge
+                // NumberPattern and pstyles via Rc without duplicating strings.
+                xml.push_str(&format!(
+                    r#"<w:num w:numId="{id}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="7"/></w:lvlOverride></w:num>"#
+                ));
+            } else {
+                xml.push_str(&format!(
+                    r#"<w:num w:numId="{id}"><w:abstractNumId w:val="0"/></w:num>"#
+                ));
+            }
+        }
+        xml.push_str("</w:numbering>");
+
+        let tree = parse_xml(xml.as_bytes()).unwrap();
+        let root = tree.find(ns::W, "numbering").unwrap();
+        let numbering = parse(root, &|_| None).unwrap();
+
+        let first = numbering.instance(1).unwrap();
+        let second = numbering.instance(2).unwrap();
+        let last_plain = numbering.instance(INSTANCES - 1).unwrap();
+        let overridden = numbering.instance(INSTANCES).unwrap();
+
+        // Plain instances share exact Rc pointers for levels and pstyles.
+        assert!(Rc::ptr_eq(&first.levels, &second.levels));
+        assert!(Rc::ptr_eq(&first.levels, &last_plain.levels));
+        assert!(Rc::ptr_eq(&first.pstyles, &last_plain.pstyles));
+        assert_eq!(first.style_level(&huge_style), Some(0));
+
+        // startOverride changes start to 7 while still sharing pstyles and
+        // the huge NumberPattern Rc without cloning the 64 KiB strings.
+        assert_eq!(overridden.levels[0].start, 7);
+        assert_eq!(first.levels[0].start, 1);
+        assert!(Rc::ptr_eq(&first.pstyles, &overridden.pstyles));
+        assert!(Rc::ptr_eq(&first.levels[0].pattern, &overridden.levels[0].pattern));
+    }
+
+    #[test]
+    fn long_num_style_link_chain_resolves_linearly_and_detects_cycles() {
+        // P1-6 regression: an acyclic numStyleLink chain of 2,000 abstracts +
+        // 2,000 w:num instances must resolve in O(N) via memoization (not O(N^3)).
+        const CHAIN: usize = 2_000;
+        let mut xml = format!(r#"<w:numbering {W}>"#);
+        for i in 0..CHAIN {
+            if i + 1 < CHAIN {
+                xml.push_str(&format!(
+                    r#"<w:abstractNum w:abstractNumId="{i}"><w:numStyleLink w:val="Style{next}"/></w:abstractNum>"#,
+                    next = i + 1
+                ));
+            } else {
+                xml.push_str(&format!(
+                    r#"<w:abstractNum w:abstractNumId="{i}"><w:lvl w:ilvl="0"><w:numFmt w:val="upperRoman"/><w:start w:val="42"/><w:pStyle w:val="TerminalStyle"/></w:lvl></w:abstractNum>"#
+                ));
+            }
+        }
+        for i in 0..CHAIN {
+            let num_id = (i + 1) as u64;
+            xml.push_str(&format!(
+                r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{i}"/></w:num>"#
+            ));
+        }
+        xml.push_str("</w:numbering>");
+
+        let tree = parse_xml(xml.as_bytes()).unwrap();
+        let root = tree.find(ns::W, "numbering").unwrap();
+        let numbering = parse(root, &|style_id| {
+            style_id.strip_prefix("Style").and_then(|s| s.parse::<u64>().ok()).map(|i| i + 1)
+        })
+        .unwrap();
+
+        let head = numbering.instance(1).unwrap();
+        let tail = numbering.instance(CHAIN as u64).unwrap();
+        assert_eq!(head.levels[0].marker, Some(MarkerKind::UpperRoman));
+        assert_eq!(head.levels[0].start, 42);
+        assert_eq!(head.style_level("TerminalStyle"), Some(0));
+        assert!(Rc::ptr_eq(&head.levels, &tail.levels));
+
+        // Self-cycle and 2-node cycle still return malformed error cleanly.
+        let cyclic_xml = format!(
+            r#"<w:numbering {W}>
+              <w:abstractNum w:abstractNumId="0"><w:numStyleLink w:val="S1"/></w:abstractNum>
+              <w:abstractNum w:abstractNumId="1"><w:numStyleLink w:val="S0"/></w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+              <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+            </w:numbering>"#
+        );
+        let cyclic_tree = parse_xml(cyclic_xml.as_bytes()).unwrap();
+        let cyclic_root = cyclic_tree.find(ns::W, "numbering").unwrap();
+        let err = parse(cyclic_root, &|style_id| match style_id {
+            "S0" => Some(1),
+            "S1" => Some(2),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ConvertError::Malformed { .. }), "{err:?}");
     }
 }

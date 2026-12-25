@@ -109,9 +109,22 @@ const SINGLE_PAGE_MIN_BODY: usize = 120;
 /// page numbers `1..=1899` and lowercase Roman folios `i..xxxix`).
 static SINGLE_PAGE_FOLIO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(?:(?:page|página|pagina|seite|p\.|pp\.|s\.)\s*[:.]?\s*\d{1,4}(?:\s*(?:of|de|von|/)\s*\d{1,4})?(?:\s*[-–—]\s*\d{1,4})?|[-–—~·•|]\s*\d{1,4}\s*[-–—~·•|]|\d{1,4}\s*/\s*\d{1,4}|[ivxlcdm]{1,6})$",
+        r"(?i)^(?:(?:page|página|pagina|seite|p\.|pp\.|s\.)\s*[:.]?\s*\d{1,4}(?:\s*(?:of|de|von|/)\s*\d{1,4})?(?:\s*[-–—]\s*\d{1,4})?|\d{1,4}\s+(?:of|de|von)\s+\d{1,4}|[-–—~·•|]\s*\d{1,4}\s*[-–—~·•|]|\d{1,4}\s*/\s*\d{1,4}|[ivxlcdm]{1,6})$",
     )
     .expect("single-page folio pattern")
+});
+
+/// Unambiguous explicit `Page N of M` or trailing `Page N` stamp inside an
+/// isolated margin header/footer (`Case ... Page 120 of 200`,
+/// `Critical Point Dryer Page 3 of 6`, `Suga et al. Page 12`).
+static MARGIN_PAGE_STAMP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\b(?:page|página|pagina|seite)\s+\d{1,4}\s*(?:of|de|von|/)\s*\d{1,4}\b|(?:^|\s[-–—|/]\s|\s)page\s+\d{1,4}$|^page\s+\d{1,4}\s*[-–—|])")
+        .expect("margin page stamp pattern")
+});
+
+/// Exact standard ISSN / e-ISSN identifier (`ISSN 1392-8716`, `e-ISSN 1981-6278`).
+static MARGIN_ISSN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\be?-?issn\s*:?\s*\d{4}-\d{3}[\dx]\b").expect("margin issn pattern")
 });
 
 /// Unambiguous patent/document control IDs printed in a top/bottom margin
@@ -125,16 +138,16 @@ static PATENT_ID: LazyLock<Regex> = LazyLock::new(|| {
 /// `Inf. Fischwirtsch. 47(2), 2000`, `Vol. 12, No. 3`, `Res Publica 2004/1 | 81`).
 static JOURNAL_META: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:\b(?:19|20)\d{2}\b.*\b\d{1,4}\s*[-–—]\s*\d{1,4}\b|\b\d{1,4}\s*[-–—]\s*\d{1,4}\b.*\b(?:19|20)\d{2}\b|\b\d{1,3}\(\d{1,3}\)\s*,?\s*(?:19|20)\d{2}\b|\b(?:vol\.|v\.\s*\d|no\.|n\.\s*\d|yıl:|sayı:|issue\s+\d).*\b(?:19|20)\d{2}\b|\b(?:19|20)\d{2}/\d{1,2}\s*\|)",
+        r"(?i)(?:\b(?:19|20)\d{2}\b.*\b\d{1,4}\s*[-–—]\s*\d{1,4}\b|\b\d{1,4}\s*[-–—]\s*\d{1,4}\b.*\b(?:19|20)\d{2}\b|\b\d{1,3}\(\d{1,3}\)\s*,?\s*(?:19|20)\d{2}\b|\b(?:vol\.|volume\s+\d|v\.\s*\d|no\.|number\s+\d|n\.\s*\d|yıl:|sayı:|issue\s+\d).*\b(?:19|20)\d{2}\b|\b(?:19|20)\d{2}\b.*\b(?:vol\.|volume)\s*\d|\b(?:vol\.|volume)\s*\d+.*\b(?:no\.|number|issue)\s*\d+|\b(?:19|20)\d{2}/\d{1,2}\s*\|)",
     )
     .expect("journal meta pattern")
 });
 
-/// Standalone URL/domain in an outer margin (`www.bulletphysics.org`,
-/// `https://example.org/paper`).
+/// Standalone root domain stamp in an outer margin (`www.bulletphysics.org`,
+/// `www.ext.vt.edu`). Deliberately excludes full `https://` citation URLs and
+/// numbered footnote prefixes so reference links are never stripped.
 static MARGIN_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:\d{1,3}\s+)?(?:https?://\S+|www\.[a-z0-9][a-z0-9.-]+\.[a-z]{2,}\S*)$")
-        .expect("margin url pattern")
+    Regex::new(r"(?i)^www\.[a-z0-9][a-z0-9.-]+\.[a-z]{2,}/?$").expect("margin url pattern")
 });
 
 /// Inline Markdown link `[label](url)` unwrapped to `label` for comparison
@@ -172,13 +185,21 @@ fn alnum_signature(text: &str) -> String {
         .collect()
 }
 
-fn is_standalone_single_page_folio(plain: &str) -> bool {
+fn is_explicit_single_page_folio(plain: &str) -> bool {
     let trimmed = plain.trim();
     if trimmed.is_empty() || trimmed.len() > 40 {
         return false;
     }
     if FOLIO.is_match(trimmed) {
         return true;
+    }
+    SINGLE_PAGE_FOLIO.is_match(trimmed) && !trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn is_bare_single_page_folio(plain: &str) -> bool {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() || trimmed.len() > 12 {
+        return false;
     }
     // Plain Arabic page number 1..=1899 (exclude 4-digit calendar years 1900..=2199).
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -195,20 +216,126 @@ fn is_standalone_single_page_folio(plain: &str) -> bool {
         return true;
     }
     // Lowercase Roman numeral folio (ii, iv, ix, xiv, xxiv, etc.).
-    if trimmed.len() <= 6
+    trimmed.len() <= 6
         && trimmed
             .bytes()
             .all(|b| matches!(b, b'i' | b'v' | b'x' | b'l'))
         && trimmed != "i"
-    {
+}
+
+fn starts_with_footnote_or_citation_lead(plain: &str) -> bool {
+    let trimmed = plain.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const LEAD_INS: &[&str] = &[
+        "note:",
+        "notes:",
+        "source:",
+        "sources:",
+        "see ",
+        "cf.",
+        "ibid",
+        "adapted from",
+        "data from",
+        "figure ",
+        "fig.",
+        "table ",
+        "how to cite",
+        "doi:",
+    ];
+    if LEAD_INS.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
-    SINGLE_PAGE_FOLIO.is_match(trimmed) && !trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+    if trimmed.starts_with(['*', '†', '‡', '§', '[']) {
+        return true;
+    }
+    // Numbered footnote opener like `1 ...`, `2 ...`, `1. ...`, `1) ...`.
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(first), Some(_second)) = (parts.next(), parts.next()) {
+        let digits = first.trim_end_matches(['.', ')']);
+        if !digits.is_empty() && digits.len() <= 3 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_financial_or_date_content(plain: &str) -> bool {
+    let lower = plain.to_ascii_lowercase();
+    if plain.contains(['$', '€', '£', '¥', '%']) {
+        return true;
+    }
+    if lower.contains("doi:") || lower.contains("doi.org/") || lower.contains("arxiv:") {
+        return true;
+    }
+    const CONTENT_WORDS: &[&str] = &[
+        "total",
+        "subtotal",
+        "balance",
+        "amount",
+        "invoice",
+        "payment",
+        "paid",
+        "due",
+        "tax",
+        "discount",
+        "price",
+        "usd",
+        "eur",
+        "gbp",
+        "revised",
+        "updated",
+        "effective",
+        "dated",
+    ];
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.iter().any(|t| CONTENT_WORDS.contains(t)) {
+        return true;
+    }
+    // Reject standalone calendar dates (e.g. `21 April 2021`, `May 12, 2024`).
+    const MONTHS: &[&str] = &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    ];
+    tokens.len() <= 5
+        && tokens.iter().any(|t| MONTHS.contains(t))
+        && tokens.iter().any(|t| {
+            t.len() == 4
+                && t.bytes().all(|b| b.is_ascii_digit())
+                && t.parse::<u32>().is_ok_and(|y| (1900..=2199).contains(&y))
+        })
 }
 
 fn is_provenance_or_stamp_chrome(plain: &str) -> bool {
     let lower = plain.to_ascii_lowercase();
-    if lower.len() > 360 {
+    if lower.len() > 360 || starts_with_footnote_or_citation_lead(plain) {
+        return false;
+    }
+    if plain.contains(['$', '€', '£', '¥']) {
         return false;
     }
     const MARKERS: &[&str] = &[
@@ -220,7 +347,6 @@ fn is_provenance_or_stamp_chrome(plain: &str) -> bool {
         "download and read ",
         "please cite this article",
         "to cite this article",
-        "how to cite",
         "journal homepage:",
         "contents lists available at",
         "available online at ",
@@ -245,11 +371,6 @@ fn is_provenance_or_stamp_chrome(plain: &str) -> bool {
         "copyright 20",
         "© 19",
         "© 20",
-        "issn ",
-        "e-issn",
-        "doi:",
-        "doi.org/",
-        "arxiv:",
         "fecha de revisión",
         "data de edição:",
         "certificado de publicación",
@@ -266,7 +387,11 @@ fn is_provenance_or_stamp_chrome(plain: &str) -> bool {
     if lower.contains("pdf file :") && lower.contains("page") {
         return true;
     }
-    if PATENT_ID.is_match(plain.trim()) || MARGIN_URL.is_match(plain.trim()) {
+    if PATENT_ID.is_match(plain.trim())
+        || MARGIN_URL.is_match(plain.trim())
+        || MARGIN_ISSN.is_match(plain)
+        || MARGIN_PAGE_STAMP.is_match(plain.trim())
+    {
         return true;
     }
     false
@@ -332,14 +457,7 @@ fn extreme_margin_strip<'a>(
 
 fn strip_text(items: &[&pdf_inspector::TextItem]) -> String {
     let mut ordered = items.to_vec();
-    ordered.sort_by(|a, b| {
-        let dy = b.y - a.y;
-        if dy.abs() <= a.font_size.max(b.font_size).max(1.0) * 0.35 {
-            a.x.total_cmp(&b.x)
-        } else {
-            b.y.total_cmp(&a.y)
-        }
-    });
+    super::sort_items_by_visual_lines(&mut ordered);
     ordered
         .iter()
         .map(|i| i.text.trim())
@@ -418,6 +536,7 @@ fn is_single_page_margin_chrome(
     let matches_strip = plain == printed
         || plain_sig == printed_sig
         || (printed_sig.len() >= 8
+            && plain_sig.len() >= 8
             && (plain_sig.starts_with(&printed_sig)
                 || plain_sig.ends_with(&printed_sig)
                 || printed_sig.starts_with(&plain_sig)
@@ -425,53 +544,119 @@ fn is_single_page_margin_chrome(
     if !matches_strip {
         return false;
     }
+    let well_apart = gap >= pitch(&rest).map_or(size * 1.9, |p| p * 1.5);
+    let in_outer_10 = match edge {
+        Edge::Top => inner_y >= frame.height * 0.90,
+        Edge::Bottom => inner_y <= frame.height * 0.10,
+    };
     // Category A: standalone page number / folio in outer margin strip.
-    if !trimmed.contains('\n') && is_standalone_single_page_folio(&plain) {
-        return true;
+    if !trimmed.contains('\n') {
+        if is_explicit_single_page_folio(&plain) {
+            return true;
+        }
+        if in_outer_10
+            && well_apart
+            && strip.len() == 1
+            && line_max_size <= body * 1.02
+            && is_bare_single_page_folio(&plain)
+        {
+            return true;
+        }
     }
-    // Category B: unambiguous download / provenance / citation / copyright /
-    // arXiv / patent / URL margin stamp.
+    // Category B: unambiguous download / provenance / publisher / copyright /
+    // patent / root-domain margin stamp (never footnotes, totals, or doi: lines).
     if is_provenance_or_stamp_chrome(&plain) {
         return true;
     }
     // Category C: journal metadata line in outer margin strip (`Strat. Mgmt. J.,
     // 21: 1105–1121 (2000)`, `Res Publica 2004/1 | 81`).
-    let well_apart = gap >= pitch(&rest).map_or(size * 1.9, |p| p * 1.5);
-    if well_apart && JOURNAL_META.is_match(&plain) && plain.len() <= 200 {
+    if well_apart
+        && JOURNAL_META.is_match(&plain)
+        && plain.len() <= 180
+        && !starts_with_footnote_or_citation_lead(&plain)
+        && !looks_like_financial_or_date_content(&plain)
+    {
         return true;
     }
     // Category D: single-line running header/footer in the outermost 11% margin
-    // strip carrying an edge folio (`1116 K. M. Eisenhardt and J. A. Martin`,
-    // `xxiv Research handbook...`, `Facultad Nacional S77`, `6 Malte Hagener`).
+    // strip carrying an edge folio spatially separated from the running title
+    // by a substantial horizontal gutter (or explicit ` | `). Never strips
+    // numbered footnotes (`1 ...`, `2 ...`), sentence prose, financial/invoice
+    // totals (`Total Due    1250`), standalone dates (`Revised 12 May 2024`),
+    // or `doi:` / citation lines.
     let in_outer_11 = match edge {
         Edge::Top => inner_y >= frame.height * 0.89,
         Edge::Bottom => inner_y <= frame.height * 0.11,
     };
-    if !in_outer_11 || trimmed.contains('\n') || !well_apart || plain.len() > 160 {
+    if !in_outer_11
+        || trimmed.contains('\n')
+        || !well_apart
+        || plain.len() > 160
+        || printed.len() > 180
+        || looks_like_financial_or_date_content(&plain)
+        || looks_like_financial_or_date_content(&printed)
+        || plain.ends_with(['.', '?', '!', ';'])
+        || printed.ends_with(['.', '?', '!', ';'])
+    {
         return false;
     }
-    let smaller = strip.iter().all(|i| i.font_size < body * 0.96);
-    let all_italic = strip.iter().all(|i| i.is_italic);
-    let underlined = trimmed.contains("<u>");
-    let has_wide_gutter = strip.windows(2).any(|w| {
-        (w[0].y - w[1].y).abs() <= size * 0.35 && w[1].x - (w[0].x + w[0].width) >= size * 2.0
-    });
-    let first_tok = plain.split_whitespace().next().unwrap_or("");
-    let last_tok = plain.split_whitespace().last().unwrap_or("");
-    let edge_folio = |tok: &str| {
-        tok.parse::<u32>().is_ok_and(|n| (2..=9999).contains(&n))
-            || (tok.len() >= 2
-                && tok.len() <= 5
-                && tok.starts_with(['S', 's', 'e', 'A', 'B'])
-                && tok[1..].bytes().all(|b| b.is_ascii_digit()))
+    let mut row = strip;
+    row.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| b.y.total_cmp(&a.y)));
+    let gutter_min = (size * 2.0).max(12.0);
+    // Inspect the printed margin strip (not only the Markdown block), because
+    // the page reader often strips the isolated edge folio (`1116`) first and
+    // leaves the running title (`K. M. Eisenhardt and J. A. Martin`) stranded.
+    let first_tok = printed.split_whitespace().next().unwrap_or("");
+    let last_tok = printed.split_whitespace().last().unwrap_or("");
+    let is_special_folio = |tok: &str| {
+        (tok.len() >= 2
+            && tok.len() <= 5
+            && tok.starts_with(['S', 's', 'e', 'A', 'B'])
+            && tok[1..].bytes().all(|b| b.is_ascii_digit()))
             || (tok.len() <= 6
                 && tok.bytes().all(|b| matches!(b, b'i' | b'v' | b'x' | b'l'))
                 && tok != "i")
     };
-    let has_folio = edge_folio(first_tok) || edge_folio(last_tok);
-    has_folio
-        && plain.chars().any(char::is_alphabetic)
-        && (smaller || all_italic || has_wide_gutter || underlined || plain.contains(" | "))
+    // Bare Arabic page numbers in Category D exclude `1` (common footnote lead)
+    // and calendar years `1900..=2199`, and at the bottom margin require an
+    // explicit ` | ` separator so `Label    Amount` rows are never stripped.
+    let is_bare_arabic_folio = |tok: &str| {
+        tok.bytes().all(|b| b.is_ascii_digit())
+            && tok.parse::<u32>().is_ok_and(|n| (2..=1899).contains(&n))
+    };
+    let left_folio_gutter = row.len() >= 2
+        && row[0].text.trim() == first_tok
+        && (row[1].x - (row[0].x + row[0].width)) >= gutter_min
+        && (is_special_folio(first_tok) || (edge == Edge::Top && is_bare_arabic_folio(first_tok)));
+    let right_folio_gutter = row.len() >= 2
+        && row[row.len() - 1].text.trim() == last_tok
+        && (row[row.len() - 1].x - (row[row.len() - 2].x + row[row.len() - 2].width)) >= gutter_min
+        && (is_special_folio(last_tok) || (edge == Edge::Top && is_bare_arabic_folio(last_tok)));
+    let left_pipe = printed.strip_prefix(first_tok).is_some_and(|rest| {
+        rest.starts_with(" | ") && (is_special_folio(first_tok) || is_bare_arabic_folio(first_tok))
+    });
+    let right_pipe = printed.strip_suffix(last_tok).is_some_and(|rest| {
+        rest.ends_with(" | ") && (is_special_folio(last_tok) || is_bare_arabic_folio(last_tok))
+    });
+    if !(left_folio_gutter || right_folio_gutter || left_pipe || right_pipe) {
+        return false;
+    }
+    let title_part = if left_folio_gutter || left_pipe {
+        printed
+            .strip_prefix(first_tok)
+            .unwrap_or(&printed)
+            .trim_start_matches([' ', '|'])
+    } else {
+        printed
+            .strip_suffix(last_tok)
+            .unwrap_or(&printed)
+            .trim_end_matches([' ', '|'])
+    };
+    let title_sig = alnum_signature(title_part);
+    let block_matches =
+        plain_sig == printed_sig || (!title_sig.is_empty() && plain_sig == title_sig);
+    let title_alpha = title_part.chars().filter(|c| c.is_alphabetic()).count();
+    block_matches && title_alpha >= 8 && !starts_with_footnote_or_citation_lead(title_part)
 }
 
 /// The pages whose Markdown opens with a running header (`Edge::Top`) or
@@ -1018,5 +1203,135 @@ mod tests {
         let mut alone = "Running foot\n".to_owned();
         strip(Edge::Bottom, &mut alone);
         assert_eq!(alone, "");
+    }
+
+    fn text_item(
+        text: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        font_size: f32,
+    ) -> pdf_inspector::TextItem {
+        pdf_inspector::TextItem {
+            text: text.to_owned(),
+            x,
+            y,
+            width,
+            height: font_size,
+            font: "Helvetica".to_owned(),
+            font_tag: String::new(),
+            legacy_symbol_rewrite: false,
+            font_size,
+            page: 1,
+            is_bold: false,
+            is_italic: false,
+            font_weight: None,
+            bold_source: None,
+            fixed_pitch: None,
+            fill_color: None,
+            stroke_color: None,
+            render_mode: None,
+            is_underline: false,
+            is_strikeout: false,
+            rotation: 0.0,
+            advance_known: true,
+            item_type: pdf_inspector::types::ItemType::Text,
+            mcid: None,
+            baseline_shift: 0.0,
+        }
+    }
+
+    #[test]
+    fn single_page_chrome_preserves_footnotes_totals_dates_and_citations() {
+        let frame = geometry::Frame {
+            x: 0.0,
+            y: 0.0,
+            width: 612.0,
+            height: 792.0,
+        };
+        let mut base_items = Vec::new();
+        for i in 0..6 {
+            base_items.push(text_item(
+                "Body paragraph text with ample characters so the minimum body floor is satisfied.",
+                56.0,
+                680.0 - i as f32 * 24.0,
+                400.0,
+                11.0,
+            ));
+        }
+
+        // Legitimate bottom-margin content that MUST be preserved.
+        let preserve_cases: Vec<(&str, Vec<pdf_inspector::TextItem>)> = vec![
+            (
+                "2 Patients withdrew consent.",
+                vec![text_item(
+                    "2 Patients withdrew consent.",
+                    56.0,
+                    32.0,
+                    140.0,
+                    9.0,
+                )],
+            ),
+            (
+                "1 First footnote explaining exclusions.",
+                vec![text_item(
+                    "1 First footnote explaining exclusions.",
+                    56.0,
+                    32.0,
+                    180.0,
+                    9.0,
+                )],
+            ),
+            (
+                "Total Due 1250",
+                vec![
+                    text_item("Total Due", 56.0, 32.0, 45.0, 9.0),
+                    text_item("1250", 480.0, 32.0, 24.0, 9.0),
+                ],
+            ),
+            (
+                "Total: $1,234.50",
+                vec![text_item("Total: $1,234.50", 56.0, 32.0, 80.0, 9.0)],
+            ),
+            (
+                "Revised 12 May 2024",
+                vec![text_item("Revised 12 May 2024", 56.0, 32.0, 95.0, 9.0)],
+            ),
+            (
+                "Source: doi:10.1234/example",
+                vec![text_item(
+                    "Source: doi:10.1234/example",
+                    56.0,
+                    32.0,
+                    130.0,
+                    9.0,
+                )],
+            ),
+        ];
+        for (block, extra) in preserve_cases {
+            let mut items = base_items.clone();
+            items.extend(extra);
+            assert!(
+                !is_single_page_margin_chrome(Edge::Bottom, block, &items, &frame),
+                "must preserve bottom line: {block}"
+            );
+        }
+
+        // Genuine top-margin wide-gutter running header with edge folio MUST strip.
+        let mut header_items = base_items.clone();
+        header_items.push(text_item("1116", 56.0, 764.0, 24.0, 9.0));
+        header_items.push(text_item(
+            "K. M. Eisenhardt and J. A. Martin",
+            240.0,
+            764.0,
+            180.0,
+            9.0,
+        ));
+        assert!(is_single_page_margin_chrome(
+            Edge::Top,
+            "1116 K. M. Eisenhardt and J. A. Martin",
+            &header_items,
+            &frame,
+        ));
     }
 }

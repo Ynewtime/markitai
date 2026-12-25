@@ -99,7 +99,7 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     let mut assets = AssetSink::new();
     let mut hidden = HiddenCells::default();
     for entry in &sheets {
-        if entry.very_hidden && is_known_addin_cache_sheet_name(&entry.raw_name) {
+        if entry.very_hidden && is_exact_addin_cache_sheet_name(&entry.raw_name) {
             skipped_addin_sheets.push(entry.raw_name.clone());
             continue;
         }
@@ -107,6 +107,7 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
         let part = &entry.part;
         // markitai: the sheet's rows are read as the parser closes each one,
         // so its cells never stand as one XML tree.
+        let prev_text_bytes = text_bytes;
         let mut rows = Rows::new(&shared, &styles, date1904, &mut text_bytes);
         let tree =
             pkg.optional_xml_part_with(part, ("sheetData", "row"), &mut |row| rows.read(&row))?;
@@ -119,7 +120,8 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
             continue;
         };
         let mut content = read_sheet(worksheet, rows)?;
-        if entry.very_hidden && is_addin_cache_content(&content) {
+        if entry.very_hidden && is_addin_cache_sheet_content(&entry.raw_name, &content) {
+            text_bytes = prev_text_bytes;
             skipped_addin_sheets.push(entry.raw_name.clone());
             continue;
         }
@@ -177,10 +179,12 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     Ok(doc)
 }
 
-/// markitai: known internal Excel add-in `veryHidden` cache/metadata sheet
-/// names (FactSet, XLink, Bloomberg, Refinitiv/Eikon, Capital IQ, internal
-/// `_xlfn` sheets). Checked ONLY when `state="veryHidden"`.
-fn is_known_addin_cache_sheet_name(name: &str) -> bool {
+/// markitai: exact well-known internal Excel add-in `veryHidden` cache sheet
+/// names (FactSet, XLink, Bloomberg, Refinitiv/Eikon, Capital IQ). Checked ONLY
+/// when `state="veryHidden"`. Broad vendor-like prefixes (such as
+/// `__BloombergRevenue`) are never skipped here and instead require content
+/// verification in [`is_addin_cache_sheet_content`].
+fn is_exact_addin_cache_sheet_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -196,14 +200,70 @@ fn is_known_addin_cache_sheet_name(name: &str) -> bool {
             | "bdp_cache"
             | "__eikoncache__"
             | "__refinitivcache__"
-            | "_xlfn"
-    ) || lower.starts_with("__fdscache")
+    )
+}
+
+/// markitai: broad vendor/internal prefixes that only trigger filtering on a
+/// `veryHidden` sheet when corroborated by actual internal-cache content
+/// (XML/PUA/base64/metadata signatures).
+fn has_addin_cache_name_prefix(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "_xlfn"
+        || lower.starts_with("__fdscache")
         || lower.starts_with("__trcache")
         || lower.starts_with("__ciqcache")
         || lower.starts_with("__bloomberg")
         || lower.starts_with("__refinitiv")
         || lower.starts_with("__eikon")
         || lower.starts_with("_xlfn.")
+}
+
+/// markitai: content verification for `veryHidden` worksheets: skips any sheet
+/// whose cells hold internal add-in XML/PUA/base64 cache blobs, plus sheets
+/// with broad add-in prefixes corroborated by smaller internal cache/metadata
+/// signatures (without ever dropping legitimate curated user data).
+fn is_addin_cache_sheet_content(raw_name: &str, content: &SheetContent) -> bool {
+    if is_addin_cache_content(content) {
+        return true;
+    }
+    has_addin_cache_name_prefix(raw_name) && has_addin_metadata_signature(content)
+}
+
+/// markitai: corroborating internal-cache metadata signature for a `veryHidden`
+/// sheet carrying a broad add-in prefix (`__bloomberg*`, `__refinitiv*`, etc.):
+/// every populated cell must look like internal XML/metadata/PUA/base64 cache
+/// data (never ordinary financial tables or prose).
+fn has_addin_metadata_signature(content: &SheetContent) -> bool {
+    if content.cells.is_empty() {
+        return false;
+    }
+    let mut saw_signature = false;
+    for value in content.cells.values() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_xml_fragment = trimmed.starts_with('<')
+            && trimmed.ends_with('>')
+            && (trimmed.contains("<?xml")
+                || trimmed.contains("xmlns")
+                || trimmed.contains("</")
+                || trimmed.ends_with("/>"));
+        let is_dm_meta = trimmed.starts_with("_DM|");
+        let has_pua =
+            trimmed.chars().any(|c| matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF));
+        let is_encoded_blob = trimmed.len() >= 64
+            && !trimmed.contains(char::is_whitespace)
+            && trimmed.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+            });
+        if is_xml_fragment || is_dm_meta || has_pua || is_encoded_blob {
+            saw_signature = true;
+        } else {
+            return false;
+        }
+    }
+    saw_signature
 }
 
 /// markitai: content heuristic for unfamiliar `veryHidden` sheets that hold
@@ -1941,6 +2001,49 @@ line two</t></is></c><c r="B2" t="inlineStr"><is><t>example.com</t></is></c><c r
         let md2 = crate::render::markdown::document_to_markdown(&doc2);
         assert!(md2.contains("XLinkMeta (hidden sheet)"), "{md2}");
         assert!(doc2.warnings.is_empty(), "{:?}", doc2.warnings);
+
+        // P2-1 regression: broad vendor-like prefixes on veryHidden sheets
+        // (e.g. `__BloombergRevenue`, `__RefinitivModel`, `_xlfn.UserData`)
+        // must NEVER be dropped when they contain ordinary curated user data;
+        // they are skipped ONLY when corroborated by internal-cache content.
+        let bloomberg_user = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Ticker</t></is></c><c r="B1" t="inlineStr"><is><t>Revenue</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>ACME</t></is></c><c r="B2"><v>98765</v></c></row></sheetData>"#;
+        let bloomberg_xml_cache = r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>&lt;?xml version="1.0"?&gt;&lt;bbgCache version="2"/&gt;</t></is></c></row></sheetData>"#;
+        let prefix_wb = Wb {
+            sheets: vec![
+                ("__BloombergRevenue", "veryHidden", bloomberg_user),
+                ("__RefinitivModel", "veryHidden", user_very_hidden),
+                ("_xlfn.UserMetrics", "veryHidden", bloomberg_user),
+                ("__BloombergCache1", "veryHidden", bloomberg_xml_cache),
+                ("__FDSCACHE__", "veryHidden", fds_cache),
+                ("Summary", "", visible),
+            ],
+            ..Wb::default()
+        };
+        let doc3 = parse(&prefix_wb.build()).unwrap();
+        let md3 = crate::render::markdown::document_to_markdown(&doc3);
+        assert!(
+            md3.contains("__BloombergRevenue (hidden sheet)") && md3.contains("98765"),
+            "legitimate __BloombergRevenue sheet must survive: {md3}"
+        );
+        assert!(
+            md3.contains("__RefinitivModel (hidden sheet)")
+                && md3.contains("VERY_HIDDEN_SHEET_CANARY_3033"),
+            "legitimate __RefinitivModel sheet must survive: {md3}"
+        );
+        assert!(
+            md3.contains("_xlfn.UserMetrics (hidden sheet)"),
+            "legitimate _xlfn.UserMetrics sheet must survive: {md3}"
+        );
+        assert!(!md3.contains("__BloombergCache1"), "verified cache sheet leaked: {md3}");
+        assert!(!md3.contains("__FDSCACHE__"), "exact FDS cache sheet leaked: {md3}");
+        assert_eq!(doc3.warnings.len(), 1, "{:?}", doc3.warnings);
+        assert!(
+            doc3.warnings[0].contains("__BloombergCache1")
+                && doc3.warnings[0].contains("__FDSCACHE__")
+                && !doc3.warnings[0].contains("__BloombergRevenue"),
+            "{:?}",
+            doc3.warnings
+        );
     }
 
     #[test]

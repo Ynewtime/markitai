@@ -1,6 +1,6 @@
 //! MIME body selection and scoped Content-ID resolution without filesystem I/O.
 
-use crate::formats::mail::{self, ContentIds, header_id, link_text, safe_header};
+use crate::formats::mail::{self, ContentIds, collapse_header, header_id, link_text, safe_header};
 use crate::{Asset, Document, Error, Result};
 use mail_parser::{HeaderName, HeaderValue, Message, MessagePart, MimeHeaders, PartType};
 use std::collections::{HashMap, HashSet};
@@ -383,60 +383,62 @@ impl SelectedBody {
     }
 }
 
-fn select_body(
+fn select_body_candidates(
     message: &Message<'_>,
     id: usize,
     depth: usize,
     warnings: &mut Vec<String>,
-) -> Option<SelectedBody> {
+) -> Vec<SelectedBody> {
     if depth > MAX_DEPTH {
-        return None;
+        return Vec::new();
     }
-    let part = message.parts.get(id)?;
+    let Some(part) = message.parts.get(id) else {
+        return Vec::new();
+    };
     if attached(part) {
-        return None;
+        return Vec::new();
     }
     match &part.body {
-        PartType::Html(_) => Some(SelectedBody::Html(id)),
+        PartType::Html(_) => vec![SelectedBody::Html(id)],
         PartType::Text(_)
             if part.content_type().is_none() || part.is_content_type("text", "plain") =>
         {
-            Some(SelectedBody::Plain(id))
+            vec![SelectedBody::Plain(id)]
         }
         PartType::Multipart(children) => {
             if part.is_content_type("multipart", "related") {
                 related_root(message, part, children, warnings)
-                    .and_then(|root| select_body(message, root as usize, depth + 1, warnings))
+                    .map(|root| select_body_candidates(message, root as usize, depth + 1, warnings))
+                    .unwrap_or_default()
             } else if part.is_content_type("multipart", "alternative") {
-                let mut plain = None;
+                let mut htmls = Vec::new();
+                let mut plains = Vec::new();
                 for &child in children {
-                    match select_body(message, child as usize, depth + 1, warnings) {
-                        Some(html @ SelectedBody::Html(_)) => return Some(html),
-                        Some(fallback @ SelectedBody::Plain(_)) => {
-                            plain.get_or_insert(fallback);
+                    for candidate in
+                        select_body_candidates(message, child as usize, depth + 1, warnings)
+                    {
+                        match candidate {
+                            SelectedBody::Html(_) => htmls.push(candidate),
+                            SelectedBody::Plain(_) => plains.push(candidate),
                         }
-                        None => {}
                     }
                 }
-                plain
+                htmls.extend(plains);
+                htmls
             } else {
                 for &child in children {
-                    if let Some(selected) =
-                        select_body(message, child as usize, depth + 1, warnings)
-                    {
-                        return Some(selected);
+                    let selected =
+                        select_body_candidates(message, child as usize, depth + 1, warnings);
+                    if !selected.is_empty() {
+                        return selected;
                     }
                 }
-                None
+                Vec::new()
             }
         }
         // An attached RFC 822 message cannot become the outer message body.
-        _ => None,
+        _ => Vec::new(),
     }
-}
-
-fn body_part(message: &Message<'_>, warnings: &mut Vec<String>) -> Option<usize> {
-    select_body(message, 0, 0, warnings).map(SelectedBody::id)
 }
 
 fn related_scope(message: &Message<'_>, parents: &[Option<usize>], mut id: usize) -> usize {
@@ -616,7 +618,7 @@ fn message_head(
                     && message.subject() == Some(value)
                     && let Some(fixed) = &recovered
                 {
-                    subject = Some(safe_header(fixed));
+                    subject = Some(collapse_header(fixed));
                 }
                 let value = recovered.as_deref().unwrap_or(value);
                 let date = (name == "Date")
@@ -725,21 +727,28 @@ fn quote(markdown: &str) -> String {
 /// Content-ID binding, and attachment names only. It owns no assets; the
 /// original message stays downloadable.
 fn nested_message(message: &Message<'_>, warnings: &mut Vec<String>) -> Result<String> {
-    let body_id = body_part(message, &mut Vec::new());
-    let body = match body_id
-        .and_then(|id| message.parts.get(id))
-        .map(|part| &part.body)
-    {
-        Some(PartType::Html(html)) => crate::formats::html::fragment(html)?,
-        Some(PartType::Text(text)) => text.to_string(),
-        _ => String::new(),
-    };
+    let candidates = select_body_candidates(message, 0, 0, &mut Vec::new());
+    let mut body_id = candidates.first().copied().map(SelectedBody::id);
+    let mut body = String::new();
+    for candidate in &candidates {
+        let id = candidate.id();
+        let rendered = match message.parts.get(id).map(|part| &part.body) {
+            Some(PartType::Html(html)) => crate::formats::html::fragment(html)?,
+            Some(PartType::Text(text)) => text.to_string(),
+            _ => String::new(),
+        };
+        if !rendered.trim().is_empty() {
+            body_id = Some(id);
+            body = rendered;
+            break;
+        }
+    }
     let (mut markdown, _) = message_head(message, &body, warnings);
     let names: Vec<String> = message
         .attachments
         .iter()
         .map(|&id| id as usize)
-        .filter(|id| Some(*id) != body_id)
+        .filter(|id| Some(*id) != body_id && !candidates.iter().any(|c| c.id() == *id))
         .enumerate()
         .filter_map(|(position, id)| {
             message
@@ -860,7 +869,7 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
             warnings.push(format!("EML part {}: filename bytes are invalid in the declared charset. Kept percent escapes in the label.", index + 1));
         }
     }
-    let selected = body_part(&message, &mut warnings);
+    let candidates = select_body_candidates(&message, 0, 0, &mut warnings);
     let mut assets = Vec::new();
     let mut names = HashMap::new();
     let mut listed = Vec::new();
@@ -877,7 +886,7 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
     attachment_ids.sort_unstable();
     attachment_ids.dedup();
     for id in attachment_ids {
-        if Some(id) == selected {
+        if candidates.iter().any(|candidate| candidate.id() == id) {
             continue;
         }
         let part = message
@@ -896,57 +905,87 @@ pub(super) fn extract_with_attachments(bytes: &[u8]) -> Result<(Document, HashSe
             warnings.push(format!("EML attachment {index} has malformed transfer encoding; its recovered bytes were retained without CID image binding."));
         }
     }
-    let body = match selected.and_then(|id| message.parts.get(id).map(|part| (id, part))) {
-        Some((id, part)) => {
-            if part.is_encoding_problem {
-                warnings.push(
-                    "EML body has malformed transfer encoding; parser-recovered text was retained."
-                        .into(),
-                );
-            }
-            if let Some(charset) = part.content_type().and_then(|ct| ct.attribute("charset"))
-                && encoding_rs::Encoding::for_label(charset.as_bytes()).is_none()
-            {
-                warnings.push("EML body declares an unknown charset; the MIME parser's UTF-8 fallback was used.".into());
-            }
-            let recovered = match &part.body {
-                PartType::Text(text) | PartType::Html(text)
-                    if text.contains('\u{fffd}')
-                        && !part.is_encoding_problem
-                        && part
-                            .content_type()
-                            .and_then(|ct| ct.attribute("charset"))
-                            .is_none()
-                        && part
-                            .content_transfer_encoding()
-                            .is_none_or(|e| e.eq_ignore_ascii_case("8bit")) =>
-                {
-                    bytes
-                        .get(part.offset_body as usize..part.offset_end as usize)
-                        .and_then(|raw| unlabeled(raw, &mut warnings))
-                }
-                _ => None,
-            };
-            match &part.body {
-                PartType::Html(html) => {
-                    let (markdown, shown) = html_body(
-                        recovered.as_deref().unwrap_or(html),
-                        &message,
-                        id,
-                        &parents,
-                        &mut names,
-                        &mut assets,
-                        &mut warnings,
-                    )?;
-                    bound = shown;
-                    markdown
-                }
-                PartType::Text(text) => recovered.unwrap_or_else(|| text.to_string()),
-                _ => String::new(),
-            }
+    let mut body = String::new();
+    let mut fallback_warnings: Option<Vec<String>> = None;
+    for candidate in &candidates {
+        let id = candidate.id();
+        let Some(part) = message.parts.get(id) else {
+            continue;
+        };
+        let mut candidate_warnings = Vec::new();
+        if part.is_encoding_problem {
+            candidate_warnings.push(
+                "EML body has malformed transfer encoding; parser-recovered text was retained."
+                    .into(),
+            );
         }
-        None => String::new(),
-    };
+        if let Some(charset) = part.content_type().and_then(|ct| ct.attribute("charset"))
+            && encoding_rs::Encoding::for_label(charset.as_bytes()).is_none()
+        {
+            candidate_warnings.push(
+                "EML body declares an unknown charset; the MIME parser's UTF-8 fallback was used."
+                    .into(),
+            );
+        }
+        let recovered = match &part.body {
+            PartType::Text(text) | PartType::Html(text)
+                if text.contains('\u{fffd}')
+                    && !part.is_encoding_problem
+                    && part
+                        .content_type()
+                        .and_then(|ct| ct.attribute("charset"))
+                        .is_none()
+                    && part
+                        .content_transfer_encoding()
+                        .is_none_or(|e| e.eq_ignore_ascii_case("8bit")) =>
+            {
+                bytes
+                    .get(part.offset_body as usize..part.offset_end as usize)
+                    .and_then(|raw| unlabeled(raw, &mut candidate_warnings))
+            }
+            _ => None,
+        };
+        match &part.body {
+            PartType::Html(html) => {
+                let saved_assets_len = assets.len();
+                let saved_names = names.clone();
+                let (markdown, shown) = html_body(
+                    recovered.as_deref().unwrap_or(html),
+                    &message,
+                    id,
+                    &parents,
+                    &mut names,
+                    &mut assets,
+                    &mut candidate_warnings,
+                )?;
+                if !markdown.trim().is_empty() || !shown.is_empty() {
+                    warnings.extend(candidate_warnings);
+                    bound = shown;
+                    body = markdown;
+                    break;
+                }
+                assets.truncate(saved_assets_len);
+                names = saved_names;
+                fallback_warnings.get_or_insert(candidate_warnings);
+            }
+            PartType::Text(text) => {
+                let text = recovered.unwrap_or_else(|| text.to_string());
+                if !text.trim().is_empty() {
+                    warnings.extend(candidate_warnings);
+                    body = text;
+                    break;
+                }
+                fallback_warnings.get_or_insert(candidate_warnings);
+            }
+            _ => {}
+        }
+    }
+    if body.is_empty()
+        && bound.is_empty()
+        && let Some(extra) = fallback_warnings
+    {
+        warnings.extend(extra);
+    }
     let (mut markdown, subject) = message_head(&message, &body, &mut warnings);
     let mut listing = Vec::new();
     let mut sections = Vec::new();

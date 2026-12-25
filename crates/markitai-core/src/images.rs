@@ -29,7 +29,84 @@ pub(crate) const MAX_PIXELS: u64 = 32_000_000;
 /// photos within `MAX_DECODED` while blocking decompression bombs before
 /// allocation). Inputs above `MAX_PIXELS` are downscaled cleanly before OCR.
 pub(crate) const MAX_INPUT_PIXELS: u64 = 64_000_000;
-const MAX_DECODED: u64 = 256 * 1024 * 1024;
+/// The maximum width or height of any single raster axis (matches JPEG and PDF
+/// `u16::MAX`, comfortably covering 600-DPI A4 scans, 1200-DPI posters, and
+/// tall screenshots while rejecting degenerate million-pixel-wide strips).
+pub(crate) const MAX_IMAGE_DIM: u32 = 65_535;
+pub(crate) const MAX_DECODED: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODED);
+    limits
+}
+
+pub(crate) fn limit_error_message(err: &image::ImageError) -> Option<&'static str> {
+    match err {
+        image::ImageError::Limits(limit) => match limit.kind() {
+            image::error::LimitErrorKind::DimensionError => {
+                Some("decoded image exceeds 65535-pixel dimension limit")
+            }
+            image::error::LimitErrorKind::InsufficientMemory => {
+                Some("decoded image exceeds 256 MiB memory limit")
+            }
+            _ => None,
+        },
+        // `image`'s BMP decoder rejects axes > 65535 as a DecodingError before
+        // `ImageDecoder::set_limits` runs.
+        image::ImageError::Decoding(decoding)
+            if decoding.to_string().contains("Image too large") =>
+        {
+            Some("decoded image exceeds 65535-pixel dimension limit")
+        }
+        _ => None,
+    }
+}
+
+/// Enforce dimension, pixel-count, and decoded byte-size (`MAX_DECODED`) caps
+/// BEFORE `DynamicImage::from_decoder` allocates the pixel buffer, and tighten
+/// the decoder's remaining `max_alloc` budget via `set_limits`.
+pub(crate) fn validate_decoder_budget(
+    decoder: &mut impl ImageDecoder,
+    limits: &mut image::Limits,
+) -> std::result::Result<(u32, u32), &'static str> {
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err("decoded image has empty dimensions");
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return Err("decoded image exceeds 65535-pixel dimension limit");
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_INPUT_PIXELS {
+        return Err("decoded image exceeds 64 million pixel limit");
+    }
+    let bpp = u64::from(decoder.color_type().bytes_per_pixel());
+    let native_bytes = pixels.checked_mul(bpp);
+    let total_bytes = decoder.total_bytes();
+    let decoded_bytes = match native_bytes {
+        Some(native) => native.max(total_bytes),
+        None => return Err("decoded image exceeds 256 MiB memory limit"),
+    };
+    if decoded_bytes > MAX_DECODED || limits.reserve(decoded_bytes).is_err() {
+        return Err("decoded image exceeds 256 MiB memory limit");
+    }
+    if let Err(err) = decoder.set_limits(limits.clone()) {
+        return Err(
+            limit_error_message(&err).unwrap_or("decoded image exceeds 256 MiB memory limit")
+        );
+    }
+    Ok((width, height))
+}
+
+fn map_decode_error(err: image::ImageError) -> Error {
+    match limit_error_message(&err) {
+        Some(msg) => error(msg),
+        None => error(err),
+    }
+}
 
 pub(crate) struct VisionImage {
     pub mime: &'static str,
@@ -77,18 +154,12 @@ fn decode_pixels(bytes: &[u8]) -> Result<(DynamicImage, DecodedFormat, Orientati
     let format = reader
         .format()
         .ok_or_else(|| error("unrecognized image format"))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_INPUT_PIXELS as u32);
-    limits.max_image_height = Some(MAX_INPUT_PIXELS as u32);
-    limits.max_alloc = Some(MAX_DECODED);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(error)?;
-    let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
-        return Err(error("decoded image exceeds 64 million pixel limit"));
-    }
-    let orientation = decoder.orientation().map_err(error)?;
-    let image = DynamicImage::from_decoder(decoder).map_err(error)?;
+    let mut limits = decode_limits();
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(map_decode_error)?;
+    validate_decoder_budget(&mut decoder, &mut limits).map_err(error)?;
+    let orientation = decoder.orientation().map_err(map_decode_error)?;
+    let image = DynamicImage::from_decoder(decoder).map_err(map_decode_error)?;
     Ok((image, DecodedFormat::Raster(format), orientation))
 }
 
@@ -120,20 +191,21 @@ pub(crate) fn preview_size(bytes: &[u8]) -> Result<(u32, u32)> {
     if tiff::signature(bytes) {
         return tiff::Pages::new(bytes)?.size(0);
     }
-    let reader = ImageReader::new(ImageBytes::new(bytes)).with_guessed_format()?;
+    let mut reader = ImageReader::new(ImageBytes::new(bytes)).with_guessed_format()?;
     if reader.format().is_none() {
         return Err(error("unrecognized image format"));
     }
-    let mut decoder = reader.into_decoder().map_err(error)?;
-    let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
-        return Err(error("decoded image exceeds 64 million pixel limit"));
-    }
-    Ok(if turned(decoder.orientation().map_err(error)?) {
-        (height, width)
-    } else {
-        (width, height)
-    })
+    let mut limits = decode_limits();
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().map_err(map_decode_error)?;
+    let (width, height) = validate_decoder_budget(&mut decoder, &mut limits).map_err(error)?;
+    Ok(
+        if turned(decoder.orientation().map_err(map_decode_error)?) {
+            (height, width)
+        } else {
+            (width, height)
+        },
+    )
 }
 
 fn dimension(cfg: &Value, key: &str, fallback: u32) -> u32 {
@@ -640,7 +712,11 @@ fn convert_with_threads(
     // full PNG CRC32/zlib/filter-bytes or baseline JPEG Huffman MCU entropy.
     // Falls back to `decode_pixels` on any anomaly or unsupported feature so
     // verdicts match 100%.
-    if !retain_bytes && let Some(validated) = fast_validate::validate_raster_fast(bytes) {
+    if !retain_bytes
+        && let Some(validated) = fast_validate::validate_raster_fast(bytes)
+        && validated.width <= MAX_IMAGE_DIM
+        && validated.height <= MAX_IMAGE_DIM
+    {
         let (width, height) = if turned(validated.orientation) {
             (validated.height, validated.width)
         } else {
@@ -1206,26 +1282,34 @@ pub(crate) fn prepare_assets_with_mode(doc: &mut Document, cfg: &Value, retain_b
     doc.assets = prepared;
 }
 
+/// Compute target dimensions fitting `(width, height)` inside `max_pixels` in
+/// O(1) without iterative decrement loops, even for degenerate aspect ratios.
+pub(crate) fn fit_dims_within_max_pixels(width: u32, height: u32, max_pixels: u64) -> (u32, u32) {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= max_pixels || width == 0 || height == 0 || max_pixels == 0 {
+        return (width, height);
+    }
+    let scale = (max_pixels as f64 / pixels as f64).sqrt();
+    let mut new_width = ((f64::from(width) * scale).floor() as u32).max(1);
+    let mut new_height = ((f64::from(height) * scale).floor() as u32).max(1);
+    if u64::from(new_width) * u64::from(new_height) > max_pixels {
+        if new_width >= new_height {
+            new_width = (max_pixels / u64::from(new_height)).clamp(1, u64::from(new_width)) as u32;
+        } else {
+            new_height = (max_pixels / u64::from(new_width)).clamp(1, u64::from(new_height)) as u32;
+        }
+    }
+    (new_width, new_height)
+}
+
 /// Scale `rgb` down proportionally if it exceeds `MAX_PIXELS` (matching PDF
 /// `fitting_dpi`), so inputs up to `MAX_INPUT_PIXELS` (e.g. 600-DPI A4 scans)
 /// stay within the 32 MP OCR working budget without losing legibility.
 pub(crate) fn fit_within_max_pixels(rgb: RgbImage) -> RgbImage {
     let (width, height) = rgb.dimensions();
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels <= MAX_PIXELS || width == 0 || height == 0 {
+    let (new_width, new_height) = fit_dims_within_max_pixels(width, height, MAX_PIXELS);
+    if (new_width, new_height) == (width, height) {
         return rgb;
-    }
-    let scale = (MAX_PIXELS as f64 / pixels as f64).sqrt();
-    let mut new_width = ((f64::from(width) * scale).floor() as u32).max(1);
-    let mut new_height = ((f64::from(height) * scale).floor() as u32).max(1);
-    while u64::from(new_width) * u64::from(new_height) > MAX_PIXELS {
-        if new_width >= new_height && new_width > 1 {
-            new_width -= 1;
-        } else if new_height > 1 {
-            new_height -= 1;
-        } else {
-            break;
-        }
     }
     #[cfg(any(not(target_os = "macos"), feature = "portable-ocr"))]
     {
@@ -1233,12 +1317,7 @@ pub(crate) fn fit_within_max_pixels(rgb: RgbImage) -> RgbImage {
     }
     #[cfg(all(target_os = "macos", not(feature = "portable-ocr")))]
     {
-        image::imageops::resize(
-            &rgb,
-            new_width,
-            new_height,
-            image::imageops::FilterType::Triangle,
-        )
+        resize::triangle_rgb_with_threads(&rgb, new_width, new_height, resize::Workers::Scoped(4))
     }
 }
 
@@ -2941,6 +3020,81 @@ mod tests {
         writer.finish().unwrap();
         let err = decode(&bomb).unwrap_err().to_string();
         assert!(err.contains("64 million") && err.contains("limit"), "{err}");
+    }
+
+    #[test]
+    fn fit_dims_within_max_pixels_handles_extreme_aspect_ratios_in_o1() {
+        for (w, h) in [
+            (64_000_000, 1),
+            (1, 64_000_000),
+            (u32::MAX, 1),
+            (1, u32::MAX),
+            (4_961, 7_016),
+            (8_000, 8_000),
+            (65_535, 976),
+        ] {
+            let (nw, nh) = fit_dims_within_max_pixels(w, h, MAX_PIXELS);
+            assert!(nw >= 1 && nh >= 1, "{w}x{h} => {nw}x{nh}");
+            assert!(
+                u64::from(nw) * u64::from(nh) <= MAX_PIXELS,
+                "{w}x{h} => {nw}x{nh}"
+            );
+        }
+        assert_eq!(
+            fit_dims_within_max_pixels(64_000_000, 1, MAX_PIXELS),
+            (MAX_PIXELS as u32, 1)
+        );
+        assert_eq!(
+            fit_dims_within_max_pixels(1, 64_000_000, MAX_PIXELS),
+            (1, MAX_PIXELS as u32)
+        );
+    }
+
+    #[test]
+    fn extreme_dimension_and_rgba16_decoded_memory_limits_reject_before_allocation() {
+        let mut strip = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut strip, 64_000_000, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_chunk(png::chunk::IDAT, &[120, 156, 3, 0, 0, 0, 0, 1])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let dim_err = decode(&strip).unwrap_err().to_string();
+        assert!(
+            dim_err.contains("dimension limit") && dim_err.contains("65535"),
+            "{dim_err}"
+        );
+        let size_err = preview_size(&strip).unwrap_err().to_string();
+        assert!(
+            size_err.contains("dimension limit") && size_err.contains("65535"),
+            "{size_err}"
+        );
+
+        let mut rgba16 = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut rgba16, 8_000, 8_000);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_chunk(png::chunk::IDAT, &[120, 156, 3, 0, 0, 0, 0, 1])
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let mem_err = decode(&rgba16).unwrap_err().to_string();
+        assert!(
+            mem_err.contains("256 MiB") && mem_err.contains("memory limit"),
+            "{mem_err}"
+        );
+        let preview_mem_err = preview_size(&rgba16).unwrap_err().to_string();
+        assert!(
+            preview_mem_err.contains("256 MiB") && preview_mem_err.contains("memory limit"),
+            "{preview_mem_err}"
+        );
     }
 }
 

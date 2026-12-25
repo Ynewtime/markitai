@@ -4,9 +4,8 @@
 use crate::{Result, output_profiles};
 use std::collections::HashMap;
 
-/// One header line's value: controls become spaces, whitespace collapses and
-/// angle brackets cannot open raw HTML.
-pub(super) fn safe_header(value: &str) -> String {
+/// Collapse control characters to spaces and normalize whitespace runs.
+pub(super) fn collapse_header(value: &str) -> String {
     value
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -14,14 +13,31 @@ pub(super) fn safe_header(value: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .replace('<', "\\<")
-        .replace('>', "\\>")
+}
+
+/// One header line's value rendered into Markdown: controls become spaces,
+/// whitespace collapses, and backslashes, angle brackets and square brackets
+/// are escaped so untrusted headers cannot inject raw HTML, autolinks,
+/// Markdown links or Markdown images (`![alt](url)` / `[text](url)`).
+pub(super) fn safe_header(value: &str) -> String {
+    let collapsed = collapse_header(value);
+    let mut out = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        if matches!(ch, '\\' | '<' | '>' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Safe inside `[...]` and `![...]`, as the reference sanitizes alt text. A
 /// backslash is escaped first, so a trailing one cannot escape the closing `]`.
 pub(super) fn link_text(label: &str) -> String {
-    safe_header(&label.replace('\\', "\\\\")).replace(['[', ']', '(', ')'], "_")
+    collapse_header(&label.replace('\\', "\\\\"))
+        .replace('<', "\\<")
+        .replace('>', "\\>")
+        .replace(['[', ']', '(', ')'], "_")
 }
 
 /// A Content-ID header value without its optional angle brackets, or `None`
@@ -188,6 +204,14 @@ mod tests {
         assert_eq!(link_text("[a](b)"), "_a__b_");
         assert_eq!(link_text("a<b>\u{0}\u{1b}\r\n  c"), "a\\<b\\> c");
         assert_eq!(safe_header("x\u{0}y\u{1b}z <q>"), "x y z \\<q\\>");
+        assert_eq!(
+            safe_header("![receipt](https://example.test/pixel)"),
+            "!\\[receipt\\](https://example.test/pixel)"
+        );
+        assert_eq!(
+            safe_header("[click](https://example.test) \\<img src=x>"),
+            "\\[click\\](https://example.test) \\\\\\<img src=x\\>"
+        );
     }
 
     #[test]

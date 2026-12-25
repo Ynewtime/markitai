@@ -8,11 +8,13 @@
 //! local-file-inclusion (LFI) leakage and an interleaved ABBA `N`-vs-`2N`
 //! linear-scaling check matching `html_perf_stress.rs`.
 
-use crate::fixture_io::{SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, measure_thread_cpu};
+use crate::fixture_io::{
+    SCALING_ABBA_PAIRS, assert_linear_cpu_ratios, calibrate_scaling_batch_iters, measure_thread_cpu,
+};
 use encoding_rs::{BIG5, EUC_JP, EUC_KR, GB18030, SHIFT_JIS, WINDOWS_1252};
 use markitai_core::formats::extract;
 use markitai_core::{Document, Error};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -740,9 +742,10 @@ fn gate_txt_multi_charset_and_bom_matrix() {
 // 9. Interleaved ABBA N-vs-2N Linear Scaling Gate (zero-flake pattern)
 // ============================================================================
 
-fn extract_path_with_deadline(
+fn extract_path_batch_with_deadline(
     label: &str,
     path: &Path,
+    iters: usize,
     max_output_bytes: usize,
     deadline: Duration,
 ) -> Duration {
@@ -751,17 +754,25 @@ fn extract_path_with_deadline(
     std::thread::Builder::new()
         .name(format!("scale-{label}"))
         .spawn(move || {
-            let (result, elapsed) = measure_thread_cpu(|| extract(&owned));
+            let (result, elapsed) = measure_thread_cpu(|| {
+                let mut last_len = 0usize;
+                for _ in 0..iters {
+                    match extract(&owned) {
+                        Ok(doc) => last_len = doc.markdown.len(),
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(last_len)
+            });
             let _ = tx.send((result, elapsed));
         })
         .expect("spawn scaling worker");
 
     match rx.recv_timeout(deadline) {
-        Ok((Ok(doc), elapsed)) => {
+        Ok((Ok(out_len), elapsed)) => {
             assert!(
-                doc.markdown.len() <= max_output_bytes,
-                "output cap exceeded on {label}: {} > {max_output_bytes}",
-                doc.markdown.len()
+                out_len <= max_output_bytes,
+                "output cap exceeded on {label}: {out_len} > {max_output_bytes}"
             );
             elapsed
         }
@@ -774,7 +785,8 @@ fn extract_path_with_deadline(
 }
 
 /// Interleaved ABBA `N`-vs-`2N` linear scaling assertion matching
-/// `html_perf_stress.rs`: warmup `(N, 2N)` followed by `SCALING_ABBA_PAIRS` (7)
+/// `html_perf_stress.rs`: warmup `(N, 2N)`, batch calibration via
+/// [`calibrate_scaling_batch_iters`], followed by `SCALING_ABBA_PAIRS` (7)
 /// alternating pairs `(N, 2N), (2N, N), ...` measured with per-thread CPU time
 /// and validated via [`assert_linear_cpu_ratios`].
 fn assert_linear_file_scaling(
@@ -795,18 +807,46 @@ fn assert_linear_file_scaling(
     let label_2n = format!("{label}-2N");
 
     // Warm up caches/allocators and validate output caps before timing.
-    let _ = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
-    let _ = extract_path_with_deadline(&label_2n, &path_2n, max_output_bytes, deadline);
+    let _ = extract_path_batch_with_deadline(&label_n, &path_n, 1, max_output_bytes, deadline);
+    let _ = extract_path_batch_with_deadline(&label_2n, &path_2n, 1, max_output_bytes, deadline);
+
+    let batch_iters = calibrate_scaling_batch_iters(|iters| {
+        extract_path_batch_with_deadline(&label_n, &path_n, iters, max_output_bytes, deadline)
+    });
 
     let mut samples = Vec::with_capacity(SCALING_ABBA_PAIRS);
     for pair_idx in 0..SCALING_ABBA_PAIRS {
         let pair = if pair_idx % 2 == 0 {
-            let t_n = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
-            let t_2n = extract_path_with_deadline(&label_2n, &path_2n, max_output_bytes, deadline);
+            let t_n = extract_path_batch_with_deadline(
+                &label_n,
+                &path_n,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_2n = extract_path_batch_with_deadline(
+                &label_2n,
+                &path_2n,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         } else {
-            let t_2n = extract_path_with_deadline(&label_2n, &path_2n, max_output_bytes, deadline);
-            let t_n = extract_path_with_deadline(&label_n, &path_n, max_output_bytes, deadline);
+            let t_2n = extract_path_batch_with_deadline(
+                &label_2n,
+                &path_2n,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
+            let t_n = extract_path_batch_with_deadline(
+                &label_n,
+                &path_n,
+                batch_iters,
+                max_output_bytes,
+                deadline,
+            );
             (t_n, t_2n)
         };
         samples.push(pair);
@@ -917,5 +957,206 @@ fn gate_markup_and_notebook_interleaved_abba_linear_scaling() {
         &gen_ipynb_html_tables(1_200),
         2 * 1024 * 1024,
         deadline,
+    );
+}
+
+// ============================================================================
+// 10. Wave 4 Joint Review Regression Gates (P0-5 / F04, P1-12)
+// ============================================================================
+
+#[test]
+fn gate_p0_5_ragged_rst_csv_list_and_large_org_tex_tables_stay_bounded() {
+    let deadline = Duration::from_secs(5);
+
+    // 1. Adversarial ragged RST csv-table (~240 KB source: 40,000 commas on row 1
+    //    + 40,000 single-cell rows = 1.6B padded cells, ~4.8 GB without guard).
+    let mut ragged_csv = String::with_capacity(280 * 1024);
+    ragged_csv.push_str(".. csv-table:: Ragged Bomb\n\n   ");
+    ragged_csv.push_str(&",".repeat(40_000));
+    ragged_csv.push('\n');
+    for _ in 0..40_000 {
+        ragged_csv.push_str("   x\n");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("ragged_csv.rst");
+    std::fs::write(&csv_path, ragged_csv.as_bytes()).unwrap();
+    let _ =
+        extract_path_batch_with_deadline("p0-5-ragged-csv", &csv_path, 1, 1024 * 1024, deadline);
+    let doc = extract(&csv_path).expect("ragged csv-table falls back cleanly");
+    assert!(
+        doc.markdown.len() <= 1024 * 1024,
+        "output blew up: {} bytes",
+        doc.markdown.len()
+    );
+    assert!(
+        doc.markdown.contains("```rst\n.. csv-table:: Ragged Bomb"),
+        "expected fenced rst fallback"
+    );
+    assert!(
+        doc.warnings
+            .iter()
+            .any(|w| w.contains("csv-table") && w.contains("size limit")),
+        "{:?}",
+        doc.warnings
+    );
+
+    // 2. Multi-header (:header-rows: 2) ragged csv-table hitting the HTML path.
+    let mut multi_hdr =
+        String::from(".. csv-table:: Multi Header Ragged\n   :header-rows: 2\n\n   ");
+    multi_hdr.push_str(&",".repeat(2_000));
+    multi_hdr.push('\n');
+    for _ in 0..100 {
+        multi_hdr.push_str("   y\n");
+    }
+    let doc_html = extract_temp("ragged_html.rst", multi_hdr.as_bytes()).unwrap();
+    assert!(
+        doc_html
+            .markdown
+            .contains("```rst\n.. csv-table:: Multi Header Ragged")
+    );
+    assert!(
+        doc_html
+            .warnings
+            .iter()
+            .any(|w| w.contains("csv-table") && w.contains("size limit")),
+        "{:?}",
+        doc_html.warnings
+    );
+
+    // 3. Adversarial ragged RST list-table (row 1 has 2,000 cells + 100 one-cell rows = 200,000 > 100,000).
+    let mut ragged_list = String::from(".. list-table:: Ragged List\n\n   * - c0\n");
+    for col in 1..2_000 {
+        ragged_list.push_str(&format!("     - c{col}\n"));
+    }
+    for row in 0..100 {
+        ragged_list.push_str(&format!("   * - r{row}\n"));
+    }
+    let doc_list = extract_temp("ragged_list.rst", ragged_list.as_bytes()).unwrap();
+    assert!(
+        doc_list
+            .markdown
+            .contains("```rst\n.. list-table:: Ragged List")
+    );
+    assert!(
+        doc_list
+            .warnings
+            .iter()
+            .any(|w| w.contains("list-table") && w.contains("size limit")),
+        "{:?}",
+        doc_list.warnings
+    );
+
+    // 4. Oversized Org table (> 100,000 cells) falls back to fenced org with warning.
+    let mut big_org = String::new();
+    let org_row = format!("|{}|\n", "a|".repeat(50));
+    for _ in 0..2_005 {
+        big_org.push_str(&org_row);
+    }
+    let doc_org = extract_temp("huge_table.org", big_org.as_bytes()).unwrap();
+    assert!(doc_org.markdown.contains("```org\n"));
+    assert!(
+        doc_org
+            .warnings
+            .iter()
+            .any(|w| w.contains("Org table") && w.contains("size limit")),
+        "{:?}",
+        doc_org.warnings
+    );
+
+    // 5. Oversized TeX table (> 100,000 cells) falls back to fenced tex with warning.
+    let mut big_tex = String::from("\\begin{document}\n\\begin{tabular}{cccccccccccccccccccc}\n");
+    let tex_row = format!("{}\\\\\n", vec!["x"; 20].join(" & "));
+    for _ in 0..5_005 {
+        big_tex.push_str(&tex_row);
+    }
+    big_tex.push_str("\\end{tabular}\n\\end{document}\n");
+    let doc_tex = extract_temp("huge_table.tex", big_tex.as_bytes()).unwrap();
+    assert!(doc_tex.markdown.contains("```tex\n"));
+    assert!(
+        doc_tex
+            .warnings
+            .iter()
+            .any(|w| w.contains("TeX table") && w.contains("preserved as source")),
+        "{:?}",
+        doc_tex.warnings
+    );
+}
+
+#[test]
+fn gate_p1_12_notebook_many_unused_attachments_stay_linear_and_exact() {
+    let deadline = Duration::from_secs(5);
+
+    let mut unused_map = serde_json::Map::new();
+    for i in 0..5_000usize {
+        unused_map.insert(
+            format!("unused_{i:04}.png"),
+            json!({"image/png": PNG_1X1_B64}),
+        );
+    }
+    unused_map.insert("used image.png".into(), json!({"image/png": PNG_1X1_B64}));
+    unused_map.insert("a.png".into(), json!({"image/png": PNG_1X1_B64}));
+
+    let prose = "Ordinary markdown prose without attachment links. ".repeat(5_000);
+
+    // Cell 1: ~250 KiB prose with ZERO "attachment:" tokens + 5,002 attachments.
+    // Cell 2: ~250 KiB prose + UTF-8 prefix before literal "attachment:" + 1 used
+    //         percent-encoded attachment + 1 exact prefix-collision check (`a.png`
+    //         must NOT rewrite `a.png.old`) + 5,000 unused attachments.
+    let cell2_source = format!(
+        "{prose}\n中文attachment:ignored.png\n\
+         ![Used](attachment:used%20image.png \"Title\")\n\
+         ![Exact](attachment:a.png) and ![Longer](attachment:a.png.old)\n\
+         <img src='attachment:used image.png'>\n"
+    );
+
+    let nb = json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {"language_info": {"name": "python"}},
+        "cells": [
+            {
+                "cell_type": "markdown",
+                "source": prose,
+                "attachments": Value::Object(unused_map.clone())
+            },
+            {
+                "cell_type": "markdown",
+                "source": cell2_source,
+                "attachments": Value::Object(unused_map)
+            }
+        ]
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let nb_path = dir.path().join("many_unused.ipynb");
+    std::fs::write(&nb_path, nb.to_string().as_bytes()).unwrap();
+    let _ = extract_path_batch_with_deadline(
+        "p1-12-unused-attachments",
+        &nb_path,
+        1,
+        2 * 1024 * 1024,
+        deadline,
+    );
+    let doc = extract(&nb_path).expect("notebook with 5000 unused attachments converts fast");
+    // Only the 2 referenced attachments (`used image.png` reused twice, plus `a.png`) become assets.
+    assert_eq!(doc.assets.len(), 2, "assets={}", doc.assets.len());
+    assert!(
+        doc.markdown
+            .contains("![Used](.markitai/assets/notebook-image-1.png \"Title\")"),
+        "percent-encoded space attachment missing"
+    );
+    assert!(
+        doc.markdown
+            .contains("<img src='.markitai/assets/notebook-image-1.png'>"),
+        "repeated attachment should reuse the first asset"
+    );
+    assert!(
+        doc.markdown
+            .contains("![Exact](.markitai/assets/notebook-image-2.png)"),
+        "exact attachment missing"
+    );
+    assert!(
+        doc.markdown.contains("![Longer](attachment:a.png.old)"),
+        "prefix-sharing attachment name must not be rewritten"
     );
 }
