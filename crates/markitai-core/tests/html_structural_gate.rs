@@ -4,7 +4,7 @@
 //! `tests/fixtures/html_gate/gate_lock.json` (exact SHA-256 digest, case count,
 //! per-category non-regression floors, and explicit `pending_upgrade_ids`).
 //!
-//! - Every case MUST pass `baseline_checks` on clean `HEAD` (no regressions below v2.11.0).
+//! - Every case MUST pass `baseline_checks` on clean `HEAD` (no regressions below the pre-upgrade HTML baseline).
 //! - Every case NOT in `pending_upgrade_ids` MUST also pass `upgrade_checks` right now.
 //! - After merging the parallel fix branches (`fix-code-math-htmd`, `fix-metadata-r2`,
 //!   `fix-stream-article-parse`), flipping `"strict_upgrades": true` in `gate_lock.json`

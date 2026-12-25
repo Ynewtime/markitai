@@ -4,379 +4,105 @@ pageClass: compact-tables
 
 # Office 文档转换基准
 
-Markitai 直接在 Rust 内核中转换 9 种 Office、OpenDocument 与 RTF 格式（`DOCX`、`PPTX`、`XLSX`、`ODT`、`ODS`、`ODP`、`RTF` 以及旧版 `DOC`、`XLS`），不依赖 Python、Node 或 LibreOffice 运行时。它优先保证结构保真、Excel 显示格式还原、显式隐藏内容告警与极速冷启动，而非直接吐出原始浮点数或拉起重型 ML 管线。
+Markitai 以纯 Rust 原生转换 9 种 Office、OpenDocument 与 RTF 格式（`DOCX`、`PPTX`、`XLSX`、`ODT`、`ODS`、`ODP`、`RTF` 及旧版 `DOC`、`XLS`），无需 Python、Node 或 LibreOffice 运行时。它优先输出 Excel 显示格式数值、显式隐藏内容警告与低延迟原生启动，而非原始 IEEE-754 浮点数转储。
 
-> [!NOTE]
-> **测试范围：** 全部 8 组配置在 `Darwin arm64` 上通过同一次单会话交替热态运行（`WARM_ROUNDS=3`），并另行执行 5 轮交替单文件冷启动基准驱动测试（Markitai 侧调用 `default-features=false` 纯库基准驱动 `markitai-office-bench`，并非完整打包的 `markitai` CLI 二进制）。Markitai 对 `PPTX` 使用自研原生 PresentationML 读取器（`crates/markitai-core/src/formats/office.rs`），对其余 8 种格式内嵌打补丁版 `anydoc 0.2.4`（`vendor/anydoc/MARKITAI-PATCH.md`）并搭配自研 Markdown 渲染、OLE2 修复与元数据提取；评测同时将未打补丁的 crates.io 原版 `anydoc-stock 0.2.4` 并列对比以量化补丁收益。
+> 基准驱动冷启动测自专用纯库驱动 `markitai-office-bench`（`default-features=false`，`Darwin arm64`）；完整打包 CLI 启动不在本次冷启动口径内。
 
 ## 先看结论 {#key-takeaways}
 
-- **全部 `263` 份文档、`9` 种格式零错误：** 唯一在合成基准（`76`）、`SpreadsheetBench V2`（`60`）与 `jgm/pandoc` 压力套件（`127`）上均实现 `0` 报错、`0` panic 的工具。`anydoc-stock` 与 `kreuzberg` 在旧版 `.doc` 上均报错 `3/3`，`kreuzberg` 在 Pandoc DOCX 上另报错 `1/82`。
-- **Pandoc DOCX 无偏同行第一（`0.912`）且合成套件全面领先：** 在 9 种标准格式中有 7 种并列或独居第一（`DOCX`/`ODT`/`ODP`/`RTF`/`DOC`/`XLS` 均达 `1.000` S3-F1，`ODS` 为 `0.892`）；全部 7 种 OOXML/ODF/RTF 格式的标题与作者精确匹配率达 `100.0%`（`70/70`）；也是唯一保留 Excel 单元格超链接（`1.000`）与未计算公式文本（`0.613`）的工具。
-- **`7.6–10.1 ms` 单文件冷启动基准驱动耗时（内存 `11–15 MiB`）：** 测自专用纯库 Rust 基准驱动（`markitai-office-bench`，`default-features=false`，非完整打包的 `markitai` CLI 二进制），冷启动比 `kreuzberg`（`60–64 ms`）快 `6×–8×`，比 `markitdown`（`431–477 ms`）快 `47×–55×`，比 **`docling`（`1.62–1.74 s`、`359–365 MiB`）快 `160×–220×`**。热态库调用中位数在合成格式上仅 `0.09–1.77 ms`，在真实金融工作簿上仅 `0.74 ms`。
-- **清晰的取舍边界：** 在 `SpreadsheetBench V2` 上，Markitai 按 Excel `number_format` 格式化数值（如 `$618m`、`22%`），因此严格原始浮点匹配（`0.642`）低于原样吐出 IEEE-754 浮点数的 `kreuzberg`（`0.819`）；计入显示四舍五入后，Markitai 的文本词召回达 `1.0000`（`n=53`）、容差缓存数值存在率达 `0.9862`（一对一消耗多重集召回为 `0.9856`，覆盖 `n=29` 份纯缓存数值工作簿；参考答案每表上限为 `400×40` 单元格）。`pandoc` 在其自有 `.native` 压力套件上保持上限参考，`docling` 则默认跳过隐藏幻灯片与隐藏工作表。
-
-## 该选哪款工具？ {#which-tool}
-
-| 如果你需要…… | 可以先试 |
-|---|---|
-| 覆盖全部 9 种 Office/ODF/RTF/旧版 `DOC`·`XLS`、`~8–10 ms` 原生驱动冷启动、Excel 显示格式与 `100%` 标题/作者元数据 | **Markitai** |
-| 直接导出未按 Excel 格式四舍五入的原始 IEEE-754 浮点数 | **Kreuzberg** |
-| 可接受每文件 `~90–190 ms` Haskell CLI 开销与 GPL-2.0+ 许可时的深度 `DOCX`/`ODT` AST 转换 | **Pandoc** |
-| 默认严格剔除所有隐藏幻灯片与隐藏工作表（可接受 `~1.6–1.7 s` 冷启动） | **Docling** |
-| 仅处理 `DOCX` 且希望极低 Python 内存占用（`72.5 MiB`） | **Mammoth** |
+- **9 种格式 `263` 份文档零报错：** 唯一在标准套件（`76`）、`SpreadsheetBench V2`（`60`）与 `jgm/pandoc` 压力套件（`127`）上实现 `0` 报错、`0` 崩溃的工具；`anydoc-stock` 与 `kreuzberg` 在 `3/3` 旧版 `.doc` 均失败，`kreuzberg` 在 DOCX 报错 `1/82`。
+- **`6.1–9.0 ms` 基准驱动冷启动（`11–15 MiB` 峰值 RSS）：** 原生 Rust 驱动比 `kreuzberg` 快 `5.8×–8.3×`，比 `markitdown` 快 `46×`，比 `docling`（`1,325–1,371 ms`）快 `148×–183×`。
+- **显示精度舍入与原始浮点数的取舍：** Excel 显示格式使 Markitai 原始 `SpreadsheetBench V2` F1（**0.642**）低于 `kreuzberg`（`0.819`），但缓存工作簿文本召回达 `1.0000`，一对一匹配召回率达 `0.9856`（`n=29`）。
 
 ## 快速对比 {#at-a-glance}
 
-以下三张表对比同一次会话中的新版 `markitai`（`025421bf`）与同类工具。标有 `↓` 的列越低越好，`n/a` 表示该工具不支持对应格式。展开[完整结果](#full-results)可查看全部 9 种格式明细、子集切分及与原版 `anydoc-stock` 的逐项差值。
-
-### 标准往返套件保真度（9 种格式，`n=76`） {#canonical-overview}
-
-程序化生成的 CC0 往返套件（`16 DOCX`、`14 PPTX`、`14 XLSX`、`8 ODT`、`6 ODS`、`6 ODP`、`6 RTF`、`3 DOC`、`3 XLS`）。数值为 Shingle-3 F1（`S3-F1`）；`元数据 T / A` 统计全部 `70` 份 OOXML/ODF/RTF 文档的标题与作者精确命中数。
-
-| 工具 | DOCX (16) | PPTX (14) | XLSX (14) | ODT (8) | ODS (6) | ODP (6) | RTF (6) | DOC (3) | XLS (3) | 元数据 T / A |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Markitai（`025421bf`）** | **1.000** | 0.925 | 0.924 | **1.000** | **0.892** | **1.000** | **1.000** | **1.000** | **1.000** | **70/70 / 70/70** |
-| `anydoc-stock 0.2.4` | 0.972 | **0.939** | **0.940** | 0.933 | 0.844 | **1.000** | 0.971 | 0.000 *（3 错）* | 0.960 | 0/70 / 0/70 |
-| `kreuzberg` | 0.948 | 0.822 | 0.847 | 0.954 | 0.804 | n/a | 0.971 | 0.000 *（3 错）* | 0.857 | 58/64 / 57/64 |
-| `docling` | 0.963 | 0.926 | 0.884 | n/a | n/a | n/a | n/a | n/a | n/a | 0/44 / 0/44 |
-| `markitdown` | 0.973 | 0.905 | 0.574 | n/a | n/a | n/a | n/a | n/a | 0.722 | 0/44 / 0/44 |
-| `mammoth` | 0.973 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | 0/16 / 0/16 |
-| `pandoc` | 0.985 | n/a | n/a | 0.954 | n/a | n/a | 0.971 | n/a | n/a | 6/30 / 6/30 |
-
-**为何 `anydoc-stock` 在标准 `PPTX`/`XLSX` 上的原始 `S3-F1` 略高：** 在 `XLSX` 上，`anydoc-stock` 会丢失单工作表标题（`Sec-Comp` 仅 `0.214`，Markitai 为 `1.000`）并丢弃全部单元格链接（`0.000` 对 `1.000`），反而减少了额外标题与 URL 词元；在 `PPTX` 上，Markitai 会显式输出幻灯片批注（`1/1`），并在表格单元格（`1.000` 对 `0.985`）与章节完整性（`1.000` 对 `0.952`）上领先。
-
-### 真实压力测试：Pandoc 套件（`n=127`）与 `SpreadsheetBench V2`（`n=60`） {#real-world-stress}
-
-Pandoc 套件的参考答案取自 Pandoc 自有的 `.native` 黄金 AST（`pandoc*` 仅作上限参考）。`SpreadsheetBench V2` 的参考值来自 `openpyxl(data_only=True)` 原始 IEEE-754 浮点数，每工作表扫描上限为 `400` 行 × `40` 列（`60` 份工作簿中有 `13` 份含超过 `400` 行的工作表，而抽取工具输出完整工作表）；“显示数值存在率”统计 `n=29` 份纯缓存数值工作簿的全篇容差存在匹配（不消耗已匹配词元；改用一对一消耗多重集匹配后，Markitai 与 `anydoc-stock` 均为 `0.9856`，`kreuzberg` `1.0000`，`markitdown` `0.9998`，`docling` `0.9962`）。
+<a id="real-world-stress"></a><a id="pandoc-torture"></a>
 
 <BenchmarkChart id="office-docx-quality" />
 
-| 工具 | Pandoc DOCX S3-F1 (82) | Pandoc ODT S3-F1 (45) | SB2 S3-F1 (60) | SB2 工作表完整 | SB2 显示数值存在 (29) | SB2 未计算公式保留 (7) |
+### 电子表格保真度 {#spreadsheetbench-v2}
+
+| 工具 | 原始 F1 ↑ | 工作表完整 ↑ | 文本召回 ↑ | 数值出现率 ↑ | 1:1 召回 ↑ | 公式保留 ↑ |
 |---|---:|---:|---:|---:|---:|---:|
-| **Markitai（`025421bf`）** | **0.912** | **0.916** | 0.642 | **1.000** | 0.9862 | **0.613** |
-| `anydoc-stock 0.2.4` | 0.896 | **0.916** | 0.678 | 0.583 | 0.9858 | 0.000 |
-| `kreuzberg` | 0.860 *（1 错）* | 0.872 | **0.819** | **1.000** | **1.0000** | 0.000 |
-| `markitdown` | 0.909 | n/a | 0.436 | **1.000** | 0.9998 | 0.000 |
-| `docling` | 0.868 | n/a | 0.649 | 0.255 | 0.9962 | 0.000 |
-| `mammoth` | 0.909 | n/a | n/a | n/a | n/a | n/a |
-| `pandoc*` *（参考上限）* | *0.981* | *0.982* | n/a | n/a | n/a | n/a |
+| **Markitai** | 0.642 | **1.000** | **1.0000** | 0.9862 | 0.9856 | **0.613** |
+| `anydoc-stock` | 0.678 | 0.583 | 0.9176 | 0.9858 | 0.9856 | 0.000 |
+| `kreuzberg` | **0.819** | **1.000** | **1.0000** | **1.0000** | **1.0000** | 0.000 |
+| `markitdown` | 0.436 | **1.000** | 0.9894 | 0.9998 | 0.9998 | 0.000 |
+| `docling` | 0.649 | 0.255 | 0.9150 | 0.9962 | 0.9962 | 0.000 |
 
-- 在 `SpreadsheetBench V2` 的 `53` 份纯缓存工作簿上，Markitai 的文本词召回达到 **`1.0000`**（与 `kreuzberg` 并列第一，高于 `markitdown` `0.9894`、`anydoc-stock` `0.9176` 与 `docling` `0.9150`）。
-- 在 `7` 份含未计算公式（缺少 `<v>` 缓存值）的工作簿上，Markitai 是**唯一**保留 `=FORMULA` 文本的工具（`0.613`，其余同行均为 `0.000`），这在该 7 文件子集上会拉低严格按缓存值计算的原始 F1（`0.443`）。
+`SpreadsheetBench V2` 样本量：原始 F1 与工作表完整度覆盖全部 `60` 份工作簿，文本召回覆盖 `53` 份纯缓存工作簿，两项数值指标覆盖 `29` 份纯缓存数值工作簿，公式保留覆盖 `7` 份缺失 `<v>` 的未求值公式工作簿。因 `openpyxl(data_only=True)` 导出原始 IEEE-754 浮点数，显示精度舍入会压低 Markitai 相对 `kreuzberg`（`0.819`）的原始词元 F1，而 Markitai 是唯一保留 `=FORMULA` 公式文本的工具。
 
-### 单文件冷启动基准驱动与热态耗时 {#latency-and-memory}
+<a id="cold-and-anydoc-delta"></a>
 
-单文件冷启动测自真实进程拉起到退出的端到端墙钟时间（`5` 轮交替，`p50` ms 与峰值 RSS）；Markitai 侧调用的是专用纯库 Rust 基准驱动（`markitai-office-bench`，`default-features=false`），而非完整打包的 `markitai` CLI 二进制。热态耗时来自单线程常驻进程（`3` 轮交替 `p50` ms）及全量运行峰值内存。
+### 速度与内存 {#latency-and-memory}
 
 <BenchmarkChart id="office-cold-start" />
 
-| 工具 | 冷启动 DOCX (ms / MiB) ↓ | 冷启动 PPTX (ms) ↓ | 冷启动 XLSX (ms) ↓ | 热态 SB2 p50 / p95 (ms) ↓ | 热态 Pandoc DOCX p50 (ms) ↓ | 进程峰值内存 (MiB) ↓ |
-|---|---:|---:|---:|---:|---:|---:|
-| **Markitai（`025421bf`）** | **10.1** / 15 | 8.31 | 7.91 | **0.74** / 48.2 | 0.29 | 110.2 |
-| `anydoc-stock 0.2.4` | 9.20 / **12** | **7.39** | **6.56** | 0.78 / 57.1 | **0.26** | 171.9 |
-| `kreuzberg` | 60.4 / 45 | 62.5 | 61.3 | 1.96 / **38.2** | 1.32 | 127.1 |
-| `mammoth` *（仅 DOCX）* | 159.2 / 50 | n/a | n/a | n/a | 2.56 | **72.5** |
-| `pandoc` | 191.1 / 121 | n/a | n/a | n/a | 89.3 | 120.7 |
-| `markitdown` | 476.6 / 159 | 434.2 | 431.2 | 23.5 / 1119.0 | 6.74 | 436.1 |
-| `docling` | 1681.2 / 365 | 1622.6 | 1736.9 | 10.6 / 764.0 | 4.06 | 588.7 |
+库调用热态耗时中位数在标准套件为 `0.09–1.55 ms`，在 `SpreadsheetBench V2` 为 `0.65 ms`（`p95 43.3 ms`），工作进程峰值 RSS `110.9 MiB`（对比 `kreuzberg` `1.67 ms` / `p95 33.2 ms` / `112.3 MiB` 与 `docling` `9.47 ms` / `p95 590.8 ms` / `586.0 MiB`）；另见[转换性能](./performance.md)。
 
-在 `ODT` 与 `RTF` 上，Markitai 基准驱动冷启动耗时分别为 `7.57 ms`（`12 MiB`）与 `7.73 ms`（`11 MiB`），对比 `kreuzberg` `63.7 / 63.9 ms`、`pandoc` `172.3 / 176.2 ms`。完整批处理并发与缓存机制见[转换性能](./performance.md)。
+<a id="canonical-overview"></a><a id="canonical-suite"></a>
 
-## 相比基线版本的改进（`84fdad67` → `025421bf`） {#before-vs-after}
-
-在同一次交替测试中将基线提交 `84fdad67` 与升级版 `025421bf` 在全部 `263` 份文档上逐篇配对对比：
-
-- **标题与作者元数据：`0/70 → 70/70`（`0.0% → 100.0%`）：** 在全部 7 种 OOXML/ODF/RTF 格式上实现受限元数据读取（OOXML `docProps/core.xml`、ODF `meta.xml`、RTF `\info`，含 `formats/office.rs` 原生 PPTX 路径）。
-- **Pandoc DOCX 压力套件升至无偏第一（`0.904 → 0.912`）：** 相邻加粗+代码片段的外层强调合并修复了 `pandoc_docx_normalize`（`0.4615 → 1.0000`），低字节 `<w:sym>` Symbol 字体映射修复了 `pandoc_docx_unicode`（`0.8889 → 1.0000`）。
-- **原生 PPTX 行内样式与转义（`S3-F1` `0.916 → 0.925`，`Head-F1` `0.962 → 0.986`）：** `formats/office.rs` 现已解析 `<a:rPr>` 粗体/斜体/删除线/等宽样式，并正确转义字面 `#` 标题与 `<T>` 尖括号（`canon_pptx_12_inline_styles_escapes`：`0.8718 → 1.0000`）。
-- **国际货币格式与 FactSet `veryHidden` 缓存过滤：** 非引号 Unicode 货币符号（`¥#,##0`、`€`、`£`、`₩`、`₹`）现可完整保留货币符与千分位（`canon_xlsx_09_cjk_headers_data`：`0.7500 → 1.0000`，标准 XLSX 整体 `0.906 → 0.924`，`Tbl-Cell` `0.932 → 0.951`）；跳过企业插件写入的 `veryHidden` 二进制缓存工作表（`__FDSCACHE__`、`XLinkMeta`）并发出告警，将 `sb2_052_Task_126_input` 从 `0.0192` 提升至 `0.7210`（`SpreadsheetBench V2` 整体 `0.630 → 0.642`，`Head-F1` `0.962 → 0.980`）。
-- **旧版 `.doc` 样本链接说明：** `canon_doc_02_textedit_table_links.doc` 由 macOS `textutil` 生成，该工具在导出 Word 97 `.doc` 时会完全剥离 `<a href>` URL 字节（仅留蓝色下划线 `sprmCKul=1`，不含 `HYPERLINK` 域或 `Data` 流），因此 `Link-R = 0.000` 反映的是 macOS 导出器限制；真实 Word 97 `HYPERLINK` 域与 `Data` 流超链接记录由 `vendor/anydoc` 单元测试直接验证。
-- **轻微耗时增量与混合冷启动变化：** 元数据解析与样式合并在热态标准 OOXML/ODF/RTF 上逐篇中位耗时增加 `+0.019–0.045 ms`（`SpreadsheetBench V2` `+0.009 ms`、Pandoc DOCX `+0.013 ms`、`.xls` `+0.006 ms`，`.doc` 反向提速 `-0.016 ms`，Pandoc ODT 持平 `-0.000 ms`）；单文件冷启动基准驱动上，`ODT` 由 `8.18 ms` **改善**至 `7.57 ms`（`-0.61 ms`），而 `DOCX`/`PPTX`/`XLSX`/`RTF` 增幅约 `+0.06–1.1 ms`（`7.73–10.1 ms` 对 `7.37–9.01 ms`）。
+### 相比基线的变化 {#before-vs-after}
 
 <BenchmarkChart id="office-meta-delta" />
 
-<details>
-<summary>完整 84fdad67 → 025421bf 逐篇配对审计表（全部 12 个切片）</summary>
+在全部 `9` 种标准格式（`76` 份样本）上，Markitai 在 `DOCX`/`ODT`/`ODP`/`RTF`/`DOC`/`XLS` 均达 `1.000` S3-F1，`ODS` 为 `0.892`，OOXML/ODF/RTF 标题与作者元数据精确命中 `70/70`（`100.0%`），Excel 单元格超链接召回 `1.000`（同类均为 `0.000`）；`anydoc-stock` 因省略幻灯片批注、单工作表标题与超链接，在标准 `PPTX`（`0.939` 对 `0.925`）与 `XLSX`（`0.940` 对 `0.924`）上原始 S3-F1 略高。
 
-| 切片 | n | S3-F1（前 → 后） | Δ S3-F1 | Head-F1（前 → 后） | Tbl-Cell（前 → 后） | 标题元数据（前 → 后） | 作者元数据（前 → 后） | 热态 p50 ms（前 → 后） | 配对 Δ ms (%) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `canonical/docx` | 16 | 1.000 → 1.000 | +0.0000 | 1.000 → 1.000 | 1.000 → 1.000 | 0.0% → **100.0%** | 0.0% → **100.0%** | 1.77 → 1.77 | +0.040 (+2.4%) |
-| `canonical/pptx` | 14 | 0.916 → **0.925** | +0.0092 | 0.962 → **0.986** | 1.000 → 1.000 | 0.0% → **100.0%** | 0.0% → **100.0%** | 0.35 → 0.39 | +0.045 (+10.9%) |
-| `canonical/xlsx` | 14 | 0.906 → **0.924** | +0.0179 | 0.964 → 0.964 | 0.932 → **0.951** | 0.0% → **100.0%** | 0.0% → **100.0%** | 0.24 → 0.28 | +0.028 (+13.1%) |
-| `canonical/odt` | 8 | 1.000 → 1.000 | +0.0000 | 1.000 → 1.000 | 1.000 → 1.000 | 0.0% → **100.0%** | 0.0% → **100.0%** | 0.15 → 0.17 | +0.019 (+11.5%) |
-| `canonical/ods` | 6 | 0.892 → 0.892 | +0.0000 | 0.944 → 0.944 | 0.932 → 0.932 | 0.0% → **100.0%** | 0.0% → **100.0%** | 0.14 → 0.16 | +0.026 (+18.0%) |
-| `canonical/odp` | 6 | 1.000 → 1.000 | +0.0000 | 1.000 → 1.000 | 1.000 → 1.000 | 0.0% → **100.0%** | 0.0% → **100.0%** | 0.14 → 0.17 | +0.030 (+22.1%) |
-| `canonical/rtf` | 6 | 1.000 → 1.000 | +0.0000 | 1.000 → 1.000 | 1.000 → 1.000 | 0.0% → **100.0%** | 0.0% → **100.0%** | 0.09 → 0.12 | +0.025 (+31.4%) |
-| `canonical/doc` | 3 | 1.000 → 1.000 | +0.0000 | 1.000 → 1.000 | 1.000 → 1.000 | 0.0% → 0.0% | n/a → n/a | 0.13 → **0.11** | -0.016 (-12.4%) |
-| `canonical/xls` | 3 | 1.000 → 1.000 | +0.0000 | 1.000 → 1.000 | 0.980 → 0.980 | n/a → n/a | n/a → n/a | 0.10 → **0.09** | +0.006 (+5.6%) |
-| `spreadsheetbench_v2/xlsx` | 60 | 0.630 → **0.642** | +0.0121 | 0.962 → **0.980** | 0.672 → 0.672 | n/a → n/a | n/a → n/a | 0.74 → 0.74 | +0.009 (+1.3%) |
-| `pandoc_torture/docx` | 82 | 0.904 → **0.912** | +0.0079 | 0.885 → 0.885 | n/a → n/a | n/a → n/a | n/a → n/a | 0.29 → 0.29 | +0.013 (+5.0%) |
-| `pandoc_torture/odt` | 45 | 0.916 → 0.916 | +0.0000 | 0.375 → 0.375 | n/a → n/a | n/a → n/a | n/a → n/a | 0.42 → 0.43 | -0.000 (-0.1%) |
+## 该选哪款工具？ {#which-tool}
 
-</details>
+| 如果你需要 | 可考虑 |
+|---|---|
+| 9 格式覆盖与 Excel 显示格式数值 | **Markitai** |
+| 电子表格原始 IEEE-754 浮点数 | `kreuzberg` |
+| Pandoc 风格出版级 AST | Pandoc |
+| 默认丢弃隐藏幻灯片与隐藏工作表 | Docling |
 
-## 完整结果 {#full-results}
+<a id="full-results"></a><a id="hidden-content-policy"></a>
 
-展开下方各节，可查看全部 9 种格式明细、电子表格子集切分、隐藏内容策略矩阵、冷启动全表以及与未打补丁 `anydoc-stock 0.2.4` 的差值。
-
-### Part A：标准程序化往返套件（`n=76`） {#canonical-suite}
+## 评测方法 {#methodology}
 
 <details>
-<summary>全部 9 种格式：DOCX、PPTX、XLSX、ODT、ODS、ODP、RTF、DOC、XLS（全部 8 组配置）</summary>
+<summary>测量口径、公平性与数据集限制</summary>
 
-#### `DOCX`（`n=16`）
-
-| 工具 | 报错/崩溃 | S3-F1 | S3-P | S3-R | Head-F1 | Tbl-Cell | Tbl-Struct | Link-R | 元数据 T / A | 热态 p50 / p95 (ms) | 峰值内存 (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0/0 | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | **1.000** | **100.0% / 100.0%** | **1.77** / **1.88** | 110.2 |
-| `markitai-baseline-84fdad67` | 0/0 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 0.0% / 0.0% | 1.77 / 2.04 | 112.9 |
-| `anydoc-stock` | 0/0 | 0.972 | 0.960 | 0.987 | 1.000 | 1.000 | 1.000 | 1.000 | 0.0% / 0.0% | 2.88 / 3.28 | 171.9 |
-| `kreuzberg` | 0/0 | 0.948 | 0.946 | 0.958 | 1.000 | 0.964 | 0.952 | 1.000 | 100.0% / 100.0% | 2.70 / 2.89 | 127.1 |
-| `markitdown` | 0/0 | 0.973 | 0.965 | 0.982 | 1.000 | 1.000 | 0.929 | 1.000 | 0.0% / 0.0% | 67.1 / 114.4 | 436.1 |
-| `docling` | 0/0 | 0.963 | 0.977 | 0.960 | 1.000 | 0.964 | 0.952 | 1.000 | 0.0% / 0.0% | 6.70 / 8.95 | 588.7 |
-| `mammoth` | 0/0 | 0.973 | 0.965 | 0.982 | 1.000 | 1.000 | 0.929 | 1.000 | 0.0% / 0.0% | 64.9 / 80.3 | **72.5** |
-| `pandoc` | 0/0 | 0.985 | 0.978 | 0.993 | 1.000 | 1.000 | 0.952 | 1.000 | 0.0% / 0.0% | 101.8 / 106.1 | 120.7 |
-
-#### `PPTX`（`n=14`）
-
-| 工具 | 报错/崩溃 | S3-F1 | S3-P | S3-R | Head-F1 | Tbl-Cell | Tbl-Struct | Link-R | Sec-Comp | 元数据 T / A | 热态 p50 / p95 (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0/0 | 0.925 | 0.900 | **0.973** | **0.986** | **1.000** | **1.000** | **1.000** | **1.000** | **100.0% / 100.0%** | 0.39 / 0.47 |
-| `markitai-baseline-84fdad67` | 0/0 | 0.916 | 0.892 | 0.962 | 0.962 | 1.000 | 1.000 | 1.000 | 1.000 | 0.0% / 0.0% | **0.35 / 0.42** |
-| `anydoc-stock` | 0/0 | **0.939** | 0.925 | 0.962 | **0.986** | 0.985 | 0.979 | 1.000 | 0.952 | 0.0% / 0.0% | 0.41 / 0.60 |
-| `kreuzberg` | 0/0 | 0.822 | 0.914 | 0.820 | 0.962 | 0.688 | 0.693 | 0.000 | 0.976 | 100.0% / 100.0% | 1.38 / 1.61 |
-| `markitdown` | 0/0 | 0.905 | 0.890 | 0.927 | 0.962 | 1.000 | 1.000 | 0.000 | 1.000 | 0.0% / 0.0% | 5.76 / 7.78 |
-| `docling` | 0/0 | 0.926 | **0.956** | 0.914 | 0.976 | 0.970 | 0.956 | 1.000 | 0.929 | 0.0% / 0.0% | 5.62 / 12.1 |
-
-#### `XLSX`（`n=14`）
-
-| 工具 | 报错/崩溃 | S3-F1 | S3-P | S3-R | Head-F1 | Tbl-Cell | Tbl-Struct | Link-R | Sec-Comp | 元数据 T / A | 热态 p50 / p95 (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0/0 | 0.924 | 0.907 | **0.971** | **0.964** | 0.951 | 0.923 | **1.000** | **1.000** | **100.0% / 100.0%** | 0.28 / 0.32 |
-| `markitai-baseline-84fdad67` | 0/0 | 0.906 | 0.893 | 0.949 | 0.964 | 0.932 | 0.893 | 1.000 | 1.000 | 0.0% / 0.0% | 0.24 / **0.29** |
-| `anydoc-stock` | 0/0 | **0.940** | **0.986** | 0.901 | 0.214 | **0.981** | **0.965** | 0.000 | 0.214 | 0.0% / 0.0% | **0.20** / 0.32 |
-| `kreuzberg` | 0/0 | 0.847 | 0.845 | 0.872 | 0.964 | 0.879 | 0.823 | 0.000 | 1.000 | 100.0% / 100.0% | 1.33 / 1.45 |
-| `markitdown` | 0/0 | 0.574 | 0.553 | 0.642 | 0.964 | 0.790 | 0.673 | 0.000 | 1.000 | 0.0% / 0.0% | 5.06 / 6.22 |
-| `docling` | 0/0 | 0.884 | 0.930 | 0.850 | 0.000 | 0.978 | 0.952 | 0.000 | 0.000 | 0.0% / 0.0% | 2.75 / 3.68 |
-
-#### `ODT`（`n=8`）、`ODS`（`n=6`）、`ODP`（`n=6`）与 `RTF`（`n=6`）
-
-| 格式与工具 | 报错/崩溃 | S3-F1 | S3-P / S3-R | Head-F1 | Tbl-Cell / Struct | Link-R | Sec-Comp | 元数据 T / A | 热态 p50 / p95 (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `ODT` **`markitai-025421bf`** | 0/0 | **1.000** | 1.000 / 1.000 | 1.000 | 1.000 / 1.000 | 1.000 | n/a | **100.0% / 100.0%** | 0.17 / 0.20 |
-| `ODT` `anydoc-stock` | 0/0 | 0.933 | 0.912 / 1.000 | 1.000 | 1.000 / 1.000 | 1.000 | n/a | 0.0% / 0.0% | **0.11 / 0.18** |
-| `ODT` `kreuzberg` | 0/0 | 0.954 | 0.933 / 1.000 | 1.000 | 1.000 / 1.000 | 1.000 | n/a | 100.0% / 100.0% | 1.22 / 1.49 |
-| `ODT` `pandoc` | 0/0 | 0.954 | 0.933 / 1.000 | 1.000 | 1.000 / 1.000 | 1.000 | n/a | 0.0% / 0.0% | 89.7 / 93.2 |
-| `ODS` **`markitai-025421bf`** | 0/0 | **0.892** | 0.869 / **1.000** | **0.944** | 0.932 / 0.933 | n/a | **1.000** | **100.0% / 100.0%** | 0.16 / 0.19 |
-| `ODS` `anydoc-stock` | 0/0 | 0.844 | **0.875** / 0.897 | 0.278 | **0.944 / 0.944** | n/a | 0.500 | 0.0% / 0.0% | **0.13 / 0.17** |
-| `ODS` `kreuzberg` | 0/0 | 0.804 | 0.792 / 0.892 | 0.944 | 0.903 / 0.861 | n/a | 1.000 | 0.0% / 0.0% | 1.17 / 1.31 |
-| `ODP` **`markitai-025421bf`** | 0/0 | **1.000** | 1.000 / 1.000 | 1.000 | 1.000 / 1.000 | 1.000 | 1.000 | **100.0% / 100.0%** | 0.17 / 0.20 |
-| `ODP` `anydoc-stock` | 0/0 | **1.000** | 1.000 / 1.000 | 1.000 | 1.000 / 1.000 | 1.000 | 1.000 | 0.0% / 0.0% | **0.13 / 0.18** |
-| `RTF` **`markitai-025421bf`** | 0/0 | **1.000** | **1.000 / 1.000** | 1.000 | 1.000 / 1.000 | 1.000 | n/a | **100.0% / 100.0%** | 0.12 / 0.12 |
-| `RTF` `anydoc-stock` | 0/0 | 0.971 | 0.980 / 0.964 | 1.000 | 1.000 / 1.000 | 1.000 | n/a | 0.0% / 0.0% | **0.10** / 0.13 |
-| `RTF` `kreuzberg` | 0/0 | 0.971 | 0.980 / 0.964 | 1.000 | 1.000 / 1.000 | 1.000 | n/a | 100.0% / 83.3% | 1.21 / 1.75 |
-| `RTF` `pandoc` | 0/0 | 0.971 | 0.980 / 0.964 | 1.000 | 1.000 / 1.000 | 1.000 | n/a | 100.0% / 100.0% | 88.6 / 101.1 |
-
-#### 旧版二进制 `DOC`（`n=3`）与 `XLS`（`n=3`）
-
-| 格式与工具 | 报错/崩溃 | S3-F1 | S3-P / S3-R | Head-F1 | Tbl-Cell / Struct | Link-R | Sec-Comp | 热态 p50 / p95 (ms) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `DOC` **`markitai-025421bf`** | **0/0** | **1.000** | **1.000 / 1.000** | **1.000** | **1.000 / 1.000** | 0.000* | n/a | **0.11 / 0.34** |
-| `DOC` `anydoc-stock` | 3/0 | 0.000 | 0.000 / 0.000 | 0.000 | 0.000 / 0.000 | 0.000 | n/a | n/a |
-| `DOC` `kreuzberg` | 3/0 | 0.000 | 0.000 / 0.000 | 0.000 | 0.000 / 0.000 | 0.000 | n/a | n/a |
-| `XLS` **`markitai-025421bf`** | 0/0 | **1.000** | **1.000 / 1.000** | **1.000** | 0.980 / 0.984 | n/a | **1.000** | **0.09 / 0.12** |
-| `XLS` `anydoc-stock` | 0/0 | 0.960 | 1.000 / 0.925 | 0.333 | **1.000 / 1.000** | n/a | 0.333 | 0.11 / 0.14 |
-| `XLS` `kreuzberg` | 0/0 | 0.857 | 0.870 / 0.846 | 1.000 | 0.852 / 0.778 | n/a | 1.000 | 1.07 / 1.33 |
-| `XLS` `markitdown` | 0/0 | 0.722 | 0.703 / 0.751 | 1.000 | 0.804 / 0.682 | n/a | 1.000 | 3.59 / 3.96 |
-
-*\*`canon_doc_02_textedit_table_links.doc` 由 macOS `textutil` 生成，该工具导出 Word 97 `.doc` 时不写入 `<a href>` URL 字节（`lcbPlcfFldMom=0`，无 `Data` 流）；真实 Word 97 `HYPERLINK` 域由 `vendor/anydoc` 单元测试直接验证。*
-
-</details>
-
-### Part B：真实金融工作簿压力测试（`SpreadsheetBench V2`，`n=60`） {#spreadsheetbench-v2}
-
-<details>
-<summary>全部 60 份工作簿、纯缓存（n=53）与未计算公式（n=7）子集，及显示格式专项审计</summary>
-
-> [!NOTE]
-> **显示格式、参考上限与数值匹配口径披露：** `openpyxl(data_only=True)` 返回未格式化的原始 IEEE-754 浮点数（如 `151.05052187500002`、`0.21818181818181817`），且参考答案提取限制在**每工作表 `400` 行 × `40` 列**（`60` 份工作簿中有 `13` 份含超过 `400` 行的工作表，而抽取工具未做截断，可能拉低精度与绝对 F1）。忽略 Excel `number_format` 的工具（`kreuzberg`、`markitdown`）在此直接命中原始浮点词元，但在标准套件 `canon_xlsx_05_formatted_numbers` 上仅得 `0.298`/`0.390`（Markitai 为 `1.000`）。应用 Excel 显示格式的工具（`markitai`、`anydoc-stock`、`docling` → `151.1`、`22%`、`$618m`）在严格浮点词元匹配上自然产生差异。下表“显示数值存在”（`n=29` 份纯缓存数值工作簿）为全篇不消耗词元的容差存在匹配（非按单元格坐标绑定）；按一对一消耗多重集重算，Markitai 与 `anydoc-stock` 均为 `0.9856`，`kreuzberg` `1.0000`，`markitdown` `0.9998`，`docling` `0.9962`。
-
-#### 全部 `SpreadsheetBench V2` 工作簿（`n=60`；缓存公式召回 `n=33`，未计算公式保留 `n=7`）
-
-| 工具 | 报错/崩溃 | S3-F1 | S3-P | S3-R | Tbl-Cell | Tbl-Struct | 工作表完整 | 缓存公式召回 | 未计算公式保留 | 热态 p50 / p95 (ms) | 峰值内存 (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0/0 | 0.642 | 0.637 | 0.665 | 0.672 | 0.604 | **1.000** | 0.612 | **0.613** | **0.74** / 48.2 | **110.2** |
-| `markitai-baseline-84fdad67` | 0/0 | 0.630 | 0.625 | 0.665 | 0.672 | 0.604 | 1.000 | 0.612 | 0.613 | 0.74 / 47.4 | 112.9 |
-| `anydoc-stock` | 0/0 | 0.678 | 0.688 | 0.677 | 0.707 | 0.645 | 0.583 | 0.611 | 0.000 | 0.78 / 57.1 | 171.9 |
-| `kreuzberg` | 0/0 | **0.819** | **0.788** | **0.884** | **0.820** | **0.790** | **1.000** | **0.742** | 0.000 | 1.96 / **38.2** | 127.1 |
-| `markitdown` | 0/0 | 0.436 | 0.358 | 0.649 | 0.480 | 0.397 | **1.000** | 0.739 | 0.000 | 23.5 / 1119.0 | 436.1 |
-| `docling` | 0/0 | 0.649 | 0.633 | 0.682 | 0.741 | 0.648 | 0.255 | 0.699 | 0.000 | 10.6 / 764.0 | 588.7 |
-
-#### 子集切分与显示四舍五入专项审计（`n=53` 纯缓存 对 `n=7` 含未计算公式）
-
-| 工具 | 纯缓存 S3-F1 (53) | 纯缓存 Tbl-Cell | 文本词召回 (53) | 显示数值存在 / 1 对 1 (29) | 未计算子集 S3-F1 (7) | 未计算公式保留 (7) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0.668 | 0.698 | **1.0000** | 0.9862 / 0.9856 | 0.443 | **0.613** |
-| `markitai-baseline-84fdad67` | 0.655 | 0.698 | **1.0000** | 0.9862 / 0.9856 | 0.443 | **0.613** |
-| `anydoc-stock` | 0.677 | 0.717 | 0.9176 | 0.9858 / 0.9856 | 0.686 | 0.000 |
-| `kreuzberg` | **0.811** | **0.823** | **1.0000** | **1.0000 / 1.0000** | **0.879** | 0.000 |
-| `markitdown` | 0.458 | 0.509 | 0.9894 | 0.9998 / 0.9998 | 0.276 | 0.000 |
-| `docling` | 0.655 | 0.747 | 0.9150 | 0.9962 / 0.9962 | 0.599 | 0.000 |
-
-</details>
-
-### Part C：真实 `DOCX` 与 `ODT` 压力测试（`jgm/pandoc`，`n=127`） {#pandoc-torture}
-
-<details>
-<summary>82 份 DOCX 与 45 份 ODT 黄金样本（全部 8 组配置；Pandoc 仅作参考上限）</summary>
-
-> [!WARNING]
-> **参考答案偏差披露：** Part C 的参考 Markdown 由 `jgm/pandoc` 仓库自有的黄金 `.native` AST 直接渲染而来（`pandoc -f native -t gfm`）。因此 `pandoc*` 仅作为参考上限展示，不计入无偏同行排名。
-
-#### Pandoc `DOCX` 压力套件（`n=82`）
-
-| 工具 | 报错/崩溃 | S3-F1 | S3-P | S3-R | S1-F1 | Head-F1 | Link-R | 热态 p50 / p95 (ms) | 峰值内存 (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0/0 | **0.912** | **0.911** | **0.931** | 0.954 | 0.885 | 0.667 | 0.29 / 0.76 | 110.2 |
-| `markitai-baseline-84fdad67` | 0/0 | 0.904 | 0.901 | 0.925 | 0.951 | 0.885 | 0.667 | 0.29 / **0.74** | 112.9 |
-| `anydoc-stock` | 0/0 | 0.896 | 0.892 | 0.923 | 0.943 | 0.885 | 0.667 | **0.26** / 0.83 | 171.9 |
-| `kreuzberg` | 1/0 | 0.860 | 0.889 | 0.868 | 0.906 | **0.948** | 0.417 | 1.32 / 1.75 | 127.1 |
-| `markitdown` | 0/0 | 0.909 | **0.911** | 0.923 | **0.955** | 0.927 | **0.750** | 6.74 / 22.9 | 436.1 |
-| `docling` | 0/0 | 0.868 | 0.888 | 0.890 | 0.926 | 0.844 | **0.750** | 4.06 / 9.63 | 588.7 |
-| `mammoth` | 0/0 | 0.909 | **0.911** | 0.923 | **0.955** | 0.927 | **0.750** | 2.56 / 14.0 | **72.5** |
-| `pandoc*` *（参考上限）* | 0/0 | *0.981* | *0.989* | *0.977* | *0.990* | *1.000* | *1.000* | *89.3 / 93.3* | *120.7* |
-
-#### Pandoc `ODT` 压力套件（`n=45`）
-
-| 工具 | 报错/崩溃 | S3-F1 | S3-P | S3-R | S1-F1 | Head-F1 | Link-R | 热态 p50 / p95 (ms) | 峰值内存 (MiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`markitai-025421bf`** | 0/0 | **0.916** | **0.914** | **0.949** | **0.955** | 0.375 | **1.000** | 0.43 / **0.56** | **110.2** |
-| `markitai-baseline-84fdad67` | 0/0 | **0.916** | **0.914** | **0.949** | **0.955** | 0.375 | **1.000** | **0.42** / 0.62 | 112.9 |
-| `anydoc-stock` | 0/0 | **0.916** | **0.914** | **0.949** | **0.955** | 0.375 | **1.000** | 0.44 / 0.58 | 171.9 |
-| `kreuzberg` | 0/0 | 0.872 | 0.896 | 0.884 | 0.936 | **0.625** | **1.000** | 1.33 / 1.72 | 127.1 |
-| `pandoc*` *（参考上限）* | 0/0 | *0.982* | *0.990* | *0.980* | *0.986* | *0.625* | *1.000* | *89.8 / 93.6* | *120.7* |
-
-</details>
-
-### 隐藏内容与修订记录策略矩阵 {#hidden-content-policy}
-
-<details>
-<summary>全部 8 组配置的安全与可见性策略对比（标准套件）</summary>
-
-隐藏内容与正文保真度分开统计，便于透明审视各工具的设计取舍：Markitai 默认跳过 Word `w:vanish` 隐藏文本、ODT `text:display="none"` 与已删除修订，同时保留隐藏幻灯片、幻灯片批注及普通隐藏 Excel 工作表并附带告警（并在真实工作簿中跳过 `__FDSCACHE__` 等已知内部 `veryHidden` 插件缓存表）。单元格数值为 `包含数/总数`。
-
-| 策略类别 | `markitai-025421bf` | `anydoc-stock` | `kreuzberg` | `markitdown` | `docling` | `mammoth` | `pandoc` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `w_vanish` | SKIP (0/1) | INCL (1/1) | INCL (1/1) | INCL (1/1) | SKIP (0/1) | INCL (1/1) | INCL (1/1) |
-| `tracked_del` | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) |
-| `tracked_ins` | INCL (1/1) | INCL (1/1) | INCL (1/1) | INCL (1/1) | INCL (1/1) | INCL (1/1) | INCL (1/1) |
-| `comment` *（DOCX/ODT）* | SKIP (0/2) | PART (1/2) | SKIP (0/2) | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) | SKIP (0/2) |
-| `header_footer` | SKIP (0/2) | SKIP (0/2) | SKIP (0/2) | SKIP (0/2) | SKIP (0/2) | SKIP (0/2) | SKIP (0/2) |
-| `odt_hidden` | SKIP (0/1) | INCL (1/1) | INCL (1/1) | n/a | n/a | n/a | INCL (1/1) |
-| `hidden_slide` | INCL (1/1) | INCL (1/1) | INCL (1/1) | INCL (1/1) | SKIP (0/1) | n/a | n/a |
-| `slide_comment` | INCL (1/1) | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) | SKIP (0/1) | n/a | n/a |
-| `hidden_sheet` | INCL (2/2) | PART (1/2) | INCL (2/2) | INCL (1/1) | SKIP (0/1) | n/a | n/a |
-| `very_hidden_sheet` *（非缓存）* | INCL (1/1) | SKIP (0/1) | INCL (1/1) | INCL (1/1) | SKIP (0/1) | n/a | n/a |
-| `hidden_row` | INCL (1/1) | SKIP (0/1) | INCL (1/1) | INCL (1/1) | INCL (1/1) | n/a | n/a |
-
-</details>
-
-### 基准驱动冷启动全表与未打补丁 `anydoc-stock 0.2.4` 对比 {#cold-and-anydoc-delta}
-
-<details>
-<summary>5 格式基准驱动冷启动矩阵与 Markitai 对比原版 anydoc 0.2.4 收益</summary>
-
-#### 单文件基准驱动冷启动耗时（`5` 轮交替，进程拉起到退出：`p50 / p95 ms（峰值 MiB）`）
-
-Markitai 侧冷启动测自专用纯库 Rust 基准驱动（`markitai-office-bench`，`default-features=false`），并非完整打包的 `markitai` CLI 可执行文件。
-
-| 格式 | `markitai-025421bf` | `markitai-84fdad67` | `anydoc-stock` | `kreuzberg` | `markitdown` | `docling` | `mammoth` | `pandoc` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `DOCX` | 10.1 / 10.4 (15) | 9.01 / 10.2 (13) | 9.20 / 10.3 (12) | 60.4 / 63.5 (45) | 476.6 / 497.8 (159) | 1681.2 / 1739.4 (365) | 159.2 / 162.6 (50) | 191.1 / 200.5 (121) |
-| `PPTX` | 8.31 / 9.35 (12) | 7.57 / 10.5 (11) | 7.39 / 8.06 (8) | 62.5 / 65.8 (42) | 434.2 / 441.9 (141) | 1622.6 / 1684.7 (360) | n/a | n/a |
-| `XLSX` | 7.91 / 10.2 (12) | 7.85 / 8.24 (11) | 6.56 / 7.78 (7) | 61.3 / 72.8 (43) | 431.2 / 483.5 (142) | 1736.9 / 1793.4 (359) | n/a | n/a |
-| `ODT` | 7.57 / 9.23 (12) | 8.18 / 8.93 (10) | 6.57 / 7.16 (7) | 63.7 / 83.1 (42) | n/a | n/a | n/a | 172.3 / 187.2 (45) |
-| `RTF` | 7.73 / 8.34 (11) | 7.37 / 7.92 (9) | 6.94 / 7.52 (7) | 63.9 / 65.3 (42) | n/a | n/a | n/a | 176.2 / 188.8 (42) |
-
-#### `markitai-025421bf` 对比未打补丁上游 `anydoc-stock 0.2.4`
-
-量化 Markitai 原生 PPTX 读取器（`crates/markitai-core/src/formats/office.rs`）、补丁版 `anydoc 0.2.4`、`compound.rs` OLE2 修复、`formats/office_meta.rs` 与自研 `formats/native.rs` Markdown 渲染的综合收益：
-
-| 切片 | n | Markitai S3-F1 | 原版 `anydoc` S3-F1 | 差值 | 报错（M 对 A） | Sec-Comp（M 对 A） | 热态 p50 ms（M 对 A） |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `canonical/docx` | 16 | **1.000** | 0.972 | +0.0284 | 0 vs 0 | n/a | **1.77** vs 2.88 |
-| `canonical/pptx` | 14 | 0.925 | **0.939** | -0.0138 | 0 vs 0 | **1.000** vs 0.952 | **0.39** vs 0.41 |
-| `canonical/xlsx` | 14 | 0.924 | **0.940** | -0.0157 | 0 vs 0 | **1.000** vs 0.214 | 0.28 vs **0.20** |
-| `canonical/odt` | 8 | **1.000** | 0.933 | +0.0673 | 0 vs 0 | n/a | 0.17 vs **0.11** |
-| `canonical/ods` | 6 | **0.892** | 0.844 | +0.0487 | 0 vs 0 | **1.000** vs 0.500 | 0.16 vs **0.13** |
-| `canonical/odp` | 6 | 1.000 | 1.000 | +0.0000 | 0 vs 0 | 1.000 vs 1.000 | 0.17 vs **0.13** |
-| `canonical/rtf` | 6 | **1.000** | 0.971 | +0.0286 | 0 vs 0 | n/a | 0.12 vs **0.10** |
-| `canonical/doc` | 3 | **1.000** | 0.000 | +1.0000 | **0 vs 3** | n/a | **0.11** vs n/a |
-| `canonical/xls` | 3 | **1.000** | 0.960 | +0.0401 | 0 vs 0 | **1.000** vs 0.333 | **0.09** vs 0.11 |
-| `spreadsheetbench_v2/xlsx` | 60 | 0.642 | **0.678** | -0.0365 | 0 vs 0 | **1.000** vs 0.583 | **0.74** vs 0.78 |
-| `pandoc_torture/docx` | 82 | **0.912** | 0.896 | +0.0164 | 0 vs 0 | n/a | 0.29 vs **0.26** |
-| `pandoc_torture/odt` | 45 | 0.916 | 0.916 | +0.0002 | 0 vs 0 | n/a | **0.43** vs 0.44 |
-
-</details>
-
-## 评测方法与公平性 {#methodology}
-
-<details>
-<summary>工具版本、许可证、运行时与执行协议</summary>
-
-全部工具在 `Darwin arm64` 上通过同一次交替会话运行，工具链为 `rustc 1.100.1`、Python `3.13.18`，参数为 `WARM_ROUNDS=3`、`COLD_ROUNDS=5`，严格隔离 `HOME`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR` 并固定 `TZ=UTC`。
-
-| 配置名 | 版本 / 提交 | 运行时与许可证 | 参评格式 |
-|---|---|---|---|
-| `markitai-025421bf` | `025421bfaee8`（洁净树，`git_dirty=false`） | Rust 纯库模式（`markitai-core`，`default-features=false`；原生 PPTX `formats/office.rs` + 补丁版 `anydoc 0.2.4`），`LicenseRef-MITNC-1.0` | 全部 9 种 |
-| `markitai-baseline-84fdad67` | `84fdad67aee8`（洁净树，`git_dirty=false`） | Rust 纯库模式（`markitai-core`，`default-features=false`），`LicenseRef-MITNC-1.0` | 全部 9 种 |
-| `anydoc-stock` | `anydoc 0.2.4`（crates.io 未打补丁原版） | Rust 原生二进制，MIT | 全部 9 种 |
-| `kreuzberg` | `4.10.4` | Python + Rust 扩展 wheel，MIT | `doc`、`docx`、`ods`、`odt`、`pptx`、`rtf`、`xls`、`xlsx` |
-| `markitdown` | `0.1.10` | Python，MIT | `docx`、`pptx`、`xls`、`xlsx` |
-| `docling` | `2.159.2`（Office XML 后端） | Python，MIT | `docx`、`pptx`、`xlsx` |
-| `mammoth` | `1.13.1` + `markdownify 1.2.4` | Python，BSD-2-Clause | `docx` |
-| `pandoc` | `pypandoc-binary 1.17` + 原生 arm64 `pandoc 3.15` | Python 包装层逐文件调用原生 Haskell CLI，GPL-2.0-or-later *（仅本地对比）* | `docx`、`odt`、`rtf` |
-
-- **arm64 原生 Pandoc 说明：** `pypandoc-binary 1.17` 内置的 macOS 二进制为 `x86_64`（无 Rosetta 时无法在 Apple 芯片运行），因此评测工作进程通过 `PYPANDOC_PANDOC` 指向本地隔离目录中的官方 arm64 `pandoc 3.15` 二进制。
-- **指标定义：** `S3-F1/P/R` 采用 CJK 感知 NFKC 3-shingle 多重集（Pandoc 套件另报 unigram `S1-F1`）；`Head-F1` 评测规范化 Markdown 标题；`Tbl-Cell` 与 `Tbl-Struct` 分别评测单元格词元 F1 与 `(row, col)` 行列对齐；`Link-R` 评测超链接 URL 召回；`Sec-Comp` 评测幻灯片/工作表章节完整性；`Meta-T / A` 要求标题/作者规范化精确匹配；`缓存公式召回` 与 `未计算公式保留` 分别衡量含 `<v>` 与缺失 `<v>` 公式单元格的还原情况。Markitai 的格式契约详见[文档格式说明](../formats.md#implemented-readers)。
+- **执行环境。** 单次交替常驻热态进程（`WARM_ROUNDS=3`、`Darwin arm64`、`TZ=UTC`、隔离 `HOME`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR`）加独立 5 轮进程拉起到退出冷启动实测（`COLD_ROUNDS=5`）。常驻工作进程峰值 RSS 与单文件冷启动 RSS 分开统计。
+- **驱动口径。** Markitai 冷启动调用纯库驱动 `markitai-office-bench`（`default-features=false`），未覆盖完整打包 `markitai` CLI。
+- **共享引擎。** PPTX 由原生 PresentationML 读取器 `formats/office.rs` 处理；其余 8 种格式内嵌带补丁的 `anydoc 0.2.4` 配合定制渲染（`formats/native.rs`）、OLE2 修复（`compound.rs`）与元数据读取（`formats/office_meta.rs`），同场对比未打补丁的 crates.io `anydoc-stock 0.2.4`。见[已实现读取器](../formats.md#implemented-readers)。
+- **标准套件。** `76` 份程序化样本涵盖 `16 DOCX`、`14 PPTX`、`14 XLSX`、`8 ODT`、`6 ODS`、`6 ODP`、`6 RTF`、`3 DOC`、`3 XLS`；元数据评测覆盖 `70` 份 OOXML/ODF/RTF 文档。
+- **与原版对比。** 省略单工作表标题（`Sec-Comp 0.214` 对 `1.000`）、超链接（`0.000` 对 `1.000`）与幻灯片批注可减少原始分词偏差，因此 `anydoc-stock` 在标准 `PPTX`（`0.939` 对 `0.925`）、`XLSX`（`0.940` 对 `0.924`）及 `SpreadsheetBench V2`（`0.678` 对 `0.642`）原始 S3-F1 略高。
+- **电子表格参考答案。** `openpyxl(data_only=True)` 输出原始 IEEE-754 浮点数并按每表 `400 × 40` 单元格截断；`13/60` 工作簿超过 `400` 行而转换器输出完整工作表。
+- **数值匹配。** 在 `n=29` 份纯缓存数值工作簿上，容错数值出现率允许跨文档复用同一数值词元，而一对一匹配召回率（Markitai 与 `anydoc-stock` 同为 `0.9856`）禁止复用；二者均不验证单元格坐标严格对齐。
+- **公式切分。** 区分 `53` 份纯缓存工作簿（Markitai S3-F1 `0.668`）与 `7` 份缺失 `<v>` 的公式工作簿（Markitai 以 `0.613` 保留 `=FORMULA` 文本，同类 `0.000`，代价是该子集原始值 F1 为 `0.443`）。
+- **Pandoc 参考上限。** `82` 份 DOCX 与 `45` 份 ODT 参考 Markdown 均由 Pandoc 黄金 `.native` AST 生成（Markitai ODT `0.916` 对比 `kreuzberg` `0.872`）；`pandoc*`（`0.981`/`0.982`）仅作参考上限，不计入独立排名。
+- **Pandoc 运行与许可。** 仅限本地 GPL-2.0+ 对照；因 `pypandoc-binary 1.17` 附带 x86_64 macOS 二进制，评测将 `PYPANDOC_PANDOC` 指向官方 arm64 `pandoc 3.15`。
+- **旧版 DOC 样本。** macOS `textutil` 导出 `canon_doc_02_textedit_table_links.doc` 时移除了 `<a href>` URL 字节（`Link-R = 0.000` 源于导出器）；真实 Word 97 `HYPERLINK` 域与 `Data` 流超链接由 `vendor/anydoc` 单元测试覆盖。
+- **隐藏内容策略。** Markitai 跳过 Word `w:vanish`、ODT 隐藏文本与 `tracked_del`，保留 `tracked_ins`，对隐藏幻灯片、批注与非缓存隐藏工作表/行发出警告后保留，并对已确认的 `veryHidden` 插件 XML 缓存（`__FDSCACHE__`、`XLinkMeta`）告警跳过。
+- **指标与回退。** 采用 CJK 感知 NFKC 3-shingle F1（`S3-F1`）、工作表完整度（`Sec-Comp`）、文本词召回与归一化精确元数据；相比 `84fdad67`，标准套件热态中位耗时增加 `+0.002–0.042 ms`（Pandoc DOCX `+0.014 ms`、`.doc` `-0.021 ms`、`SpreadsheetBench V2` `-0.004 ms`），DOCX/PPTX/XLSX/RTF 驱动冷启动增加 `+0.26–1.23 ms`，ODT 缩短 `-0.31 ms`。
+- **工具版本。** Rust（`rustc 1.100.1`）：`markitai`（`a26c00f4`、`84fdad67`）、`anydoc-stock 0.2.4`。Python（`3.13.18`）/ Haskell：`kreuzberg 4.10.4`、`markitdown 0.1.10`、`docling 2.159.2`、`mammoth 1.13.1` + `markdownify 1.2.4`、`pypandoc-binary 1.17` + `pandoc 3.15`。
 
 </details>
 
 ## 复现方式 {#reproducibility}
 
 <details>
-<summary>Tier 1：运行仓库内 CI 回归门禁</summary>
-
-Markitai 在 `crates/markitai-core/tests/office_structural_gate.rs` 中内置了 7 项确定性 Office/ODF/RTF/XML 回归测试，零第三方版权样本、零网络请求，覆盖原生 PPTX `<a:rPr>` 样式与转义、OOXML/ODF/RTF 标题/作者元数据、DOCX 粗体+代码片段合并、XLSX 表格单元格对称反引号、ODT/DOCX 路径穿越与隐藏内容策略、XML 下划线与 XXE 拦截，以及交替 ABBA `N` 对 `2N` 线性扩展校验。
+<summary>CI 门禁、数据集版本与 SHA-256 校验值</summary>
 
 ```sh
-# 7 项 Office / ODF / RTF / XML 结构与线性扩展门禁
 cargo test -p markitai-core --locked office_structural_gate
 ```
 
-</details>
-
-<details>
-<summary>Tier 2：外部公开数据集、隔离同行与 SHA-256 溯源摘要</summary>
-
-第三方数据集及 GPL-2.0-or-later 同行工具（如 `pandoc` 与 `jgm/pandoc` 测试样本）绝不提交进 Markitai 仓库。如需在本地复现 Tier 2 结果，请在独立隔离的 `.venv` 中安装可选同行库，拉取下方锁定的公开语料，并对同一组输入调用 `markitai_core::formats::extract`：
-
-| 语料 | 上游公开来源 | 锁定版本 | 许可证 | 清单 / 参考 SHA-256（前缀） |
+| 语料 | 来源 | 固定版本 | 许可 | 清单/参考 SHA-256 前缀 |
 |---|---|---|---|---|
-| 标准往返套件（`n=76`） | 程序化合成生成器（9 种格式） | 评测框架内置 | CC0-1.0 | `49c80cbb3bd6f17c`（参考） |
-| `SpreadsheetBench V2`（`n=60`） | `github.com/KAKA22/SpreadsheetBench-v2`（`spreadsheetbench-v2.zip`，种子 `20260401`） | `639f0bb8ddcc` | MIT | `17147ef9578cd57c`（压缩包） |
-| `jgm/pandoc` 压力套件（`n=127`） | `github.com/jgm/pandoc`（`82` DOCX + `45` ODT + `.native` 黄金 AST） | `94dc4a9f4f27` | GPL-2.0-or-later *（仅本地）* | `66b00bb2cb21c7c1`（参考） |
-
-完整运行溯源摘要（`2026-12-25T01:10:39Z`，`Darwin arm64`）：
+| 标准往返套件（`n=76`） | 程序化合成生成器（9 格式） | 评测内置 | CC0-1.0 | `49c80cbb3bd6f17c`（参考） |
+| `SpreadsheetBench V2`（`n=60`） | `github.com/KAKA22/SpreadsheetBench-v2`（种子 `20260401`） | `639f0bb8ddcc` | MIT | `17147ef9578cd57c`（压缩包） |
+| `jgm/pandoc` 压力套件（`n=127`） | `github.com/jgm/pandoc`（`82` DOCX + `45` ODT） | `94dc4a9f4f27` | GPL-2.0+（仅本地） | `66b00bb2cb21c7c1`（参考） |
 
 ```text
-markitai_after_commit:   025421bfaee850aa38090c1bfdcf8f80ad3b7e61
+markitai_after_commit:   a26c00f4baf2acc4bc6522405bed1cdb563d7df7
 markitai_before_commit:  84fdad67aee8d6977b55ca2f0adc494684ef12ba
-markitai_after_binary:   767ea41753c84b3442420744b99fdfb9734ada77283a0c34d5d3e4fb7d75867b
+markitai_after_binary:   199f9af786e50b26af7f2192e05ba4aa01883bd10f3714121c9292415221d3b7
 markitai_before_binary:  1d723fae540cec36a888e628342afa169329421d3e5f66b2c0af77945f13287e
 anydoc_stock_binary:     07bc1a15ad30671ea3493bef9e92dac21647d6f66c8782fa07bd19b62f30235d
-cargo_lock_sha256:       b1b0c3dcfc99b91cbcec1a9bcfeb38b05f60fa0af12001b354b8b49598f0c01f
+cargo_lock_sha256:       7fc57a9facb8bc3ce3e5743c73bc0d9c8cf9bc9f8dd1a3beaaf1102d47196ef2
 scorer_binary_sha256:    ef028b6550d95f3956f631e30279904ebf871f57e68de649bf239e2b08bf7d65
 corpus_manifest_sha256:  a6886bb1b3560a22bb6d1f1b649307aa18dc7ba817b2f7e95713ceabffc72d10
 ```

@@ -8,6 +8,31 @@
 1.x 版本是 Python 实现，见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.12.0] - 2026-12-25
+
+全面升级 HTML、PDF、Office、EPUB、邮件、Apple Numbers、Notebook、标记语言与本地 OCR 的抽取质量与安全边界，增强工作台 Callout、任务列表与表格渲染，上线覆盖五大格式套件的 10 篇中英文公开基准测试文档与图表，并完成 Rust 与前端依赖整体升级。
+
+### 新增
+
+- **HTML 元数据、代码块、数学公式与 Callout 支持**：新增 BCP-47 `language` 提取与严格分离的 `published`/`modified` 多语种日期解析（URL frontmatter 中 `modified` 位于 `published` 之后），支持 `h1 == og:title` 共识、DOM/URL 路径日期兜底与扩展作者提取（含共作者与机构名称）；新增 Sphinx/Pygments、Highlight.js（含行号表）、JetBrains Writerside、PrismJS 与 GitHub 复合类代码块语言识别，MathJax v3 CHTML（`mjx-*`）公式重建与单行 `mlabeledtr` `\tag{...}`，以及 Docusaurus/VitePress/MDN `[!type]` Callout 映射。
+- **Office、EPUB、邮件、Notebook 与标记语言能力扩展**：原生 PPTX 解析器新增 `<a:rPr>` 行内样式保留与 Markdown 转义；新增 OOXML（`docProps/core.xml`）、ODF（`meta.xml`）与 RTF（`\info`）有界标题/作者元数据提取；新增 Word 任务列表复选框、DOCX `<w:sym>` 符号字体映射与无引号 Unicode 货币符号（`¥`、`€`、`£`、`₩`、`₹` 等）；支持 EPUB 纯 SVG 章节、`.msg` 有界递归嵌套转发邮件与 `**Cc:**` 头、`.ipynb` `text/html` DataFrame 表格渲染、RST `list-table`/`csv-table`（禁止外部 `:file:`/`:url:` 读取）及 TeX `\multicolumn`/`\multirow` 跨行列 HTML 表格渲染。
+- **工作台 Callout、任务列表与多语告警支持**：工作台预览新增安全的非交互式 GFM 任务复选框、10 类 `[!type]` Callout（符合 WCAG 2.2 AA 明暗对比规范）、感知 `rowspan`/`colspan` 视觉槽位的数字列对齐与 HTML `<table>` 行数统计、KaTeX 兼容的数学模式 `\tag{$...$}` 规范化，以及 `en`/`zh`/`ja` 三语 `modified` 元数据与 `spreadsheet.cache_sheet`、`markup.preserved_source`、`pdf.hidden_text` 转换告警本地化。
+- **对外公开跨工具基准测试文档与图表**：新增覆盖 HTML、PDF、Office、图片与本地 OCR 及其他格式的 10 篇中英文公开基准测试文档（`docs/{html,pdf,office,ocr,format}-benchmarks.md` 及 `docs/zh/*`），配套 12 张响应式双语 SVG 图表、匹配子集对比、完整溯源与权衡说明、独立 Benchmarks 导航栏，以及 VitePress 中文 Callout 默认标题本地化。
+
+### 变更
+
+- **HTML 正文保留策略与提取性能**：将正文词数统计与去噪判定切换为 CJK 感知计数；升级宽松 JSON-LD 解析（`@graph`/`@id` 关联与控制字符/CDATA/实体恢复）、三级 CJK 感知标题后缀/面包屑清理、付费墙/`empty:hidden`/`with-ad`/老式表格布局正文保护、React Fizz 快照恢复及保守的评论/侧栏/页脚/离屏/CJK 相关推荐精准去噪；优化 SIMD HTML 预过滤与单遍有界元数据扫描。
+- **图片处理与本地 OCR 默认行为**：将输入图片像素上限提升至 64 MP 并改用分块等比缩放以支持标准 600-DPI A4 扫描件（保持解码前 256 MiB 内存与 65,535 像素单边炸弹上限）；macOS Vision 默认启用带字母脚本守卫的 `detect` 策略；PaddleOCR 新增整页方向共识反方向行重读；扫描 PDF 中横线与对齐表格免遭插图裁切吞噬。
+- **邮件、Excel 与 Org 提取优化**：Outlook `.msg` 改为优先提取富文本 HTML 正文；按内容特征过滤 Excel `veryHidden` 插件缓存表；自动清理 Org `:PROPERTIES:` 抽屉与标题元数据；EPUB 按 `application/oebps-package+xml` 准确筛选 `<rootfile>`。
+- **核心与前端依赖升级**：升级 Rust 工作区与锁文件依赖（`cfb` 0.17.0、`quick-xml` 0.43.0、`windows-sys` 0.101.0、`zip` 9.10.1、`thiserror` 2.0.24、`uuid` 1.30.0、`napi` 3.18.0 及 29 个传递依赖，保持 MSRV `1.92`）与工作台/文档前端依赖（`marked` 18.4.4、`dompurify` 3.5.2、`@fontsource-variable/inter` 5.3.2、`@lobehub/icons-static-svg` 1.107.0 及 VitePress/Vue/Shiki/MiniSearch 更新），同步刷新依赖溯源与许可证声明。
+
+### 修复
+
+- **PDF 表格、色彩空间、标题与隐藏文本检测**：恢复 `booktabs` 纯横线表格、空列填空表、单列框线表与单行格线表，并将表格标题锚点移出管道表头单元格；修复连续与空格分隔 `. . .` 目录点线信任评分、ISO 32000-1 `/Separation`/`/ICCBased` 色彩求值、Type 3 字体缩放与彩色横幅白字可见性判断（大幅消除数字 PDF 误判扫描件/隐藏文本与 `--ocr` 误退化栅格 OCR，同时保持真实隐藏文本提示注入拦截）；阻止 `Figure N.`/`Table N.` 图注与长句误升标题；新增保守单页页眉页脚边栏过滤；修复粗体/LaTeX 词距、多栏栏距容忍、非覆盖插图 OCR 误判、序列号误报乱码与 `.jpg.jpg` 双重扩展名。
+- **HTML 转义、公式、Callout 与元数据精度**：修复 `<annotation encoding="application/x-tex">` 优先于退化 `data-latex`/`alttext`、MathJax CHTML 矩阵包装与行内求和、字面量命令及 `<tag`/`](` 公式转义、`! ![img]` 防粘连以及对齐 Turndown 7.2.5 的图片 `alt`（含 `<` XSS 转义）、反斜杠引号标题与含空格引用链接 `<...>` 包裹；加固 Callout 过滤隐藏节点、`<script>` 标题、嵌套边界与非 MDN `.notecard` 误判；修复 Writerside UTF-8 安全缩进剥离与外层 `lang-*` 误标；保留含模板语法的标题、`<h1>` 印证副标题与 1970 年前/本地时区日期，并防止推荐链接 `<time>` 劫持发布时间。
+- **Office、EPUB、Apple `.numbers`、邮件与 OCR 边界问题**：合并相邻粗体与行内代码包裹、修复表格单元格对称反引号转义、保留 XML 字面量词内下划线、修复 RTF `\info` DBCS 尾字节拆断并加固旧版 `.doc` `HYPERLINK` 解析；修复 EPUB SVG `<tspan>` 空格与 `<title>` 矢量回退；修复 Apple `.numbers` 双角点合并单元格并支持有界嵌套 `Index.zip` 解包；新增 `.eml` 空 HTML 回退、邮件头 Markdown 注入转义与 `.msg` 附件标签净化；消除 OCR 斜杠 `/` 误标斜体、修复双栏后跨栏页脚阅读顺序并过滤手写扫描件稀疏伪表格。
+- **多格式安全、DoS 防护与界面修复**：消除 MathJax CHTML 指数级展开与 HTML 元数据二次方路径，对 JSON-LD `articleBody` 兜底做安全转义；阻断 PDF 循环 `/Separation` 递归、防护反向 `/Range` `clamp` panic、为 Form XObject 与函数流增加有界解压扣费与记忆化、替换非传递比较器并将分段 `booktabs` 扫描优化为 `O(N log N)`；消除 EPUB SVG `<a>` 链接克隆放大、通过共享与记忆化将 DOCX `w:num`/`numStyleLink` 优化为 `O(N)`、限制 `.msg` 嵌套树（共享 32 MiB 预算与超限纯文本回退）及 RST/Org/TeX 表格膨胀、将倾斜 OCR 横线检测优化为 `O(W)`，并修复工作台日语 320px 对比工具栏换行问题。
+
 ## [2.11.0] - 2026-12-24
 
 macOS 桌面端右侧嵌入式内置浏览器（`NSSplitView`）与持久会话/Chromium Cookie 导入、站点拒访自动回退原地重试（`captured_html`）、任务列表表头排序与右键菜单、原生文件/文件夹选择面板修复，以及配置页与工作台多项细节打磨。

@@ -231,6 +231,8 @@ def release_body(changelog, version, repository=REPOSITORY, zh=False):
 # other packages' versions; `cargo update --workspace` sets the workspace's.
 STALE_VERSION_EXEMPT = ("*.test.ts", "scripts/test_*.py", "scripts/release_build.py", "AGENTS.md",
                         "CHANGELOG.md", "CHANGELOG.zh.md", "docs/.vitepress/*", "docs/changelog/*",
+                        # Benchmark pages intentionally record historical baseline versions.
+                        "docs/*-benchmarks.md", "docs/zh/*-benchmarks.md",
                         "docs/tests/*", "docs/package.json", "docs/bun.lock", "Cargo.lock", "vendor/*",
                         "crates/markitai-cli/src/server/web/package.json",
                         "crates/markitai-cli/src/server/web/bun.lock")

@@ -189,6 +189,19 @@ class PrepareVersionTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 release_build.prepare_version(root, "9.8.7", run_cargo=False)
 
+    def test_stale_versions_exempts_benchmark_pages_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, old = self.copy(directory)
+            (root / "docs/zh").mkdir(parents=True, exist_ok=True)
+            (root / "docs/html-benchmarks.md").write_text(f"Baseline: Markitai v{old}\n", encoding="utf-8")
+            (root / "docs/zh/html-benchmarks.md").write_text(f"基线：Markitai v{old}\n", encoding="utf-8")
+            (root / "docs/zh/guide.md").write_text(f"当前版本 {old}\n", encoding="utf-8")
+            bounded_run.run(["git", "add", "-A"], cwd=root, check=True)
+            self.assertEqual(
+                release_build.stale_versions(root, old, exclude=release_build.PREPARED_VERSION_FILES),
+                [f"docs/guide.md:1: {old}", f"docs/zh/guide.md:1: {old}"],
+            )
+
     def test_markitai_desktop_must_carry_the_workspace_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root, old = self.copy(directory)
