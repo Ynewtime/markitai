@@ -27,7 +27,7 @@ anydoc 也跑在 markitai 内部：它读取 Word、Excel、OpenDocument、RTF�
 | 最广的插件生态与靠近 Microsoft 的集成 | markitdown |
 | 从文件**和**实时 URL 得到干净的 Markdown，可选 LLM 清洗、OCR，以及本地工作台 | markitai |
 
-如需查看 markitai 原生网页抽取器与 Trafilatura、Readability、`dom_smoothie`、`rs-trafilatura`、Defuddle 及 Webxtract 的定量对比（涵盖正文召回、代码/表格/公式保真、元数据准确度与速度），请参阅 [HTML 抽取基准](./html-benchmarks.md)。
+如需查看各格式族的定量跨工具基准评测（涵盖抽取质量、速度、内存、冷启动与复现步骤），请参阅 [HTML 抽取基准](./html-benchmarks.md)、[PDF 抽取基准](./pdf-benchmarks.md)、[Office 文档基准](./office-benchmarks.md)、[图片与本地 OCR 基准](./ocr-benchmarks.md) 和 [其他格式基准](./format-benchmarks.md)。
 
 ## 许可
 

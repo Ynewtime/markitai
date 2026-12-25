@@ -30,6 +30,10 @@ License: markitai is MITNC-1.0 (LicenseRef-MITNC-1.0, source-available). Its Rus
 - [Prices and Cost](https://markitai.dev/guide/pricing): how a conversion is priced, what an unknown price means, the spending limit
 - [Conversion Performance](https://markitai.dev/guide/performance): what keeps a run fast, diagnosing a slow run
 - [HTML Benchmarks](https://markitai.dev/guide/html-benchmarks): cross-tool HTML-to-Markdown extraction benchmarks, methodology, disclosures and reproducibility
+- [PDF Benchmarks](https://markitai.dev/guide/pdf-benchmarks): cross-tool PDF-to-Markdown extraction benchmarks across OpenDataLoader-200, DP-Bench, READoc-100, olmOCR-Bench, scanned OCR, cold start and footprint
+- [Office Benchmarks](https://markitai.dev/guide/office-benchmarks): cross-tool Office, OpenDocument and RTF benchmarks across 9 formats, SpreadsheetBench V2, Pandoc torture and cold startup
+- [Images & Local OCR Benchmarks](https://markitai.dev/guide/ocr-benchmarks): cross-tool image and local OCR benchmarks across synthetic scans, zero-config CJK, 20 formats/rotations, olmOCR scans and SROIE receipts
+- [Other Format Benchmarks](https://markitai.dev/guide/format-benchmarks): cross-tool benchmarks for EPUB, Email (EML/MSG), Apple Numbers, RST/Org/TeX and CSV/IPYNB/JSON/XML/TXT
 - [Code signing policy](https://markitai.dev/guide/code-signing-policy): signing status, build provenance attestations, maintainer roles and privacy policy
 - [Changelog](https://markitai.dev/changelog): Release history
 
@@ -50,6 +54,10 @@ License: markitai is MITNC-1.0 (LicenseRef-MITNC-1.0, source-available). Its Rus
 - [工作台参考](https://markitai.dev/zh/guide/serve-reference): 访问令牌与用户令牌、模型规则、配置、REST API 与错误代码
 - [转换性能](https://markitai.dev/zh/guide/performance): 让转换更快的做法、慢速转换排查
 - [HTML 抽取基准](https://markitai.dev/zh/guide/html-benchmarks): 跨工具 HTML 转 Markdown 抽取评测、方法披露与复现步骤
+- [PDF 抽取基准](https://markitai.dev/zh/guide/pdf-benchmarks): 覆盖 OpenDataLoader-200、DP-Bench、READoc-100、olmOCR-Bench、扫描 OCR、冷启动与体积的 PDF 抽取基准
+- [Office 文档基准](https://markitai.dev/zh/guide/office-benchmarks): 覆盖 9 种格式、SpreadsheetBench V2、Pandoc 压测与冷启动的 Office/ODF/RTF 基准
+- [图片与本地 OCR 基准](https://markitai.dev/zh/guide/ocr-benchmarks): 覆盖合成扫描件、免配置 CJK、20 格式/旋转、olmOCR 扫描与 SROIE 票据的图片与本地 OCR 基准
+- [其他格式基准](https://markitai.dev/zh/guide/format-benchmarks): EPUB、邮件（EML/MSG）、Apple Numbers、RST/Org/TeX 与 CSV/IPYNB/JSON/XML/TXT 跨工具基准
 - [代码签名策略](https://markitai.dev/zh/guide/code-signing-policy): 签名状态、构建溯源证明、维护者角色与隐私策略
 - [更新日志](https://markitai.dev/zh/changelog): 发布历史
 

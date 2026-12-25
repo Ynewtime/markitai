@@ -22,36 +22,63 @@ cargo test -p markitai-core --locked --test integration html_
 
 Use `.so` on Linux and `.dll` on Windows; isolate `HOME`/`MARKITAI_HOME`, use repo fixtures/loopback mocks, and store raw evidence (including external HTML extraction corpora such as WebMainBench, WCXB, Defuddle, Readability, and AEB) under ignored `.local/`.
 
-## Release HTML benchmark refresh
+## Release benchmark refresh
 
-Before tagging or publishing any authorized release (`vX.Y.Z`), run the Tier 1 in-repo HTML gates ([html-benchmarks.md](../html-benchmarks.md#reproducibility)) and refresh the Tier 2 single-session cross-tool benchmark from the clean release commit under `.local/benchmarks/html-bench/`:
+Before tagging or publishing any authorized release (`vX.Y.Z`), run all Tier 1 in-repo regression gates and refresh all five Tier 2 single-session cross-tool benchmark suites from the clean release commit under `.local/benchmarks/{html,pdf,office,ocr,other}-bench/`:
 
 ```sh
-# 1. Build clean detached-worktree binaries (stamps embedded --provenance and .provenance.json; never pass --allow-dirty)
-python3.13 .local/benchmarks/html-bench/build_markitai.py \
-  --rev <prev-tag> \
-  --out .local/benchmarks/html-bench/bin/markitai-bench-before
-python3.13 .local/benchmarks/html-bench/build_markitai.py \
-  --rev <release-commit> \
-  --out .local/benchmarks/html-bench/bin/markitai-bench-after
-
-# 2. Run the single-session interleaved benchmark (defaults: 10 tools, 5 primary corpora + modern_diag, warmup=30, rounds=3, seed=42)
-python3.13 .local/benchmarks/html-bench/run_bench.py \
-  --out-dir .local/benchmarks/html-bench/results/<release-id> \
-  --expected-after-rev <release-commit>
-
-# 3. Produce paired before/after deltas, bootstrap CIs, cross-tool rankings, and per-page regression audit
-python3.13 .local/benchmarks/html-bench/compare_before_after.py \
-  --summary .local/benchmarks/html-bench/results/<release-id>/summary.json
+# Tier 1 in-repo CI regression gates (zero external corpora, zero network)
+cargo test -p markitai-core --locked html_turndown_conformance
+cargo test -p markitai-core --locked html_structural_gate
+cargo test -p markitai-core --release --locked html_perf_stress
+cargo test -p markitai-core --locked pdf_structural_gate
+cargo test -p markitai-core --locked office_structural_gate
+cargo test -p markitai-core --locked ocr_image_gate
+cargo test -p markitai-core --locked mail_numbers_gate
+cargo test -p markitai-core --locked markup_structured_gate
 ```
 
-- **Clean provenance & isolation:** `build_markitai.py` compiles `markitai-core` (`default-features = false`) from an immutable detached git worktree with `git_dirty = false`. `run_bench.py` enforces a clean repository and matching embedded `git_head` (omit `--expected-after-rev` when `HEAD` is `<release-commit>`), isolates `HOME`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR` under `.local/benchmarks/html-bench/isolated-home`, and sets `TZ=UTC`. Keep all raw corpora, predictions, scored JSON, logs, and provenance sidecars in `.local/`.
-- **Refresh bilingual docs & audit regressions:** Inspect `comparison.md` / `comparison.json` for zero unexplained quality, structural, or latency regressions, then update [docs/html-benchmarks.md](../html-benchmarks.md) and [docs/zh/html-benchmarks.md](../zh/html-benchmarks.md) in lockstep (headline metrics, suite tables, latency/memory, tool/toolchain versions, and provenance SHA-256 digests). Keep zero personal paths and zero foreign `--flags` in published `docs/` pages (`docs/tests/test_contracts.py` enforces CLI option parity on every published page, while `website: false` maintainer docs are excluded from the published flag scan).
+### Tier 2 single-session cross-tool suites
+
+Build clean detached-worktree binaries (`git_dirty = false`, never pass `--allow-dirty`), run each single-session interleaved suite with isolated `HOME`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR` and `TZ=UTC`, and keep all raw corpora, predictions, scored JSON, logs, and provenance sidecars under ignored `.local/`:
+
+1. **HTML (`.local/benchmarks/html-bench/`)** → [html-benchmarks.md](../html-benchmarks.md) & [zh/html-benchmarks.md](../zh/html-benchmarks.md):
+   ```sh
+   python3.13 .local/benchmarks/html-bench/build_markitai.py --rev <prev-tag> --out .local/benchmarks/html-bench/bin/markitai-bench-before
+   python3.13 .local/benchmarks/html-bench/build_markitai.py --rev <release-commit> --out .local/benchmarks/html-bench/bin/markitai-bench-after
+   python3.13 .local/benchmarks/html-bench/run_bench.py --out-dir .local/benchmarks/html-bench/results/<release-id> --expected-after-rev <release-commit>
+   python3.13 .local/benchmarks/html-bench/compare_before_after.py --summary .local/benchmarks/html-bench/results/<release-id>/summary.json
+   ```
+2. **PDF (`.local/benchmarks/pdf-bench/`)** → [pdf-benchmarks.md](../pdf-benchmarks.md) & [zh/pdf-benchmarks.md](../zh/pdf-benchmarks.md):
+   ```sh
+   python3.13 .local/benchmarks/pdf-bench/build_drivers.py --rev <release-commit>
+   .local/benchmarks/pdf-bench/.venv/bin/python .local/benchmarks/pdf-bench/run_bench.py --stage all
+   .local/benchmarks/pdf-bench/.venv/bin/python .local/benchmarks/pdf-bench/score_and_diagnose.py
+   ```
+3. **Office / ODF / RTF (`.local/benchmarks/office-bench/`)** → [office-benchmarks.md](../office-benchmarks.md) & [zh/office-benchmarks.md](../zh/office-benchmarks.md):
+   ```sh
+   python3.13 .local/benchmarks/office-bench/scripts/build_drivers.py --rev <release-commit>
+   .local/benchmarks/office-bench/.venv/bin/python .local/benchmarks/office-bench/scripts/run_bench.py
+   .local/benchmarks/office-bench/.venv/bin/python .local/benchmarks/office-bench/scripts/analyze_results.py
+   ```
+4. **Images & Local OCR (`.local/benchmarks/ocr-bench/`)** → [ocr-benchmarks.md](../ocr-benchmarks.md) & [zh/ocr-benchmarks.md](../zh/ocr-benchmarks.md):
+   ```sh
+   python3.13 .local/benchmarks/ocr-bench/build_markitai.py --rev <release-commit>
+   .local/benchmarks/ocr-bench/.venv/bin/python .local/benchmarks/ocr-bench/run_bench.py
+   ```
+5. **Other Formats (`.local/benchmarks/other-bench/`)** → [format-benchmarks.md](../format-benchmarks.md) & [zh/format-benchmarks.md](../zh/format-benchmarks.md):
+   ```sh
+   python3.13 .local/benchmarks/other-bench/scripts/build_drivers.py --rev <release-commit>
+   .local/benchmarks/other-bench/.venv/bin/python .local/benchmarks/other-bench/scripts/run_bench.py
+   ```
+
+- **Refresh all 10 bilingual docs & audit regressions:** Inspect each suite's summary/comparison output for zero unexplained quality, structural, security, or latency regressions, then update all 10 EN/ZH benchmark pages in lockstep (headline metrics, suite tables, latency/memory/footprint, tool/toolchain versions, and provenance SHA-256 digests). Keep zero personal paths and zero foreign `--flags` in published `docs/` pages (`docs/tests/test_contracts.py` enforces CLI option parity on every published page, while `website: false` maintainer docs are excluded from the published flag scan).
 - **Verify before commit/tag:**
 
 ```sh
-(cd docs && bun run docs:build)
+(cd docs && bun scripts/changelog.mjs --check && bun run docs:build)
 cargo build --locked -p markitai-cli
 MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' pytest docs/tests
+python3.13 scripts/test_cli_documentation.py
 python3.13 scripts/privacy_check.py
 ```

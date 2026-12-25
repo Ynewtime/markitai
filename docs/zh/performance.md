@@ -3,7 +3,7 @@
 ## 转换为什么快
 
 - **一个原生程序**：没有要启动的解释器，也没有工作进程；读取器、OCR 和浏览器驱动都在 markitai 内部运行（需要时 Chrome 在旁边单独运行）。
-- **URL 本地优先**：大多数文章在 static 策略内完成，不启动浏览器；X 帖子从 X 的静态页面读取，一两秒即可（[抓取策略](./fetch-policy.md)）。单线程 HTML 抽取吞吐（中位数约 `1 ms`、`60–149 MB/s`）与峰值内存的跨工具实测见 [HTML 抽取基准](./html-benchmarks.md#latency-and-memory)。
+- **URL 本地优先**：大多数文章在 static 策略内完成，不启动浏览器；X 帖子从 X 的静态页面读取，一两秒即可（[抓取策略](./fetch-policy.md)）。各格式的跨工具延迟、吞吐、冷启动与内存实测见 [HTML](./html-benchmarks.md#latency-and-memory)、[PDF](./pdf-benchmarks.md#stratum-4-hero)、[Office](./office-benchmarks.md#latency-and-memory)、[图片与本地 OCR](./ocr-benchmarks.md#hero-startup-footprint) 和 [其他格式](./format-benchmarks.md#at-a-glance)基准。
 - **三个独立的上限**，慢速的模型调用不会挤占文件转换：
 
 | 上限 | 默认 | 设置方式 |

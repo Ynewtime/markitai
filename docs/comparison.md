@@ -27,7 +27,7 @@ anydoc also runs inside markitai: it reads Word, Excel, OpenDocument, RTF, EPUB 
 | The widest plugin ecosystem and Microsoft-adjacent integration | markitdown |
 | Clean Markdown from files **and** live URLs, optional LLM cleanup, OCR, and a local workspace | markitai |
 
-For quantitative HTML-to-Markdown benchmarks comparing Markitai's native web extractor with Trafilatura, Readability, `dom_smoothie`, `rs-trafilatura`, Defuddle, and Webxtract (covering body recall, code/table/math fidelity, metadata, and speed), see [HTML Benchmarks](./html-benchmarks.md).
+For quantitative cross-tool benchmarks (covering quality, speed, memory, cold start, and reproducibility across all format families), see [HTML Benchmarks](./html-benchmarks.md), [PDF Benchmarks](./pdf-benchmarks.md), [Office Benchmarks](./office-benchmarks.md), [Images & Local OCR Benchmarks](./ocr-benchmarks.md), and [Other Format Benchmarks](./format-benchmarks.md).
 
 ## License
 

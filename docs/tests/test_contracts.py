@@ -795,6 +795,17 @@ _PYTHON_ONLY = (
 )
 
 
+# Third-party peer library names benchmarked in `*-benchmarks.md` that happen to
+# share spelling with retired Markitai 1.x dependencies. All other `_PYTHON_ONLY`
+# tokens stay banned on benchmark pages too, and these three stay banned on every
+# non-benchmark page outside `upgrading.md`.
+_BENCHMARK_PEER_NAMES = frozenset({"RapidOCR", "PyMuPDF", "pymupdf"})
+
+
+def _benchmark_page(path: Path) -> bool:
+    return path.name.endswith("-benchmarks.md")
+
+
 def test_python_only_names_stay_on_the_upgrade_page() -> None:
     """1.x extras, engines and knobs are history, told once on Upgrading."""
     offenders = [
@@ -803,7 +814,8 @@ def test_python_only_names_stay_on_the_upgrade_page() -> None:
         if not _upgrade_page(path)
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
         for name in _PYTHON_ONLY
-        if name in line
+        if not (_benchmark_page(path) and name in _BENCHMARK_PEER_NAMES)
+        and name in line
     ]
     assert not offenders, "pages still describe Python markitai 1.x:\n" + "\n".join(offenders)
 

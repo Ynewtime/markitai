@@ -70,3 +70,5 @@ Models download once from verified URLs (checked by exact byte size and SHA-256)
 | **Unsafe path** | Rejects symlinks/unsafe permissions before load or download | Refuses and reports path reason |
 
 Prepare models before going offline with `markitai doctor --fix`. Never bypass an unsafe-path error.
+
+For cross-tool OCR accuracy, CJK zero-config results, cold-start/E5RT compile timings, on-disk footprints, and Tier 1 `ocr_image_gate` reproduction, see [Images & Local OCR Benchmarks](ocr-benchmarks.md).

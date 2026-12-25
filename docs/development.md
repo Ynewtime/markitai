@@ -83,33 +83,22 @@ MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' py
 
 ## Release validation & benchmark refresh
 
-Every authorized release (`vX.Y.Z`, per [the release commit](ci.md#the-release-commit)) must refresh the published HTML extraction benchmarks from the clean release commit before tagging or publishing (never use `--allow-dirty` or uncommitted trees):
+Every authorized release (`vX.Y.Z`, per [the release commit](ci.md#the-release-commit)) must run all Tier 1 in-repo regression gates and refresh all five published cross-tool benchmark suites from the clean release commit before tagging or publishing (never use `--allow-dirty` or uncommitted trees):
 
-```sh
-# 1. Build immutable, provenance-stamped before/after binaries from clean git worktrees
-python3.13 .local/benchmarks/html-bench/build_markitai.py \
-  --rev <prev-tag> \
-  --out .local/benchmarks/html-bench/bin/markitai-bench-before
-python3.13 .local/benchmarks/html-bench/build_markitai.py \
-  --rev <release-commit> \
-  --out .local/benchmarks/html-bench/bin/markitai-bench-after
+| Suite | `.local/benchmarks/` harness | Bilingual docs pages (refresh in lockstep) |
+|---|---|---|
+| HTML | `.local/benchmarks/html-bench/` (`build_markitai.py`, `run_bench.py`, `compare_before_after.py`) | [html-benchmarks.md](html-benchmarks.md), [zh/html-benchmarks.md](zh/html-benchmarks.md) |
+| PDF | `.local/benchmarks/pdf-bench/` (`build_drivers.py`, `run_bench.py`, `score_and_diagnose.py`) | [pdf-benchmarks.md](pdf-benchmarks.md), [zh/pdf-benchmarks.md](zh/pdf-benchmarks.md) |
+| Office / ODF / RTF | `.local/benchmarks/office-bench/` (`scripts/build_drivers.py`, `scripts/run_bench.py`, `scripts/analyze_results.py`) | [office-benchmarks.md](office-benchmarks.md), [zh/office-benchmarks.md](zh/office-benchmarks.md) |
+| Images & Local OCR | `.local/benchmarks/ocr-bench/` (`build_markitai.py`, `run_bench.py`, `scorer.py`) | [ocr-benchmarks.md](ocr-benchmarks.md), [zh/ocr-benchmarks.md](zh/ocr-benchmarks.md) |
+| Other Formats | `.local/benchmarks/other-bench/` (`scripts/build_drivers.py`, `scripts/run_bench.py`) | [format-benchmarks.md](format-benchmarks.md), [zh/format-benchmarks.md](zh/format-benchmarks.md) |
 
-# 2. Run the single-session interleaved HTML benchmark (5 primary corpora + modern_diag)
-python3.13 .local/benchmarks/html-bench/run_bench.py \
-  --out-dir .local/benchmarks/html-bench/results/<release-id> \
-  --expected-after-rev <release-commit>
-
-# 3. Generate paired before/after deltas, bootstrap CIs, and scorer-reconciled regression audit
-python3.13 .local/benchmarks/html-bench/compare_before_after.py \
-  --summary .local/benchmarks/html-bench/results/<release-id>/summary.json
-```
-
-- Refresh [html-benchmarks.md](html-benchmarks.md) and [zh/html-benchmarks.md](zh/html-benchmarks.md) in lockstep with the verified tables, tool/toolchain versions, and provenance SHA-256 digests (`comparison.md`, `summary.json`), keeping all raw corpora, predictions, logs, and `.provenance.json` sidecars under ignored `.local/`.
+- Refresh all 10 EN/ZH benchmark pages in lockstep with verified tables, tool/toolchain versions, and provenance SHA-256 digests, keeping all raw corpora, predictions, logs, and provenance sidecars under ignored `.local/`.
 - Keep published `docs/` pages free of personal paths and foreign `--flags` (any flag unknown to `markitai` outside `docs/tests/test_contracts.py`'s `_FOREIGN_FLAGS` fails contract tests).
-- Before committing and tagging, verify the rebuilt site, contract tests, and privacy scan (see [Validation tools](validation/README.md#release-html-benchmark-refresh) for full details):
+- Before committing and tagging, verify the rebuilt site, contract tests, and privacy scan (see [Validation tools](validation/README.md#release-benchmark-refresh) for exact suite commands and provenance checks):
 
 ```sh
-(cd docs && bun run docs:build)
+(cd docs && bun scripts/changelog.mjs --check && bun run docs:build)
 cargo build --locked -p markitai-cli
 MARKITAI_BIN=target/debug/markitai uv run --no-project --with 'pytest==9.1.1' pytest docs/tests
 python3.13 scripts/privacy_check.py

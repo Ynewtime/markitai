@@ -206,6 +206,22 @@ const PAGE_DESCRIPTIONS: Record<string, string> = {
     'Cross-tool HTML-to-Markdown extraction benchmarks: body recall, code/table/math fidelity, metadata accuracy, latency, memory, and reproduction steps.',
   '/zh/guide/html-benchmarks':
     '跨工具 HTML 转 Markdown 抽取基准评测：正文召回、代码/表格/公式结构保真、元数据准确度、延迟、内存占用及复现步骤。',
+  '/guide/pdf-benchmarks':
+    'Cross-tool PDF-to-Markdown extraction benchmarks across 1,703 PDFs: OpenDataLoader-200, Upstage DP-Bench, READoc-100, full olmOCR-Bench, scanned OCR, cold start, and footprint.',
+  '/zh/guide/pdf-benchmarks':
+    '覆盖 1,703 份 PDF 的跨工具 PDF 转 Markdown 抽取基准：OpenDataLoader-200、Upstage DP-Bench、READoc-100、完整 olmOCR-Bench、扫描 OCR、冷启动与体积。',
+  '/guide/office-benchmarks':
+    'Cross-tool Office, OpenDocument, and RTF extraction benchmarks across 263 documents and 9 formats: canonical round-trip, SpreadsheetBench V2, Pandoc torture, and cold startup.',
+  '/zh/guide/office-benchmarks':
+    '覆盖 9 种格式 263 份文档的跨工具 Office、OpenDocument 与 RTF 抽取基准：规范往返、SpreadsheetBench V2、Pandoc 压测与冷启动对比。',
+  '/guide/ocr-benchmarks':
+    'Cross-tool image and local OCR benchmarks: Synthetic 48p PDFs, zero-config 4-script CJK, 20-format/rotation matrix, olmOCR historical scans, SROIE receipts, and footprint.',
+  '/zh/guide/ocr-benchmarks':
+    '跨工具图片与本地 OCR 基准评测：合成 48 页扫描 PDF、免配置四文字 CJK、20 格式与旋转矩阵、olmOCR 历史扫描件、SROIE 票据及磁盘体积。',
+  '/guide/format-benchmarks':
+    'Cross-tool benchmarks for EPUB, Email (EML/MSG), Apple Numbers, lightweight markup (RST/Org/TeX), and structured data (CSV/IPYNB/JSON/XML/TXT) across 317 fixtures.',
+  '/zh/guide/format-benchmarks':
+    '覆盖 317 份样本的 EPUB、邮件（EML/MSG）、Apple Numbers、轻量标记（RST/Org/TeX）与结构化数据（CSV/IPYNB/JSON/XML/TXT）跨工具基准评测。',
   '/guide/fetch-policy':
     'How markitai fetches URLs: static and local-browser strategies first, Defuddle, Jina and Cloudflare only once you allow them, domain profiles and remote-fetch consent.',
   '/zh/guide/fetch-policy':
@@ -390,8 +406,17 @@ export default defineConfig({
                 { text: '价格与费用显示', link: '/zh/guide/pricing' },
                 { text: '抓取策略', link: '/zh/guide/fetch-policy' },
                 { text: '转换性能', link: '/zh/guide/performance' },
-                { text: 'HTML 抽取基准', link: '/zh/guide/html-benchmarks' },
                 { text: '输出 Profile', link: '/zh/guide/output-profiles' },
+              ],
+            },
+            {
+              text: '基准测试',
+              items: [
+                { text: 'HTML 抽取基准', link: '/zh/guide/html-benchmarks' },
+                { text: 'PDF 抽取基准', link: '/zh/guide/pdf-benchmarks' },
+                { text: 'Office 文档基准', link: '/zh/guide/office-benchmarks' },
+                { text: '图片与本地 OCR 基准', link: '/zh/guide/ocr-benchmarks' },
+                { text: '其他格式基准', link: '/zh/guide/format-benchmarks' },
               ],
             },
             {
@@ -519,8 +544,17 @@ export default defineConfig({
             { text: 'Prices and Cost', link: '/guide/pricing' },
             { text: 'Fetch Policy', link: '/guide/fetch-policy' },
             { text: 'Performance', link: '/guide/performance' },
-            { text: 'HTML Benchmarks', link: '/guide/html-benchmarks' },
             { text: 'Output Profiles', link: '/guide/output-profiles' },
+          ],
+        },
+        {
+          text: 'Benchmarks',
+          items: [
+            { text: 'HTML Benchmarks', link: '/guide/html-benchmarks' },
+            { text: 'PDF Benchmarks', link: '/guide/pdf-benchmarks' },
+            { text: 'Office Benchmarks', link: '/guide/office-benchmarks' },
+            { text: 'Images & OCR Benchmarks', link: '/guide/ocr-benchmarks' },
+            { text: 'Other Format Benchmarks', link: '/guide/format-benchmarks' },
           ],
         },
         {
