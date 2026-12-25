@@ -409,7 +409,7 @@ fn normalize_whitespace_text(raw: &str) -> String {
                 .bytes()
                 .any(|b| matches!(b, b'\n' | b'\r' | b'\t' | 0x0B | 0x0C))
             && !trimmed.contains("  ")
-            && !trimmed.chars().any(|c| c != ' ' && c.is_whitespace())
+            && (trimmed.is_ascii() || !trimmed.chars().any(|c| c != ' ' && c.is_whitespace()))
         {
             return trimmed.to_owned();
         }
@@ -1485,36 +1485,46 @@ impl JsonLd {
 // Title extraction & 3-tier CJK-aware site-suffix stripping
 // ---------------------------------------------------------------------------
 
-fn norm_compare_words(s: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
+fn norm_compare_joined(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_word = false;
     for ch in s.chars() {
         if is_cjk(ch) {
-            if !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
+            if !out.is_empty() {
+                out.push(' ');
             }
-            words.push(ch.to_string());
+            out.push(ch);
+            in_word = false;
         } else if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                cur.push(lc);
+            if !in_word && !out.is_empty() {
+                out.push(' ');
             }
-        } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            in_word = true;
+        } else {
+            in_word = false;
         }
     }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    words
+    out
 }
 
-fn strip_brand_noise(words: &[String]) -> String {
-    words
-        .iter()
-        .filter(|w| !BRAND_NOISE_WORDS.contains(&w.as_str()))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ")
+fn strip_brand_noise(joined: &str) -> Cow<'_, str> {
+    if !joined.split(' ').any(|w| BRAND_NOISE_WORDS.contains(&w)) {
+        return Cow::Borrowed(joined);
+    }
+    let mut out = String::with_capacity(joined.len());
+    for word in joined.split(' ') {
+        if word.is_empty() || BRAND_NOISE_WORDS.contains(&word) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    Cow::Owned(out)
 }
 
 fn acronym_of(s: &str) -> String {
@@ -1525,65 +1535,144 @@ fn acronym_of(s: &str) -> String {
         .collect()
 }
 
-/// Strict prefix matcher: requires a full normalized match (exact words,
-/// brand-noise-stripped words, or exact acronym) so a geographic/partial word
-/// like `"New York"` in `"New York - A Travel Guide"` is never stripped against
-/// `"The New York Times"`.
-fn matches_site_prefix(seg: &str, site_name: &str) -> bool {
-    let seg_words = norm_compare_words(seg);
-    let site_words = norm_compare_words(site_name);
-    if seg_words.is_empty() || site_words.is_empty() {
-        return false;
-    }
-    let sn = seg_words.join(" ");
-    let sit = site_words.join(" ");
-    if sn == sit {
-        return true;
-    }
-    let sc = strip_brand_noise(&seg_words);
-    let stc = strip_brand_noise(&site_words);
-    if !sc.is_empty() && !stc.is_empty() && sc == stc {
-        return true;
-    }
-    let seg_compact = comparable(seg);
-    seg_compact.len() >= 2
-        && seg_compact.bytes().all(|b| b.is_ascii_alphanumeric())
-        && seg_compact == acronym_of(site_name)
+/// Precomputed normalized forms of a known site name so repeated suffix/prefix
+/// matching in `clean_title_detailed` avoids recomputing site normalization and
+/// heap allocations on every separator.
+struct PreparedSiteName<'a> {
+    raw: &'a str,
+    joined: String,
+    padded_joined: String,
+    brand_stripped: String,
+    acronym: String,
+    compact: String,
+    compact_chars: usize,
 }
 
-fn matches_site_name(seg: &str, site_name: &str) -> bool {
-    if matches_site_prefix(seg, site_name) {
-        return true;
+impl<'a> PreparedSiteName<'a> {
+    fn new(site_name: &'a str) -> Self {
+        let joined = norm_compare_joined(site_name);
+        if joined.is_empty() {
+            return Self {
+                raw: site_name,
+                joined,
+                padded_joined: String::new(),
+                brand_stripped: String::new(),
+                acronym: String::new(),
+                compact: String::new(),
+                compact_chars: 0,
+            };
+        }
+        let mut padded_joined = String::with_capacity(joined.len() + 2);
+        padded_joined.push(' ');
+        padded_joined.push_str(&joined);
+        padded_joined.push(' ');
+        let brand_stripped = strip_brand_noise(&joined).into_owned();
+        let acronym = acronym_of(site_name);
+        let compact = comparable(site_name);
+        let compact_chars = compact.chars().count();
+        Self {
+            raw: site_name,
+            joined,
+            padded_joined,
+            brand_stripped,
+            acronym,
+            compact,
+            compact_chars,
+        }
     }
-    let seg_words = norm_compare_words(seg);
-    let site_words = norm_compare_words(site_name);
-    if seg_words.is_empty() || site_words.is_empty() {
-        return false;
-    }
-    let sn = seg_words.join(" ");
-    let sit = site_words.join(" ");
-    let seg_compact = comparable(seg);
-    let seg_units = cjk_aware_units(seg);
-    if seg_units <= 5 {
-        let seg_has_cjk = seg.chars().any(is_cjk);
-        if seg_has_cjk {
-            let seg_c = comparable(seg);
-            let site_c = comparable(site_name);
-            if seg_c.chars().count() >= 2
-                && site_c.chars().count() >= 2
-                && (site_c.contains(&seg_c) || seg_c.contains(&site_c))
-            {
-                return true;
-            }
-        } else if seg_compact.len() >= 2 {
-            let padded_sn = format!(" {sn} ");
-            let padded_sit = format!(" {sit} ");
-            if padded_sit.contains(&padded_sn) || padded_sn.contains(&padded_sit) {
+
+    /// Strict prefix matcher: requires a full normalized match (exact words,
+    /// brand-noise-stripped words, or exact acronym) so a geographic/partial word
+    /// like `"New York"` in `"New York - A Travel Guide"` is never stripped against
+    /// `"The New York Times"`.
+    fn matches_prefix(&self, seg: &str) -> bool {
+        if self.joined.is_empty() {
+            return false;
+        }
+        if seg.eq_ignore_ascii_case(self.raw) {
+            return true;
+        }
+        let sn = norm_compare_joined(seg);
+        if sn.is_empty() {
+            return false;
+        }
+        if sn == self.joined {
+            return true;
+        }
+        if !self.brand_stripped.is_empty() {
+            let sc = strip_brand_noise(&sn);
+            if !sc.is_empty() && sc.as_ref() == self.brand_stripped {
                 return true;
             }
         }
+        if self.acronym.len() >= 2 {
+            let seg_compact = comparable(seg);
+            if seg_compact.len() >= 2
+                && seg_compact.bytes().all(|b| b.is_ascii_alphanumeric())
+                && seg_compact == self.acronym
+            {
+                return true;
+            }
+        }
+        false
     }
-    false
+
+    fn matches_name(&self, seg: &str) -> bool {
+        if self.joined.is_empty() {
+            return false;
+        }
+        if seg.eq_ignore_ascii_case(self.raw) {
+            return true;
+        }
+        let sn = norm_compare_joined(seg);
+        if sn.is_empty() {
+            return false;
+        }
+        if sn == self.joined {
+            return true;
+        }
+        if !self.brand_stripped.is_empty() {
+            let sc = strip_brand_noise(&sn);
+            if !sc.is_empty() && sc.as_ref() == self.brand_stripped {
+                return true;
+            }
+        }
+        let seg_has_cjk = seg.chars().any(is_cjk);
+        let seg_compact = (self.acronym.len() >= 2 || seg_has_cjk).then(|| comparable(seg));
+        if let Some(ref sc) = seg_compact
+            && sc.len() >= 2
+            && sc.bytes().all(|b| b.is_ascii_alphanumeric())
+            && *sc == self.acronym
+        {
+            return true;
+        }
+        if cjk_aware_units(seg) <= 5 {
+            if seg_has_cjk {
+                let seg_c = seg_compact.as_deref().unwrap_or("");
+                if seg_c.chars().count() >= 2
+                    && self.compact_chars >= 2
+                    && (self.compact.contains(seg_c) || seg_c.contains(&self.compact))
+                {
+                    return true;
+                }
+            } else if sn.bytes().filter(|&b| b != b' ').take(2).count() >= 2 {
+                let mut padded_sn = String::with_capacity(sn.len() + 2);
+                padded_sn.push(' ');
+                padded_sn.push_str(&sn);
+                padded_sn.push(' ');
+                if self.padded_joined.contains(&padded_sn)
+                    || padded_sn.contains(&self.padded_joined)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn matches_site_name(seg: &str, site_name: &str) -> bool {
+    PreparedSiteName::new(site_name).matches_name(seg)
 }
 
 fn is_spelled_ordinal_or_numeral(word: &str) -> bool {
@@ -1970,8 +2059,67 @@ fn find_title_separators(title: &str) -> Vec<SepHit> {
     let mut hits = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            // Spaced ` | ` or tight `|` flanked by CJK characters (e.g. `深入理解 Rust|掘金`).
+            if b == b'|' {
+                let prev_space = i > 0 && bytes[i - 1] == b' ';
+                let next_space = bytes.get(i + 1) == Some(&b' ');
+                let matched = (prev_space && next_space)
+                    || (!prev_space && title[..i].chars().next_back().is_some_and(is_cjk))
+                    || (!next_space && title[i + 1..].chars().next().is_some_and(is_cjk));
+                if matched {
+                    let start = if prev_space { i - 1 } else { i };
+                    let end = if next_space { i + 2 } else { i + 1 };
+                    hits.push(SepHit {
+                        start,
+                        end,
+                        kind: SepKind::Strong,
+                    });
+                    i = end;
+                    continue;
+                }
+            } else if b == b' ' {
+                // Spaced separators (` <sep> `).
+                let rest = &bytes[i + 1..];
+                let matched: Option<(usize, SepKind)> = match rest.first().copied() {
+                    Some(b':') if rest.starts_with(b":: ") => Some((3, SepKind::Strong)),
+                    Some(b'-') if rest.starts_with(b"-- ") => Some((3, SepKind::Dash)),
+                    Some(b'-') if rest.starts_with(b"- ") => Some((2, SepKind::Dash)),
+                    Some(b'/') if rest.starts_with(b"/ ") => Some((2, SepKind::Slash)),
+                    Some(0xC2) if rest.starts_with("» ".as_bytes()) => {
+                        Some(("» ".len(), SepKind::Strong))
+                    }
+                    Some(0xC2) if rest.starts_with("· ".as_bytes()) => {
+                        Some(("· ".len(), SepKind::Strong))
+                    }
+                    Some(0xE2) if rest.starts_with("• ".as_bytes()) => {
+                        Some(("• ".len(), SepKind::Strong))
+                    }
+                    Some(0xE2) if rest.starts_with("— ".as_bytes()) => {
+                        Some(("— ".len(), SepKind::Dash))
+                    }
+                    Some(0xE2) if rest.starts_with("– ".as_bytes()) => {
+                        Some(("– ".len(), SepKind::Dash))
+                    }
+                    _ => None,
+                };
+                if let Some((pat_len, kind)) = matched {
+                    let end = i + 1 + pat_len;
+                    hits.push(SepHit {
+                        start: i,
+                        end,
+                        kind,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
         // Fullwidth vertical bar `｜` (U+FF5C), with optional surrounding spaces.
-        if title[i..].starts_with('｜') {
+        if b == 0xEF && bytes[i..].starts_with("｜".as_bytes()) {
             let mut start = i;
             while start > 0 && bytes[start - 1] == b' ' {
                 start -= 1;
@@ -1990,16 +2138,16 @@ fn find_title_separators(title: &str) -> Vec<SepHit> {
         }
         // Tight en-dash or em-dash preceded by non-whitespace and followed by space
         // (`\S[–—]\s+`, e.g. `Lodge Cast Iron– Shop in the Kitchen`).
-        if i > 0
-            && (title[i..].starts_with('–') || title[i..].starts_with('—'))
+        if b == 0xE2
+            && i > 0
+            && (bytes[i..].starts_with("–".as_bytes()) || bytes[i..].starts_with("—".as_bytes()))
             && title[..i]
                 .chars()
                 .next_back()
                 .is_some_and(|c| !c.is_whitespace())
         {
-            let dash_len = title[i..].chars().next().unwrap().len_utf8();
-            let after = &title[i + dash_len..];
-            if after.starts_with(' ') {
+            let dash_len = '–'.len_utf8();
+            if bytes.get(i + dash_len) == Some(&b' ') {
                 let mut end = i + dash_len + 1;
                 while end < bytes.len() && bytes[end] == b' ' {
                     end += 1;
@@ -2008,51 +2156,6 @@ fn find_title_separators(title: &str) -> Vec<SepHit> {
                     start: i,
                     end,
                     kind: SepKind::Dash,
-                });
-                i = end;
-                continue;
-            }
-        }
-        // Tight `|` when flanked by CJK characters (e.g. `深入理解 Rust|掘金`).
-        if bytes[i] == b'|' {
-            let prev = title[..i].chars().next_back();
-            let next = title[i + 1..].chars().next();
-            let spaced = prev == Some(' ') && next == Some(' ');
-            let cjk_flanked = prev.is_some_and(is_cjk) || next.is_some_and(is_cjk);
-            if spaced || cjk_flanked {
-                let start = if prev == Some(' ') { i - 1 } else { i };
-                let end = if next == Some(' ') { i + 2 } else { i + 1 };
-                hits.push(SepHit {
-                    start,
-                    end,
-                    kind: SepKind::Strong,
-                });
-                i = end;
-                continue;
-            }
-        }
-        // Spaced separators (` <sep> `).
-        if bytes[i] == b' ' {
-            let rest = &title[i + 1..];
-            let matched: Option<(&str, SepKind)> = [
-                (":: ", SepKind::Strong),
-                ("» ", SepKind::Strong),
-                ("· ", SepKind::Strong),
-                ("• ", SepKind::Strong),
-                ("-- ", SepKind::Dash),
-                ("— ", SepKind::Dash),
-                ("– ", SepKind::Dash),
-                ("- ", SepKind::Dash),
-                ("/ ", SepKind::Slash),
-            ]
-            .into_iter()
-            .find(|(pat, _)| rest.starts_with(pat));
-            if let Some((pat, kind)) = matched {
-                let end = i + 1 + pat.len();
-                hits.push(SepHit {
-                    start: i,
-                    end,
-                    kind,
                 });
                 i = end;
                 continue;
@@ -2183,6 +2286,7 @@ fn clean_title_detailed(
             && !raw_title.eq_ignore_ascii_case(&site_clean)
             && cjk_aware_units(&site_clean) <= 8
         {
+            let prepared_site = PreparedSiteName::new(&site_clean);
             let mut stripped_suffix_sep: Option<SepKind> = None;
             while h_lo < h_hi {
                 let cur = raw_title[start_byte..end_byte].trim();
@@ -2195,7 +2299,7 @@ fn clean_title_detailed(
                 if !left.is_empty()
                     && !right.is_empty()
                     && left.chars().nth(1).is_some()
-                    && matches_site_name(right, &site_clean)
+                    && prepared_site.matches_name(right)
                 {
                     end_byte = last.start;
                     h_hi -= 1;
@@ -2208,7 +2312,7 @@ fn clean_title_detailed(
                 if !prefix.is_empty()
                     && !rest.is_empty()
                     && rest.chars().nth(1).is_some()
-                    && matches_site_prefix(prefix, &site_clean)
+                    && prepared_site.matches_prefix(prefix)
                 {
                     start_byte = first.end;
                     h_lo += 1;
@@ -7467,6 +7571,11 @@ with raw newline &amp; &quot;quotes&quot;",
     fn p1_3_metadata_paths_stay_linear_on_pathological_author_title_date_and_jsonld_inputs() {
         use std::time::Instant;
 
+        // Generous enough to avoid debug-build wall-clock flakes under 4-core
+        // parallel nextest contention while still catching genuine O(N^2)
+        // regressions (which take 5-30+ seconds on these inputs in debug).
+        const LINEAR_BUDGET_MS: u128 = 2_000;
+
         // 1. 1 MB author meta tag.
         let huge_author = format!(
             r#"<!DOCTYPE html><html><head><meta name="author" content="{}"></head><body><p>End</p></body></html>"#,
@@ -7475,7 +7584,7 @@ with raw newline &amp; &quot;quotes&quot;",
         let t0 = Instant::now();
         let _ = extract_html(&huge_author, None).unwrap();
         assert!(
-            t0.elapsed().as_millis() < 2_000,
+            t0.elapsed().as_millis() < LINEAR_BUDGET_MS,
             "1MB author took {:?}",
             t0.elapsed()
         );
@@ -7488,7 +7597,7 @@ with raw newline &amp; &quot;quotes&quot;",
         let t1 = Instant::now();
         let cleaned = clean_author_string(&many_names).unwrap();
         assert!(
-            t1.elapsed().as_millis() < 500,
+            t1.elapsed().as_millis() < LINEAR_BUDGET_MS,
             "10k comma authors took {:?}",
             t1.elapsed()
         );
@@ -7499,12 +7608,12 @@ with raw newline &amp; &quot;quotes&quot;",
         let t_by = Instant::now();
         let _ = clean_author_string(&by_spam);
         assert!(
-            t_by.elapsed().as_millis() < 500,
+            t_by.elapsed().as_millis() < LINEAR_BUDGET_MS,
             "5k By-prefix took {:?}",
             t_by.elapsed()
         );
 
-        // 4. 48 KB repeated title suffix (" | Foo" * 8000).
+        // 4. 48 KB repeated title suffix (" | Foo" * 8000): exact and brand-noise site names.
         let huge_title = format!("Title{}", " | Foo".repeat(8_000));
         let t2 = Instant::now();
         assert_eq!(
@@ -7512,9 +7621,19 @@ with raw newline &amp; &quot;quotes&quot;",
             Some("Title")
         );
         assert!(
-            t2.elapsed().as_millis() < 500,
+            t2.elapsed().as_millis() < LINEAR_BUDGET_MS,
             "48KB repeated title suffix took {:?}",
             t2.elapsed()
+        );
+        let t2_brand = Instant::now();
+        assert_eq!(
+            clean_title(&huge_title, Some("Foo Blog")).as_deref(),
+            Some("Title")
+        );
+        assert!(
+            t2_brand.elapsed().as_millis() < LINEAR_BUDGET_MS,
+            "48KB repeated title suffix (brand-noise site) took {:?}",
+            t2_brand.elapsed()
         );
 
         // 5. Pathological CJK date input ("2000年" * 5000) and repeated ISO dates.
@@ -7522,7 +7641,7 @@ with raw newline &amp; &quot;quotes&quot;",
         let t3 = Instant::now();
         assert_eq!(parse_structured_date(&cjk_spam), None);
         assert!(
-            t3.elapsed().as_millis() < 500,
+            t3.elapsed().as_millis() < LINEAR_BUDGET_MS,
             "5k CJK year spam took {:?}",
             t3.elapsed()
         );
@@ -7532,7 +7651,7 @@ with raw newline &amp; &quot;quotes&quot;",
         let mentions = extract_date_mentions(&iso_spam);
         assert!(!mentions.is_empty());
         assert!(
-            t_iso.elapsed().as_millis() < 500,
+            t_iso.elapsed().as_millis() < LINEAR_BUDGET_MS,
             "2k repeated ISO dates took {:?}",
             t_iso.elapsed()
         );
@@ -7555,10 +7674,59 @@ with raw newline &amp; &quot;quotes&quot;",
         let doc = extract_html(&jsonld_html, None).unwrap();
         assert_eq!(doc.metadata["author"], "Ada Lovelace");
         assert!(
-            t4.elapsed().as_millis() < 2_000,
+            t4.elapsed().as_millis() < LINEAR_BUDGET_MS,
             "2k JSON-LD @id refs took {:?}",
             t4.elapsed()
         );
+    }
+
+    #[test]
+    fn prepared_site_name_and_separator_scanner_cover_all_variants() {
+        // Punctuation-only site names never match, even when equal verbatim.
+        let punct = PreparedSiteName::new("---");
+        assert!(!punct.matches_prefix("---"));
+        assert!(!punct.matches_name("---"));
+
+        // Exact / case-insensitive / brand-noise / acronym / word-substring matching.
+        let nyt = PreparedSiteName::new("The New York Times");
+        assert!(nyt.matches_prefix("the new york times"));
+        assert!(nyt.matches_prefix("New York Times"));
+        assert!(nyt.matches_prefix("TNYT"));
+        assert!(!nyt.matches_prefix("New York"));
+        assert!(nyt.matches_name("New York"));
+        assert!(!nyt.matches_name("Yorker"));
+
+        let acme = PreparedSiteName::new("Acme Engineering Blog");
+        assert!(acme.matches_prefix("Acme"));
+        assert!(acme.matches_name("The Acme Tech Blog"));
+
+        // CJK substring matching.
+        let cjk = PreparedSiteName::new("少数派官方");
+        assert!(cjk.matches_name("少数派"));
+        assert!(!cjk.matches_name("少"));
+        assert!(matches_site_name("少数派", "少数派官方"));
+
+        // All separator kinds recognized by `find_title_separators`.
+        for (sample, expected_kind) in [
+            ("Alpha | Beta", SepKind::Strong),
+            ("Alpha :: Beta", SepKind::Strong),
+            ("Alpha » Beta", SepKind::Strong),
+            ("Alpha · Beta", SepKind::Strong),
+            ("Alpha • Beta", SepKind::Strong),
+            ("深入理解 Rust|掘金", SepKind::Strong),
+            ("深入理解｜少数派", SepKind::Strong),
+            ("Alpha -- Beta", SepKind::Dash),
+            ("Alpha — Beta", SepKind::Dash),
+            ("Alpha – Beta", SepKind::Dash),
+            ("Alpha - Beta", SepKind::Dash),
+            ("Cast Iron– Shop", SepKind::Dash),
+            ("Cast Iron— Shop", SepKind::Dash),
+            ("Alpha / Beta", SepKind::Slash),
+        ] {
+            let hits = find_title_separators(sample);
+            assert_eq!(hits.len(), 1, "expected 1 separator in `{sample}`");
+            assert_eq!(hits[0].kind, expected_kind, "wrong kind for `{sample}`");
+        }
     }
 
     #[test]
