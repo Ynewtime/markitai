@@ -179,7 +179,9 @@ test("Compare locates headings and tables in reading order on the pages' text li
   assert.equal(norm("Ｌａｎｇｕａｇｅ  Comparison!"), "languagecomparison");
 });
 
-test("code is highlighted by language family without reparsing it as HTML", () => {
+const timedTest = test as unknown as (name: string, options: { timeout: number }, body: () => void) => Promise<void>;
+
+timedTest("code is highlighted by language family without reparsing it as HTML", { timeout: 30_000 }, () => {
   const code = (className: string, text: string) => ({ className, textContent: text }) as unknown as Element;
   assert.equal(family(code("language-ts", "let a = 1")), "clike");
   assert.equal(family(code("language-plaintext", "x")), null);
@@ -235,12 +237,18 @@ test("code is highlighted by language family without reparsing it as HTML", () =
   assert.equal(warm2N.bRuns.map(([, text]) => text).join(""), brackets2N);
   assert.equal(warm2N.uRuns.map(([, text]) => text).join(""), unclosed2N);
   // Calibrate a shared batch iteration count so the smaller N workload clears
-  // OS CPU-clock granularity (~15.625ms ticks on Windows) without denominator clipping.
-  const targetBatchMs = isWindows ? 65 : 25;
+  // OS CPU-clock granularity (~15.625ms ticks on Windows) without denominator clipping
+  // or 2x overshoot past the 4-tick (~62.5ms) boundary.
+  const targetBatchMs = isWindows ? 60 : 25;
   const denominatorFloorMs = isWindows ? 20 : 1;
   let batchIters = 1;
-  while (batchIters < 64 && runAdversarialBatch(bracketsN, unclosedN, batchIters).elapsed < targetBatchMs) {
-    batchIters *= 2;
+  while (batchIters < 64) {
+    const elapsed = runAdversarialBatch(bracketsN, unclosedN, batchIters).elapsed;
+    if (elapsed >= targetBatchMs) break;
+    const next = elapsed <= 0
+      ? batchIters * 4
+      : Math.ceil(batchIters * ((targetBatchMs * 1.15) / elapsed));
+    batchIters = Math.min(64, Math.max(batchIters + 1, next));
   }
   // Collect 7 interleaved ABBA pairs measured with process.cpuUsage() so wall-clock
   // scheduling jitter cannot skew ratios while O(N^2) backtracking (~4x) fails reliably.
