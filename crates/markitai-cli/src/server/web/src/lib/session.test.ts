@@ -195,10 +195,11 @@ test("snapshot and SSE item options keep per-item selections but never saved con
   assert.deepEqual(rows.map((item) => item.options?.backend), ["cloudflare", "native"]);
 });
 
-test("fetch_strategy and fetch_chain thread cleanly through seedItem, mergeItem, reconcile, and requeued", () => {
+test("fetch_strategy, fetch_chain, and fetch_attempts thread cleanly through seedItem, mergeItem, reconcile, and requeued", () => {
   const initial = seedItem("job", { itemId: "u1", name: "https://example.com/a", kind: "url", sizeBytes: null });
   assert.equal(initial.fetchStrategy, null);
   assert.deepEqual(initial.fetchChain, []);
+  assert.deepEqual(initial.fetchAttempts, []);
 
   const done = mergeItem(
     initial,
@@ -207,11 +208,20 @@ test("fetch_strategy and fetch_chain thread cleanly through seedItem, mergeItem,
       name: "https://example.com/a",
       fetch_strategy: "playwright",
       fetch_chain: ["static", "  playwright  ", ""],
+      fetch_attempts: [
+        { strategy: " static ", outcome: "failed", reason: "  Page requires JavaScript rendering (empty shell)  " },
+        { strategy: "playwright", outcome: "ok", reason: "ignored on ok" },
+        { strategy: "   ", outcome: "failed", reason: "dropped" },
+      ],
     }),
     1000,
   );
   assert.equal(done.fetchStrategy, "playwright");
   assert.deepEqual(done.fetchChain, ["static", "playwright"]);
+  assert.deepEqual(done.fetchAttempts, [
+    { strategy: "static", outcome: "failed", reason: "Page requires JavaScript rendering (empty shell)" },
+    { strategy: "playwright", outcome: "ok", reason: null },
+  ]);
 
   const failed = mergeItem(
     initial,
@@ -223,22 +233,45 @@ test("fetch_strategy and fetch_chain thread cleanly through seedItem, mergeItem,
       error: "HTTP 403",
       fetch_strategy: null,
       fetch_chain: ["static", "playwright"],
+      fetch_attempts: [
+        { strategy: "static", outcome: "failed", reason: "HTTP 403 Forbidden" },
+        { strategy: "playwright", outcome: "failed", reason: "Timed out" },
+      ],
     }),
     1500,
   );
   assert.equal(failed.fetchStrategy, null);
   assert.deepEqual(failed.fetchChain, ["static", "playwright"]);
+  assert.deepEqual(failed.fetchAttempts, [
+    { strategy: "static", outcome: "failed", reason: "HTTP 403 Forbidden" },
+    { strategy: "playwright", outcome: "failed", reason: "Timed out" },
+  ]);
 
   const queued = requeued(done, "retry");
   assert.equal(queued.fetchStrategy, null);
   assert.deepEqual(queued.fetchChain, []);
+  assert.deepEqual(queued.fetchAttempts, []);
 
   const reconciled = reconcile(
     [done],
     "job",
-    [payload("u1", { kind: "url", name: "https://example.com/a", fetch_strategy: "builtin_browser", fetch_chain: ["static", "playwright", "builtin_browser"] })],
+    [
+      payload("u1", {
+        kind: "url",
+        name: "https://example.com/a",
+        fetch_strategy: "builtin_browser",
+        fetch_chain: ["static", "playwright", "builtin_browser"],
+        fetch_attempts: [
+          { strategy: "static", outcome: "failed", reason: "HTTP 403 Forbidden" },
+          { strategy: "playwright", outcome: "failed", reason: "Cloudflare bot check" },
+          { strategy: "builtin_browser", outcome: "ok", reason: null },
+        ],
+      }),
+    ],
     2000,
   );
   assert.equal(reconciled[0]?.fetchStrategy, "builtin_browser");
   assert.deepEqual(reconciled[0]?.fetchChain, ["static", "playwright", "builtin_browser"]);
+  assert.equal(reconciled[0]?.fetchAttempts?.length, 3);
+  assert.equal(reconciled[0]?.fetchAttempts?.[1]?.reason, "Cloudflare bot check");
 });

@@ -720,7 +720,7 @@ impl PythonPlan {
         result.map_err(|error| ConversionFailure {
             error,
             usage,
-            fetch_chain: Vec::new(),
+            fetch_attempts: Vec::new(),
         })
     }
 }

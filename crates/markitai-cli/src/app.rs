@@ -2200,11 +2200,11 @@ fn complete_item(
             match document_output::write_beside(&output, directory, cfg) {
                 Ok(_) => Ok(output),
                 Err(error) => {
-                    let fetch_chain = output.fetch_chain().to_vec();
+                    let fetch_attempts = output.fetch_attempts().to_vec();
                     Err(markitai_core::ConversionFailure {
                         error: markitai_core::Error::Conversion(error),
                         usage: output.usage,
-                        fetch_chain,
+                        fetch_attempts,
                     })
                 }
             }
@@ -2299,6 +2299,7 @@ fn recorded(
         fetch_cache_hit: false,
         fetch_strategy: None,
         fetch_chain: Vec::new(),
+        fetch_attempts: Vec::new(),
         page_sources: Vec::new(),
     };
     match &result {
@@ -2336,6 +2337,7 @@ fn recorded(
             if record.kind == ItemKind::Url {
                 record.fetch_strategy = output.fetch_strategy().map(str::to_owned);
                 record.fetch_chain = output.fetch_chain().to_vec();
+                record.fetch_attempts = output.fetch_attempts().to_vec();
             }
         }
         Err(failure) => {
@@ -2347,7 +2349,8 @@ fn recorded(
                 failure.usage.clone(),
             );
             if record.kind == ItemKind::Url {
-                record.fetch_chain = failure.fetch_chain.clone();
+                record.fetch_chain = failure.fetch_chain();
+                record.fetch_attempts = failure.fetch_attempts.clone();
             }
         }
     }
@@ -3944,6 +3947,7 @@ mod tests {
             fetch_cache_hit: false,
             fetch_strategy: None,
             fetch_chain: Vec::new(),
+            fetch_attempts: Vec::new(),
             page_sources: Vec::new(),
         };
         let records = [

@@ -73,7 +73,10 @@ test("Details: ItemInspector, JobInspector and Overview share the Plan C structu
   const itemBody = inspector.slice(inspector.indexOf("export function ItemInspector"), inspector.indexOf("export function fmtWhen"));
   assert.ok(itemBody.includes('class="insp-kpis"'), "ItemInspector renders the 4-cell KPI strip");
   assert.ok(itemBody.includes('class="insp-card"'), "ItemInspector renders the structured property card");
+  assert.ok(!itemBody.includes("t.factOutput") && !itemBody.includes("t.factAlso"), "ItemInspector omits redundant Output and Also saved rows");
   assert.ok(itemBody.includes("t.factStrategy") && itemBody.includes("<HelpTooltip"), "ItemInspector renders strategy row with fallback-chain HelpTooltip");
+  assert.ok(itemBody.indexOf("t.factFinished") < itemBody.indexOf("t.factStrategy"), "Strategy row appears after Finished as the last row in .insp-rows");
+  assert.ok(itemBody.includes('class="strategy-tip-steps"') && !itemBody.includes("strategy-tip-note"), "Strategy tooltip renders vertical stepped timeline without verbose filler note");
   assert.ok(itemBody.includes('class="insp-card-req"') && itemBody.includes("<RequestStrip"), "ItemInspector embeds the request disclosure in the property card");
   assert.ok(itemBody.includes('class="insp-diag is-warn"'), "ItemInspector wraps notices in a warning diagnostic panel");
   assert.ok(itemBody.includes("t.failureReasonHeading") && itemBody.includes("insp-diag is-error"), "ItemInspector renders failures in an error diagnostic panel");

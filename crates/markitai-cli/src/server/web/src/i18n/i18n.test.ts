@@ -7,6 +7,7 @@ import { ja as jaMessages } from "./errors-ja.ts";
 import { zh as zhMessages } from "./errors-zh.ts";
 import { ja } from "./ja.ts";
 import { detectLocale } from "./locale.ts";
+import { formatAttemptReason } from "../lib/fetch-strategy.ts";
 import { zh } from "./zh.ts";
 
 // The browser loads these packs on demand; the tests register them directly.
@@ -611,13 +612,31 @@ test("conversion strategy and built-in browser auto-fallback copy is localized i
   assert.equal(en.factStrategy, "Strategy");
   assert.equal(zh.factStrategy, "转换策略");
   assert.equal(ja.factStrategy, "変換方式");
+  assert.equal(en.strategyChainHeading, "Fetch strategy");
+  assert.equal(zh.strategyChainHeading, "转换策略");
+  assert.equal(zh.strategyChainFailedHeading, "已尝试策略");
+  assert.equal(en.strategyChainFailedHeading, "Attempted strategies");
   assert.equal(en.configRelayAutoFallbackTitle, "Built-in browser auto-fallback");
   assert.equal(zh.configRelayAutoFallbackTitle, "内置浏览器自动回退");
   assert.equal(ja.configRelayAutoFallbackTitle, "内蔵ブラウザーへの自動フォールバック");
   for (const dict of [en, zh, ja]) {
-    assert.ok(!/[–—]/.test(dict.strategyChainDirectNote("Static")));
-    assert.ok(!/[–—]/.test(dict.strategyChainFallbackNote("Playwright", 1)));
-    assert.ok(!/[–—]/.test(dict.strategyChainFailedNote(2)));
-    assert.ok(!/[–—]/.test(dict.strategyChainNotRecorded("Static")));
+    assert.ok(!/[–—]/.test(dict.strategyChainHeading));
+    assert.ok(!/[–—]/.test(dict.strategyChainFallbackHeading));
+    assert.ok(!/[–—]/.test(dict.strategyChainFailedHeading));
+  }
+  for (const locale of ["en", "zh", "ja"] as const) {
+    for (const sample of [
+      "Page requires JavaScript rendering (empty shell)",
+      "HTTP 403 Forbidden: Cloudflare bot check",
+      "HTTP 401 Unauthorized",
+      "HTTP 429 Too Many Requests",
+      "HTTP 502 Bad Gateway",
+      "Browser navigation timed out",
+      "connection refused",
+      "No local browser was found",
+    ]) {
+      const label = formatAttemptReason(locale, sample);
+      assert.ok(label && label.length > 0 && !/[–—]/.test(label), `${locale}: ${sample} -> ${label}`);
+    }
   }
 });

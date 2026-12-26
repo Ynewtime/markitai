@@ -43,6 +43,7 @@ fn stub(markdown: &str) -> FetchOutcome {
         view: None,
         authenticated: false,
         strategy_chain: Vec::new(),
+        strategy_attempts: Vec::new(),
     }
 }
 

@@ -1318,7 +1318,7 @@ mod recovery_tests {
         )
         .unwrap();
 
-        // 2. Round-trip persist + load with fetch_strategy and fetch_chain (and file item omission).
+        // 2. Round-trip persist + load with fetch_strategy, fetch_chain, and fetch_attempts (and file item omission).
         let current_id = "222222222222";
         let current_dir = root.join(current_id);
         create_private_dir(&current_dir).unwrap();
@@ -1330,6 +1330,17 @@ mod recovery_tests {
             "static".into(),
             "playwright".into(),
             "builtin_browser".into(),
+        ];
+        url_item.fetch_attempts = vec![
+            markitai_core::FetchAttempt::failed(
+                "static",
+                Some("HTTP 403: the site refused access".into()),
+            ),
+            markitai_core::FetchAttempt::failed(
+                "playwright",
+                Some("Browser navigation timed out".into()),
+            ),
+            markitai_core::FetchAttempt::ok("builtin_browser"),
         ];
         let mut file_item = Item::new(2, "notes.txt".into(), "file", None);
         file_item.status = "done".into();
@@ -1358,10 +1369,30 @@ mod recovery_tests {
             persisted["items"][0]["fetch_chain"],
             json!(["static", "playwright", "builtin_browser"])
         );
+        assert_eq!(
+            persisted["items"][0]["fetch_attempts"],
+            json!([
+                {
+                    "strategy": "static",
+                    "outcome": "failed",
+                    "reason": "HTTP 403: the site refused access"
+                },
+                {
+                    "strategy": "playwright",
+                    "outcome": "failed",
+                    "reason": "Browser navigation timed out"
+                },
+                {
+                    "strategy": "builtin_browser",
+                    "outcome": "ok"
+                }
+            ])
+        );
         assert!(persisted["items"][1].get("fetch_strategy").is_none());
         assert!(persisted["items"][1].get("fetch_chain").is_none());
+        assert!(persisted["items"][1].get("fetch_attempts").is_none());
 
-        // 3. Malformed optional fetch_strategy / fetch_chain in meta.json are dropped safely.
+        // 3. Malformed optional fetch_strategy / fetch_chain / fetch_attempts in meta.json are dropped safely.
         let damaged_fields_id = "333333333333";
         let damaged_dir = root.join(damaged_fields_id);
         create_private_dir(&damaged_dir).unwrap();
@@ -1369,6 +1400,14 @@ mod recovery_tests {
         malformed_meta["job_id"] = json!(damaged_fields_id);
         malformed_meta["items"][0]["fetch_strategy"] = json!(123);
         malformed_meta["items"][0]["fetch_chain"] = json!(["static", 42, "", "playwright"]);
+        malformed_meta["items"][0]["fetch_attempts"] = json!([
+            "not-an-object",
+            {"strategy": "", "outcome": "failed", "reason": "bad"},
+            {"strategy": "static", "outcome": "unknown", "reason": "bad"},
+            {"strategy": "static", "outcome": "failed", "reason": "HTTP 403: blocked"},
+            {"strategy": "playwright", "outcome": "failed", "reason": "line1\nline2"},
+            {"strategy": "builtin_browser", "outcome": "ok", "reason": "should be stripped"}
+        ]);
         fs::write(
             damaged_dir.join("meta.json"),
             serde_json::to_vec_pretty(&malformed_meta).unwrap(),
@@ -1382,6 +1421,7 @@ mod recovery_tests {
         let legacy = registry[legacy_id].data.lock().unwrap();
         assert_eq!(legacy.items[0].fetch_strategy, None);
         assert!(legacy.items[0].fetch_chain.is_empty());
+        assert!(legacy.items[0].fetch_attempts.is_empty());
 
         let current = registry[current_id].data.lock().unwrap();
         assert_eq!(
@@ -1392,11 +1432,34 @@ mod recovery_tests {
             current.items[0].fetch_chain,
             ["static", "playwright", "builtin_browser"]
         );
+        assert_eq!(
+            current.items[0].fetch_attempts,
+            [
+                markitai_core::FetchAttempt::failed(
+                    "static",
+                    Some("HTTP 403: the site refused access".into()),
+                ),
+                markitai_core::FetchAttempt::failed(
+                    "playwright",
+                    Some("Browser navigation timed out".into()),
+                ),
+                markitai_core::FetchAttempt::ok("builtin_browser"),
+            ]
+        );
         assert_eq!(current.items[1].fetch_strategy, None);
         assert!(current.items[1].fetch_chain.is_empty());
+        assert!(current.items[1].fetch_attempts.is_empty());
 
         let sanitized = registry[damaged_fields_id].data.lock().unwrap();
         assert_eq!(sanitized.items[0].fetch_strategy, None);
         assert_eq!(sanitized.items[0].fetch_chain, ["static", "playwright"]);
+        assert_eq!(
+            sanitized.items[0].fetch_attempts,
+            [
+                markitai_core::FetchAttempt::failed("static", Some("HTTP 403: blocked".into())),
+                markitai_core::FetchAttempt::failed("playwright", None),
+                markitai_core::FetchAttempt::ok("builtin_browser"),
+            ]
+        );
     }
 }

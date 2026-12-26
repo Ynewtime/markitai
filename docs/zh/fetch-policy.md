@@ -43,7 +43,7 @@ flowchart TD
 
 仅限本地的 URL 指私有地址、带凭据，或匹配 `local_only_patterns`、`NO_PROXY` 的 URL（[见下文](#remote-readers-and-local-only-urls)），它也优先于自定义顺序。
 
-每次转换 URL 时，markitai 都会按顺序记录实际尝试过的策略链（`fetch_chain`）以及最终胜出的策略（`fetch_strategy`：`static`、`playwright`、`attach`、`vxtwitter`、`defuddle`、`jina`、`cloudflare`，以及桌面端内置浏览器捕获重试的 `builtin_browser`）。这两项可选字段会写入 `markitai serve` 的 URL 条目与 CLI `--record-history` 历史归档（本地文件省略）；在工作台任务**详情**页中，默认展示最终策略，悬停、聚焦或轻点即可查看完整 `→` 回退链（含失败 URL 的已尝试策略链）。
+每次转换 URL 时，markitai 都会按顺序记录实际尝试过的策略链（`fetch_chain`）、逐步结果与精简失败原因（`fetch_attempts`：`{ strategy, outcome, reason? }`），以及最终胜出的策略（`fetch_strategy`：`static`、`playwright`、`attach`、`vxtwitter`、`defuddle`、`jina`、`cloudflare`，以及桌面端内置浏览器捕获重试的 `builtin_browser`）。这些可选字段会写入 `markitai serve` 的 URL 条目与 CLI `--record-history` 历史归档（本地文件省略）；在工作台任务**详情**页中，默认展示最终策略，悬停、聚焦或轻点即可查看带逐步失败原因的纵向回退时间线（含失败 URL 的已尝试步骤）。
 
 ### 默认顺序
 

@@ -1708,83 +1708,85 @@ export function ConfigSettings({
                             </div>
                           )}
                         </div>
-                        {browser.live_browsers && browser.live_browsers.length > 0 ? (
-                          <div class="config-browser-attach-status">
-                            <div class="config-browser-status is-ready">
-                              <Icon name="Check" size={15} />
-                              <span>
-                                {t.configBrowserAttachDetected(
-                                  browser.live_browsers.map((b) => `${b.name} (:${b.port})`).join(", "),
-                                )}
-                              </span>
-                            </div>
-                            <div class="config-browser-attach-actions">
-                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
-                                {t.configBrowserAttachRefresh}
-                              </button>
-                            </div>
-                          </div>
-                        ) : browser.attach_permission_blocked && browser.attach_permission_blocked.length > 0 && configuredAttach !== "off" ? (
-                          <div class="config-browser-auth is-warn">
-                            <div class="config-browser-auth-copy">
-                              <p class="config-browser-auth-title">
-                                <Icon name="Warning" size={14} />
-                                {browser.platform === "macos"
-                                  ? browser.attach_port_open
-                                    ? t.configBrowserAttachPermPortTitle
-                                    : t.configBrowserAttachPermTitle
-                                  : browser.attach_port_open
-                                    ? t.configBrowserAttachPermFsPortTitle
-                                    : t.configBrowserAttachPermFsTitle}
-                              </p>
-                              <p class="config-browser-auth-desc">
-                                {browser.platform === "macos"
-                                  ? browser.attach_port_open
-                                    ? t.configBrowserAttachPermPortDesc(
-                                        browser.attach_permission_blocked.join(" / "),
-                                        browser.app_management_host,
-                                      )
-                                    : t.configBrowserAttachPermDesc(
-                                        browser.attach_permission_blocked.join(" / "),
-                                        browser.app_management_host,
-                                      )
-                                  : t.configBrowserAttachPermFsDesc(browser.attach_permission_blocked.join(" / "))}
-                              </p>
-                            </div>
-                            <div class="config-browser-auth-actions">
-                              <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
-                                {t.configBrowserAttachCopyUrl}
-                              </button>
-                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
-                                {t.configBrowserAttachRefresh}
-                              </button>
-                              {browser.platform === "macos" && browser.can_open_full_disk_access && (
-                                <button
-                                  type="button"
-                                  class="btn btn-sm"
-                                  disabled={openingDiskAuth}
-                                  onClick={() => void handleOpenFullDiskAccess()}
-                                >
-                                  {t.configBrowserAttachPermBtn}
+                        {(configuredAttach === "fallback" || configuredAttach === "always") && (
+                          browser.live_browsers && browser.live_browsers.length > 0 ? (
+                            <div class="config-browser-attach-status">
+                              <div class="config-browser-status is-ready">
+                                <Icon name="Check" size={15} />
+                                <span>
+                                  {t.configBrowserAttachDetected(
+                                    browser.live_browsers.map((b) => `${b.name} (:${b.port})`).join(", "),
+                                  )}
+                                </span>
+                              </div>
+                              <div class="config-browser-attach-actions">
+                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                                  {t.configBrowserAttachRefresh}
                                 </button>
-                              )}
+                              </div>
                             </div>
-                          </div>
-                        ) : (
-                          <div class="config-browser-attach-status">
-                            <div class="config-browser-status">
-                              <Icon name="Info" size={15} />
-                              <span>{t.configBrowserAttachNotFound}</span>
+                          ) : browser.attach_permission_blocked && browser.attach_permission_blocked.length > 0 ? (
+                            <div class="config-browser-auth is-warn">
+                              <div class="config-browser-auth-copy">
+                                <p class="config-browser-auth-title">
+                                  <Icon name="Warning" size={14} />
+                                  {browser.platform === "macos"
+                                    ? browser.attach_port_open
+                                      ? t.configBrowserAttachPermPortTitle
+                                      : t.configBrowserAttachPermTitle
+                                    : browser.attach_port_open
+                                      ? t.configBrowserAttachPermFsPortTitle
+                                      : t.configBrowserAttachPermFsTitle}
+                                </p>
+                                <p class="config-browser-auth-desc">
+                                  {browser.platform === "macos"
+                                    ? browser.attach_port_open
+                                      ? t.configBrowserAttachPermPortDesc(
+                                          browser.attach_permission_blocked.join(" / "),
+                                          browser.app_management_host,
+                                        )
+                                      : t.configBrowserAttachPermDesc(
+                                          browser.attach_permission_blocked.join(" / "),
+                                          browser.app_management_host,
+                                        )
+                                    : t.configBrowserAttachPermFsDesc(browser.attach_permission_blocked.join(" / "))}
+                                </p>
+                              </div>
+                              <div class="config-browser-auth-actions">
+                                <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
+                                  {t.configBrowserAttachCopyUrl}
+                                </button>
+                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                                  {t.configBrowserAttachRefresh}
+                                </button>
+                                {browser.platform === "macos" && browser.can_open_full_disk_access && (
+                                  <button
+                                    type="button"
+                                    class="btn btn-sm"
+                                    disabled={openingDiskAuth}
+                                    onClick={() => void handleOpenFullDiskAccess()}
+                                  >
+                                    {t.configBrowserAttachPermBtn}
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                            <div class="config-browser-attach-actions">
-                              <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
-                                {t.configBrowserAttachCopyUrl}
-                              </button>
-                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
-                                {t.configBrowserAttachRefresh}
-                              </button>
+                          ) : (
+                            <div class="config-browser-attach-status">
+                              <div class="config-browser-status">
+                                <Icon name="Info" size={15} />
+                                <span>{t.configBrowserAttachNotFound}</span>
+                              </div>
+                              <div class="config-browser-attach-actions">
+                                <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
+                                  {t.configBrowserAttachCopyUrl}
+                                </button>
+                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                                  {t.configBrowserAttachRefresh}
+                                </button>
+                              </div>
                             </div>
-                          </div>
+                          )
                         )}
                       </div>
                     </>
@@ -1866,9 +1868,7 @@ export function ConfigSettings({
                     </button>
                   </div>
                 </div>
-                {relayDomainRows.length === 0 ? (
-                  <p class="config-relay-empty">{t.configRelaySessionEmpty}</p>
-                ) : (
+                {relayDomainRows.length > 0 &&
                   (() => {
                     const collapsible = relayDomainRows.length > RELAY_LIST_COLLAPSE_THRESHOLD;
                     const visible = !collapsible || relayListOpen;
@@ -1912,8 +1912,7 @@ export function ConfigSettings({
                         )}
                       </div>
                     );
-                  })()
-                )}
+                  })()}
                 </div>
               </>
             )}

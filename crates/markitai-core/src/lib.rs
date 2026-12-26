@@ -72,6 +72,7 @@ pub use fetch::consent::{
     ConsentRequest, RemoteFallback, RemoteNotice, preserve_snapshot_explicit_remote_consent,
     set_remote_fallback, set_snapshot_explicit_remote_consent,
 };
+pub use fetch::summarize_attempt_reason;
 pub use images::is_image_extension;
 pub use llm_runtime::LlmRuntime;
 
@@ -463,7 +464,7 @@ fn convert_scoped(
     capture: Option<&mut page_capture::PageCapture>,
 ) -> DetailedResult<ConversionOutput> {
     let mut scope = None;
-    let mut fetch_chain = Vec::new();
+    let mut fetch_attempts = Vec::new();
     let result = convert_inner(
         source,
         options,
@@ -471,7 +472,7 @@ fn convert_scoped(
         context,
         publication,
         &mut scope,
-        &mut fetch_chain,
+        &mut fetch_attempts,
         None,
         capture,
     );
@@ -481,7 +482,7 @@ fn convert_scoped(
             .as_ref()
             .map(llm::DocumentScope::usage)
             .unwrap_or_default(),
-        fetch_chain,
+        fetch_attempts,
     })
 }
 
@@ -493,7 +494,7 @@ fn convert_inner(
     context: ConvertContext<'_>,
     publication: Option<&dyn output::Publication>,
     document_scope: &mut Option<llm::DocumentScope>,
-    fetch_chain: &mut Vec<String>,
+    fetch_attempts: &mut Vec<FetchAttempt>,
     mut prepared: Option<&mut output::PreparedOutput>,
     capture: Option<&mut page_capture::PageCapture>,
 ) -> Result<ConversionOutput> {
@@ -811,7 +812,7 @@ fn convert_inner(
             context.browser_runtime,
             context.public_only,
             context.remote_services_refused,
-            fetch_chain,
+            fetch_attempts,
         )?;
         fetch_cache_hit = fetched.cache_hit;
         original_attachments = fetched.original_attachments;
@@ -1078,7 +1079,8 @@ fn convert_inner(
     result.fetch_cache_hit = fetch_cache_hit;
     result.fetch_strategy = fetch_strategy;
     if is_url {
-        result.fetch_chain = fetch_chain.clone();
+        result.fetch_chain = fetch_chain_from_attempts(fetch_attempts);
+        result.fetch_attempts = fetch_attempts.clone();
     }
     // `--text-only`: an image's or a PDF's recognised text is all that is
     // written (`output/text_only.rs`), so a PDF's pictures are not analysed.
@@ -1719,7 +1721,7 @@ fn json_output_value(result: ConversionOutput) -> DetailedResult<Value> {
             "Conversion completed but its result could not be encoded as JSON; output files already written are retained".into(),
         ),
         usage: result.usage,
-        fetch_chain: result.fetch_chain,
+        fetch_attempts: result.fetch_attempts,
     })
 }
 

@@ -32,6 +32,8 @@ pub(super) enum Readiness {
 pub(super) struct Attempts<'a> {
     pub static_fetch: &'a mut dyn FnMut() -> Result<FetchOutcome>,
     pub browser_ready: &'a dyn Fn() -> bool,
+    /// Strategy name recorded for `Step::Browser` (`"playwright"` or `"attach"`).
+    pub browser_strategy: &'static str,
     /// Renders with the local browser; the flag says the static page asked
     /// for JavaScript in its own text (a route worth learning).
     pub render: &'a mut dyn FnMut(bool) -> Result<FetchOutcome>,
@@ -41,6 +43,8 @@ pub(super) struct Attempts<'a> {
     /// remote service was turned away and no other failure says it already.
     pub what_works: String,
 }
+
+const JS_SHELL_ATTEMPT_REASON: &str = "Page requires JavaScript rendering (empty shell)";
 
 const NO_BROWSER_FOR_ROUTE: &str = "No local browser (Chrome or Chromium) was found for a strategy order that needs one; install one or set MARKITAI_BROWSER_EXECUTABLE (see 'markitai doctor')";
 pub(super) const NO_BROWSER_FOR_REFUSAL: &str = "no local headless browser was available to retry this page (install one with 'markitai doctor --fix')";
@@ -112,6 +116,7 @@ pub(super) fn run_traced(
     // The local failure to report, and the static text of a shell to keep.
     let mut failure: Option<Error> = None;
     let mut kept: Option<FetchOutcome> = None;
+    let mut shell_trace_len: Option<usize> = None;
     let mut javascript_said = false;
     let mut local_over = false;
     let mut remote_blocked = false;
@@ -125,16 +130,38 @@ pub(super) fn run_traced(
                 if local_over {
                     continue;
                 }
-                trace.push("static");
+                let before = trace.len();
                 match (attempts.static_fetch)() {
-                    Ok(outcome) if is_shell(&outcome) => kept = Some(outcome),
-                    Ok(outcome) => return Ok(outcome),
+                    Ok(outcome) if is_shell(&outcome) => {
+                        if trace.len() == before {
+                            trace.record_failed("static", JS_SHELL_ATTEMPT_REASON);
+                        }
+                        shell_trace_len = Some(trace.len());
+                        kept = Some(outcome);
+                    }
+                    Ok(outcome) => {
+                        if trace.len() == before {
+                            let step = if outcome.cache_hit {
+                                super::outcome_strategy(&outcome).unwrap_or("static")
+                            } else {
+                                "static"
+                            };
+                            trace.record_ok(step);
+                        }
+                        return Ok(outcome);
+                    }
                     Err(error) if browser_quality_failure(&error) => {
+                        if trace.len() == before {
+                            trace.record_error("static", &error);
+                        }
                         javascript_said =
                             matches!(&error, Error::Fetch(reason) if reason == JS_REQUIRED);
                         failure.get_or_insert(error);
                     }
                     Err(error) => {
+                        if trace.len() == before {
+                            trace.record_error("static", &error);
+                        }
                         remote_blocked |= !remote_may_help(&error);
                         failure.get_or_insert(error);
                         local_over = true;
@@ -149,10 +176,21 @@ pub(super) fn run_traced(
                     browser_missing = true;
                     continue;
                 }
-                trace.push("playwright");
+                let before = trace.len();
                 match (attempts.render)(javascript_said) {
-                    Ok(outcome) => return Ok(outcome),
+                    Ok(outcome) => {
+                        if trace.len() == before {
+                            trace.record_ok(
+                                super::outcome_strategy(&outcome)
+                                    .unwrap_or(attempts.browser_strategy),
+                            );
+                        }
+                        return Ok(outcome);
+                    }
                     Err(Error::Fetch(after)) => {
+                        if trace.len() == before {
+                            trace.record_failed(attempts.browser_strategy, &after);
+                        }
                         remote_blocked |= !remote_may_help(&Error::Fetch(after.clone()));
                         if kept.is_none() {
                             // A site's verification page is what the reader
@@ -174,7 +212,12 @@ pub(super) fn run_traced(
                         browser_failed = Some(after);
                     }
                     // Configuration and input errors are not swallowed.
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if trace.len() == before {
+                            trace.record_error(attempts.browser_strategy, &error);
+                        }
+                        return Err(error);
+                    }
                 }
             }
             Step::Remote(service) => {
@@ -190,9 +233,9 @@ pub(super) fn run_traced(
                         continue;
                     }
                 }
-                trace.push(service.name());
                 match (attempts.remote)(service) {
                     Ok(mut outcome) => {
+                        trace.record_ok(service.name());
                         // What the browser was shown in place of the page
                         // is kept neither as a copy nor as a screenshot.
                         if let Some(Error::Fetch(refusal)) = &failure
@@ -205,14 +248,22 @@ pub(super) fn run_traced(
                         }
                         return Ok(outcome);
                     }
-                    Err(error) => remote_failures.push(error.to_string()),
+                    Err(error) => {
+                        trace.record_error(service.name(), &error);
+                        remote_failures.push(error.to_string());
+                    }
                 }
             }
         }
     }
     if let Some(mut outcome) = kept {
-        // Record falling back to the kept static shell when later steps ran and failed.
-        trace.push("static");
+        // Record falling back to the kept static shell when later steps ran and failed;
+        // if no later step ran at all, promote the single static attempt to ok.
+        if shell_trace_len.is_some_and(|len| trace.len() > len) {
+            trace.record_ok("static");
+        } else {
+            trace.promote_last_to_ok("static");
+        }
         let warnings = outcome.content.warnings_mut();
         if let Some(reason) = browser_failed {
             warnings.push(format!(
@@ -319,6 +370,7 @@ mod tests {
             view: None,
             authenticated: false,
             strategy_chain: Vec::new(),
+            strategy_attempts: Vec::new(),
         }
     }
 
@@ -396,6 +448,7 @@ mod tests {
                             .expect("one static request")
                     },
                     browser_ready: &|| self.browser.is_some(),
+                    browser_strategy: "playwright",
                     render: &mut |_| {
                         self.rendered.set(true);
                         self.browser
@@ -755,7 +808,9 @@ mod tests {
 
     #[test]
     fn trace_records_direct_hit_fallbacks_js_shell_keep_and_failures() {
-        let traced = |run: &Run, steps: &[Step]| -> (Result<FetchOutcome>, Vec<String>) {
+        use crate::{FetchAttempt, fetch_chain_from_attempts};
+
+        let traced = |run: &Run, steps: &[Step]| -> (Result<FetchOutcome>, Vec<FetchAttempt>) {
             let trace = super::super::Trace::default();
             let ready = run.ready;
             let result = run_traced(
@@ -768,6 +823,7 @@ mod tests {
                             .expect("one static request")
                     },
                     browser_ready: &|| run.browser.is_some(),
+                    browser_strategy: "playwright",
                     render: &mut |_| {
                         run.rendered.set(true);
                         run.browser
@@ -797,72 +853,182 @@ mod tests {
                 },
                 &trace,
             );
-            (result, trace.into_vec())
+            (result, trace.into_attempts())
         };
 
-        // Direct static hit records ["static"].
+        // Direct static hit records [static(ok)] with no reason.
         let run = Run::new(Ok(page("direct")));
-        let (res, chain) = traced(&run, &DEFAULT);
+        let (res, attempts) = traced(&run, &DEFAULT);
         assert!(res.is_ok());
-        assert_eq!(chain, ["static"]);
+        assert_eq!(attempts, [FetchAttempt::ok("static")]);
+        assert_eq!(fetch_chain_from_attempts(&attempts), ["static"]);
 
-        // Static JS-required -> playwright success records ["static", "playwright"].
+        // Static JS-required -> playwright success records static failure reason before playwright ok.
         let run = Run::new(Err(Error::Fetch(JS_REQUIRED.into())))
             .browser(Ok(page("rendered")))
             .ready(|_| Readiness::SkipAll(None));
-        let (res, chain) = traced(&run, &DEFAULT);
+        let (res, attempts) = traced(&run, &DEFAULT);
         assert!(res.is_ok());
-        assert_eq!(chain, ["static", "playwright"]);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some(JS_REQUIRED.into())),
+                FetchAttempt::ok("playwright"),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["static", "playwright"]
+        );
 
-        // JS shell kept after playwright fails records ["static", "playwright", "static"].
+        // JS shell -> playwright success records empty-shell reason on static before playwright ok.
+        let run = Run::new(Ok(shell()))
+            .browser(Ok(page("rendered shell")))
+            .ready(|_| Readiness::SkipAll(None));
+        let (res, attempts) = traced(&run, &DEFAULT);
+        assert_eq!(text(&res.unwrap()), "rendered shell");
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some(JS_SHELL_ATTEMPT_REASON.into())),
+                FetchAttempt::ok("playwright"),
+            ]
+        );
+
+        // JS shell kept after playwright fails records static(failed) -> playwright(failed) -> static(ok).
         let run = Run::new(Ok(shell()))
             .browser(Err(Error::Fetch("Browser navigation timed out".into())))
             .ready(|_| Readiness::SkipAll(None));
-        let (res, chain) = traced(&run, &DEFAULT);
+        let (res, attempts) = traced(&run, &DEFAULT);
         assert_eq!(text(&res.unwrap()), "# Shell");
-        assert_eq!(chain, ["static", "playwright", "static"]);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some(JS_SHELL_ATTEMPT_REASON.into())),
+                FetchAttempt::failed("playwright", Some("Browser navigation timed out".into())),
+                FetchAttempt::ok("static"),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["static", "playwright", "static"]
+        );
 
-        // JS shell kept when browser is missing and remotes skipped does not duplicate "static".
+        // JS shell kept when browser is missing and remotes skipped promotes single static to ok.
         let run = Run::new(Ok(shell())).ready(|_| Readiness::SkipAll(None));
-        let (res, chain) = traced(&run, &DEFAULT);
+        let (res, attempts) = traced(&run, &DEFAULT);
         assert_eq!(text(&res.unwrap()), "# Shell");
-        assert_eq!(chain, ["static"]);
+        assert_eq!(attempts, [FetchAttempt::ok("static")]);
+        assert_eq!(fetch_chain_from_attempts(&attempts), ["static"]);
 
-        // JS shell kept after playwright and remotes fail ends with "static".
+        // JS shell kept after playwright and remotes fail records every failure reason and ends static(ok).
         let run = Run::new(Ok(shell()))
             .browser(Err(Error::Fetch("Browser navigation timed out".into())))
             .ready(|service| match service {
                 Service::Defuddle => Readiness::Ready,
                 _ => Readiness::SkipService,
             });
-        let (res, chain) = traced(&run, &DEFAULT);
+        let (res, attempts) = traced(&run, &DEFAULT);
         assert_eq!(text(&res.unwrap()), "# Shell");
-        assert_eq!(chain, ["static", "playwright", "defuddle", "static"]);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some(JS_SHELL_ATTEMPT_REASON.into())),
+                FetchAttempt::failed("playwright", Some("Browser navigation timed out".into())),
+                FetchAttempt::failed(
+                    "defuddle",
+                    Some("HTTP 503 from the defuddle service".into())
+                ),
+                FetchAttempt::ok("static"),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["static", "playwright", "defuddle", "static"]
+        );
 
-        // Static refusal skips browser and falls through defuddle -> jina.
+        // Static HTTP 403 refusal skips browser and falls through defuddle -> jina with reasons.
         let run = Run::new(Err(refused())).remote_ok(Service::Jina);
-        let (res, chain) = traced(&run, &DEFAULT);
+        let (res, attempts) = traced(&run, &DEFAULT);
         assert_eq!(text(&res.unwrap()), "from jina");
-        assert_eq!(chain, ["static", "defuddle", "jina"]);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some("HTTP 403: the site refused access".into())),
+                FetchAttempt::failed(
+                    "defuddle",
+                    Some("HTTP 503 from the defuddle service".into())
+                ),
+                FetchAttempt::ok("jina"),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["static", "defuddle", "jina"]
+        );
 
-        // Failure chain propagates all attempted steps without skipped ones.
+        // Failure chain propagates all attempted steps with concise failure reasons without skipped ones.
         let run = Run::new(Err(Error::Fetch(JS_REQUIRED.into())))
             .browser(Err(Error::Fetch("Browser navigation timed out".into())))
             .ready(|service| match service {
                 Service::Cloudflare => Readiness::SkipService,
                 _ => Readiness::Ready,
             });
-        let (res, chain) = traced(&run, &DEFAULT);
+        let (res, attempts) = traced(&run, &DEFAULT);
         assert!(res.is_err());
-        assert_eq!(chain, ["static", "playwright", "defuddle", "jina"]);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some(JS_REQUIRED.into())),
+                FetchAttempt::failed("playwright", Some("Browser navigation timed out".into())),
+                FetchAttempt::failed(
+                    "defuddle",
+                    Some("HTTP 503 from the defuddle service".into())
+                ),
+                FetchAttempt::failed("jina", Some("HTTP 503 from the jina service".into())),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["static", "playwright", "defuddle", "jina"]
+        );
 
-        // Browser-first order falling back to static records ["playwright", "static"].
+        // Browser-first order falling back to static records playwright 403 reason before static ok.
         let order = [Step::Browser, Step::Static, Step::Remote(Service::Defuddle)];
         let run = Run::new(Ok(page("static text"))).browser(Err(Error::Fetch(
-            "HTTP 403 for https://x.com/a: refused".into(),
+            "HTTP 403 for https://x.com/a?token=secret: refused".into(),
         )));
-        let (res, chain) = traced(&run, &order);
+        let (res, attempts) = traced(&run, &order);
         assert_eq!(text(&res.unwrap()), "static text");
-        assert_eq!(chain, ["playwright", "static"]);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("playwright", Some("HTTP 403: refused".into())),
+                FetchAttempt::ok("static"),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["playwright", "static"]
+        );
+
+        // Static HTTP 403 (with query token stripped) followed by configured browser fallback
+        // when a site refusal/challenge triggers browser rendering.
+        let run = Run::new(Err(Error::Fetch(
+            "HTTP 403 for https://example.com/a?api_key=secret: the site's Cloudflare bot check refused this client; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file".into(),
+        )))
+        .remote_ok(Service::Defuddle);
+        let (res, attempts) = traced(&run, &DEFAULT);
+        assert_eq!(text(&res.unwrap()), "from defuddle");
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed(
+                    "static",
+                    Some("HTTP 403: the site's Cloudflare bot check refused this client".into()),
+                ),
+                FetchAttempt::ok("defuddle"),
+            ]
+        );
     }
 }

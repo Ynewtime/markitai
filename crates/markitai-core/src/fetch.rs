@@ -737,34 +737,263 @@ impl FetchContent {
     }
 }
 
-/// Ordered trace of fetch strategies attempted during one URL fetch.
+const MAX_ATTEMPT_REASON_CHARS: usize = 160;
+
+/// Produce a concise, sanitized, single-line failure/fallback reason suitable
+/// for persisting in `fetch_attempts` and showing in the workbench UI:
+/// - collapses newlines/control chars to single spaces;
+/// - strips redundant leading prefixes (`"Fetch failed: "`, etc.);
+/// - compacts `"HTTP <status> for <url>: ..."` (avoiding long URLs and query
+///   tokens from crowding out or leaking into the reason);
+/// - strips userinfo, query parameters, and fragments from any remaining URLs;
+/// - drops verbose remediation advice clauses while keeping HTTP status codes,
+///   Cloudflare/verification/login/JS/timeout/network/browser error causes;
+/// - caps cleanly around 160 characters.
+pub fn summarize_attempt_reason(raw: &str) -> String {
+    let collapsed = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text = collapsed.as_str();
+    loop {
+        let lowered = text.to_ascii_lowercase();
+        let stripped = ["fetch failed:", "conversion failed:", "error:"]
+            .iter()
+            .find_map(|prefix| {
+                lowered
+                    .starts_with(prefix)
+                    .then(|| text[prefix.len()..].trim_start())
+            });
+        match stripped {
+            Some(rest) => text = rest,
+            None => break,
+        }
+    }
+    let text = compact_http_status_url(text);
+    let text = sanitize_embedded_urls(&text);
+    let clauses: Vec<&str> = text.split("; ").collect();
+    let kept: Vec<&str> = clauses
+        .iter()
+        .copied()
+        .filter(|clause| !is_remediation_clause(clause))
+        .collect();
+    let text = if kept.is_empty() {
+        text
+    } else {
+        kept.join("; ")
+    };
+    if text.chars().count() <= MAX_ATTEMPT_REASON_CHARS {
+        return text;
+    }
+    let mut cut: String = text.chars().take(MAX_ATTEMPT_REASON_CHARS - 1).collect();
+    if let Some(space) = cut.rfind(' ')
+        && cut[..space].chars().count() >= MAX_ATTEMPT_REASON_CHARS - 28
+    {
+        cut.truncate(space);
+    }
+    let trimmed = cut
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | ':' | '-' | '('));
+    let prefix = if trimmed.is_empty() {
+        cut.trim_end()
+    } else {
+        trimmed
+    };
+    format!("{prefix}…")
+}
+
+/// Rewrite leading `"HTTP <3-digit> for http(s)://<url>..."` as
+/// `"HTTP <3-digit>..."` so URLs and query parameters never leak or crowd out
+/// the diagnostic cue.
+fn compact_http_status_url(text: &str) -> String {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 13
+        && text.starts_with("HTTP ")
+        && bytes[5..8].iter().all(u8::is_ascii_digit)
+        && text[8..].starts_with(" for ")
+    {
+        let after_for = &text[13..];
+        if after_for.starts_with("http://") || after_for.starts_with("https://") {
+            let url_end = after_for
+                .find(char::is_whitespace)
+                .unwrap_or(after_for.len());
+            let token = &after_for[..url_end];
+            let rest = if token.ends_with(':') {
+                &after_for[url_end - 1..]
+            } else {
+                &after_for[url_end..]
+            };
+            return format!("{}{}", &text[..8], rest);
+        }
+    }
+    text.to_owned()
+}
+
+/// Strip userinfo, query parameters, and fragments from any `http(s)://` URLs
+/// embedded in a failure message.
+fn sanitize_embedded_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut remaining = input;
+    while let Some(pos) = find_http_scheme(remaining) {
+        out.push_str(&remaining[..pos]);
+        let after = &remaining[pos..];
+        let mut end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+            })
+            .unwrap_or(after.len());
+        while end > 0 && matches!(after.as_bytes()[end - 1], b'.' | b':') {
+            end -= 1;
+        }
+        let candidate = &after[..end];
+        if let Ok(mut parsed) = Url::parse(candidate) {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            out.push_str(parsed.as_str());
+        } else {
+            let no_query = candidate.split(['?', '#']).next().unwrap_or(candidate);
+            if let Some(scheme_end) = no_query.find("://") {
+                let auth_start = scheme_end + 3;
+                let rest = &no_query[auth_start..];
+                let path_start = rest.find('/').unwrap_or(rest.len());
+                let authority = &rest[..path_start];
+                let host = authority
+                    .rsplit_once('@')
+                    .map_or(authority, |(_, host)| host);
+                out.push_str(&no_query[..auth_start]);
+                out.push_str(host);
+                out.push_str(&rest[path_start..]);
+            } else {
+                out.push_str(no_query);
+            }
+        }
+        remaining = &after[end..];
+    }
+    out.push_str(remaining);
+    out
+}
+
+fn find_http_scheme(text: &str) -> Option<usize> {
+    match (text.find("https://"), text.find("http://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn is_remediation_clause(clause: &str) -> bool {
+    let lower = clause.trim().to_ascii_lowercase();
+    [
+        "open the page in your browser",
+        "or give the local browser",
+        "or attach your running signed-in browser",
+        "a running local browser with remote debugging",
+        "live browser attach fallback is enabled",
+        "a remote reader (",
+        "the remote fallback (",
+        "install one or set markitai_browser_executable",
+        "use -s playwright",
+        "set fetch.remote_consent",
+        "see 'markitai doctor'",
+        "browser challenge fallback is not implemented",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Ordered trace of fetch strategy attempts during one URL fetch, recording
+/// each step's outcome (`"ok"` or `"failed"`) and concise sanitized failure reason.
 #[derive(Default)]
-pub(super) struct Trace(std::cell::RefCell<Vec<String>>);
+pub(super) struct Trace(std::cell::RefCell<Vec<crate::FetchAttempt>>);
 
 impl Trace {
-    pub(super) fn push(&self, step: &str) {
-        let mut chain = self.0.borrow_mut();
-        if chain.last().map(String::as_str) != Some(step) {
-            chain.push(step.to_owned());
-        }
+    pub(super) fn len(&self) -> usize {
+        self.0.borrow().len()
     }
 
-    pub(super) fn replace_last_if(&self, expected: &str, replacement: &str) {
-        let mut chain = self.0.borrow_mut();
-        if chain.last().map(String::as_str) == Some(expected) {
-            let len = chain.len();
-            if len >= 2 && chain[len - 2] == replacement {
-                chain.pop();
-            } else {
-                chain[len - 1] = replacement.to_owned();
+    pub(super) fn record_ok(&self, step: &str) {
+        let mut attempts = self.0.borrow_mut();
+        if let Some(last) = attempts.last()
+            && last.strategy == step
+            && last.outcome == "ok"
+        {
+            return;
+        }
+        attempts.push(crate::FetchAttempt::ok(step));
+    }
+
+    pub(super) fn record_failed(&self, step: &str, reason: impl AsRef<str>) {
+        let summarized = summarize_attempt_reason(reason.as_ref());
+        let reason = (!summarized.is_empty()).then_some(summarized);
+        let mut attempts = self.0.borrow_mut();
+        if let Some(last) = attempts.last_mut()
+            && last.strategy == step
+            && last.outcome == "failed"
+        {
+            if last.reason.is_none() && reason.is_some() {
+                last.reason = reason;
             }
-        } else if chain.is_empty() {
-            chain.push(replacement.to_owned());
+            return;
+        }
+        attempts.push(crate::FetchAttempt::failed(step, reason));
+    }
+
+    pub(super) fn record_error(&self, step: &str, error: &Error) {
+        self.record_failed(step, error.to_string());
+    }
+
+    /// Promote the last recorded attempt for `step` to `"ok"` when no later
+    /// fallback step ran after it (e.g., keeping a static JS shell when no
+    /// browser or remote service ran).
+    pub(super) fn promote_last_to_ok(&self, step: &str) {
+        let mut attempts = self.0.borrow_mut();
+        if let Some(last) = attempts.last_mut()
+            && last.strategy == step
+        {
+            last.outcome = "ok".into();
+            last.reason = None;
+        } else {
+            attempts.push(crate::FetchAttempt::ok(step));
         }
     }
 
-    pub(super) fn into_vec(self) -> Vec<String> {
+    #[cfg(test)]
+    pub(super) fn replace_last_if(&self, expected: &str, replacement: &str) {
+        let mut attempts = self.0.borrow_mut();
+        if attempts.last().map(|a| a.strategy.as_str()) == Some(expected) {
+            let outcome = attempts.last().unwrap().outcome.clone();
+            let len = attempts.len();
+            if len >= 2
+                && attempts[len - 2].strategy == replacement
+                && attempts[len - 2].outcome == outcome
+            {
+                attempts.pop();
+            } else {
+                attempts[len - 1].strategy = replacement.to_owned();
+            }
+        } else if attempts.is_empty() {
+            attempts.push(crate::FetchAttempt::ok(replacement));
+        }
+    }
+
+    pub(super) fn into_attempts(self) -> Vec<crate::FetchAttempt> {
         self.0.into_inner()
+    }
+}
+
+pub(super) fn outcome_strategy(outcome: &FetchOutcome) -> Option<&str> {
+    match &outcome.content {
+        FetchContent::Document(document) => document
+            .metadata
+            .get("fetch_strategy")
+            .and_then(Value::as_str)
+            .filter(|strategy| !strategy.is_empty()),
+        FetchContent::Pdf(pdf) => Some(pdf.strategy),
     }
 }
 
@@ -798,6 +1027,8 @@ pub(crate) struct FetchOutcome {
     pub authenticated: bool,
     /// Ordered fetch strategies attempted to produce this outcome.
     pub strategy_chain: Vec<String>,
+    /// Ordered fetch strategy attempts with per-step outcomes and failure reasons.
+    pub strategy_attempts: Vec<crate::FetchAttempt>,
 }
 
 /// The largest page HTML an outcome keeps for a caller's snapshot.
@@ -847,7 +1078,7 @@ pub(crate) fn fetch_with_runtime(
     public_only: bool,
     remote_services_refused: bool,
 ) -> Result<FetchOutcome> {
-    let mut chain = Vec::new();
+    let mut attempts = Vec::new();
     fetch_with_runtime_traced(
         source,
         cfg,
@@ -856,7 +1087,7 @@ pub(crate) fn fetch_with_runtime(
         runtime,
         public_only,
         remote_services_refused,
-        &mut chain,
+        &mut attempts,
     )
 }
 
@@ -869,7 +1100,7 @@ pub(crate) fn fetch_with_runtime_traced(
     runtime: Option<&crate::BrowserRuntime>,
     public_only: bool,
     remote_services_refused: bool,
-    out_chain: &mut Vec<String>,
+    out_attempts: &mut Vec<crate::FetchAttempt>,
 ) -> Result<FetchOutcome> {
     let mut services = Services::production();
     services.refused = remote_services_refused;
@@ -884,10 +1115,12 @@ pub(crate) fn fetch_with_runtime_traced(
         &services,
         &trace,
     );
-    let chain = trace.into_vec();
-    *out_chain = chain.clone();
+    let attempts = trace.into_attempts();
+    let chain = crate::fetch_chain_from_attempts(&attempts);
+    *out_attempts = attempts.clone();
     result.map(|mut outcome| {
         outcome.strategy_chain = chain;
+        outcome.strategy_attempts = attempts;
         outcome
     })
 }
@@ -954,7 +1187,7 @@ fn local_after(
     failure: Error,
     trace: &Trace,
 ) -> Result<FetchOutcome> {
-    trace.push(strategy);
+    trace.record_error(strategy, &failure);
     let label = service_label(strategy);
     let mut local_cfg = cfg.clone();
     local_cfg["fetch"]["strategy"] = json!("auto");
@@ -1029,9 +1262,11 @@ fn fetch_with_services(
         services,
         &trace,
     );
-    let chain = trace.into_vec();
+    let attempts = trace.into_attempts();
+    let chain = crate::fetch_chain_from_attempts(&attempts);
     result.map(|mut outcome| {
         outcome.strategy_chain = chain;
+        outcome.strategy_attempts = attempts;
         outcome
     })
 }
@@ -1171,18 +1406,21 @@ fn fetch_strategies(
     {
         match spa_domains::take_hint(cfg, &url) {
             Ok(true) if capture => {
-                trace.push(browser_step(cfg));
+                let step = browser_step(cfg);
                 learned_capture_result = Some(
-                    fetch_browser(
+                    match fetch_browser(
                         source,
                         cfg,
                         capture,
                         output_available,
                         runtime,
                         Some(x_video_mirror),
-                    )
-                    .or_else(|error| {
-                        past_refusal_with_credentials(
+                    ) {
+                        Ok(outcome) => {
+                            trace.record_ok(outcome_strategy(&outcome).unwrap_or(step));
+                            Ok(outcome)
+                        }
+                        Err(error) => past_refusal_with_credentials(
                             source,
                             &url,
                             input_credentialed,
@@ -1190,10 +1428,11 @@ fn fetch_strategies(
                             output_available,
                             runtime,
                             services,
+                            step,
                             error,
                             trace,
-                        )
-                    }),
+                        ),
+                    },
                 );
             }
             Ok(true) => learned_route = true,
@@ -1206,38 +1445,55 @@ fn fetch_strategies(
     } else {
         match strategy {
             "playwright" => {
-                trace.push(browser_step(cfg));
-                fetch_browser(
+                let step = browser_step(cfg);
+                match fetch_browser(
                     source,
                     cfg,
                     capture,
                     output_available,
                     runtime,
                     Some(x_video_mirror),
-                )
+                ) {
+                    Ok(outcome) => {
+                        trace.record_ok(outcome_strategy(&outcome).unwrap_or(step));
+                        Ok(outcome)
+                    }
+                    Err(error) => {
+                        trace.record_error(step, &error);
+                        Err(error)
+                    }
+                }
             }
             // A configured browser identity must not read an anonymous cache entry
             // or send an unauthenticated PDF probe before challenge authentication.
             "auto" if browser::identity_configured(cfg) => {
-                trace.push(browser_step(cfg));
-                fetch_browser(
+                let step = browser_step(cfg);
+                match fetch_browser(
                     source,
                     cfg,
                     capture,
                     output_available,
                     runtime,
                     Some(x_video_mirror),
-                )
+                ) {
+                    Ok(outcome) => {
+                        trace.record_ok(outcome_strategy(&outcome).unwrap_or(step));
+                        Ok(outcome)
+                    }
+                    Err(error) => {
+                        trace.record_error(step, &error);
+                        Err(error)
+                    }
+                }
             }
             "auto" if capture => match probe_pdf(source, &url, cfg, explicit_strategy, learn) {
                 Ok((Some(outcome), _)) => {
-                    trace.push("static");
+                    trace.record_ok("static");
                     Ok(outcome)
                 }
                 Ok((None, needs_javascript)) => {
                     require_capture_output(cfg, output_available)?;
-                    trace.push("playwright");
-                    fetch_browser_and_learn(
+                    match fetch_browser_and_learn(
                         source,
                         &url,
                         cfg,
@@ -1246,9 +1502,12 @@ fn fetch_strategies(
                         learn && needs_javascript,
                         runtime,
                         Some(x_video_mirror),
-                    )
-                    .or_else(|error| {
-                        past_refusal_with_credentials(
+                    ) {
+                        Ok(outcome) => {
+                            trace.record_ok(outcome_strategy(&outcome).unwrap_or("playwright"));
+                            Ok(outcome)
+                        }
+                        Err(error) => past_refusal_with_credentials(
                             source,
                             &url,
                             input_credentialed,
@@ -1256,20 +1515,20 @@ fn fetch_strategies(
                             output_available,
                             runtime,
                             services,
+                            "playwright",
                             error,
                             trace,
-                        )
-                    })
+                        ),
+                    }
                 }
                 Err(error) => {
-                    trace.push("static");
+                    trace.record_error("static", &error);
                     Err(error)
                 }
             },
             "static" if capture => {
                 // Explicit static keeps its chosen text representation, even when
                 // Chromium is additionally needed for a rendered screenshot.
-                trace.push("static");
                 let mut outcome = match fetch_static(
                     source,
                     &url,
@@ -1277,26 +1536,52 @@ fn fetch_strategies(
                     explicit_strategy,
                     services.defer_pdf,
                     services.prefer_html,
-                    Some(trace),
                 ) {
+                    Ok(outcome) => outcome,
                     Err(error) if visual_only(cfg) && browser_quality_failure(&error) => {
+                        trace.record_error("static", &error);
                         require_capture_output(cfg, output_available)?;
-                        trace.push(browser_step(cfg));
-                        return fetch_browser(
+                        let step = browser_step(cfg);
+                        return match fetch_browser(
                             source,
                             cfg,
                             true,
                             output_available,
                             runtime,
                             Some(x_video_mirror),
-                        );
+                        ) {
+                            Ok(outcome) => {
+                                trace.record_ok(outcome_strategy(&outcome).unwrap_or(step));
+                                Ok(outcome)
+                            }
+                            Err(browser_error) => {
+                                trace.record_error(step, &browser_error);
+                                Err(browser_error)
+                            }
+                        };
                     }
-                    result => result.map_err(static_javascript_error)?,
+                    Err(error) => {
+                        let error = static_javascript_error(error);
+                        trace.record_error("static", &error);
+                        return Err(error);
+                    }
+                };
+                let static_step = if outcome.cache_hit {
+                    outcome_strategy(&outcome).unwrap_or("static").to_owned()
+                } else {
+                    "static".to_owned()
                 };
                 if matches!(&outcome.content, FetchContent::Document(_)) {
-                    require_capture_output(cfg, output_available)?;
-                    attach_screenshot(source, cfg, &mut outcome, runtime)?;
+                    if let Err(error) = require_capture_output(cfg, output_available) {
+                        trace.record_error(&static_step, &error);
+                        return Err(error);
+                    }
+                    if let Err(error) = attach_screenshot(source, cfg, &mut outcome, runtime) {
+                        trace.record_error(&static_step, &error);
+                        return Err(error);
+                    }
                 }
+                trace.record_ok(&static_step);
                 Ok(outcome)
             }
             "auto" => auto_chain(
@@ -1312,23 +1597,35 @@ fn fetch_strategies(
                 services,
                 trace,
             ),
-            "static" => {
-                trace.push("static");
-                fetch_static(
-                    source,
-                    &url,
-                    cfg,
-                    explicit_strategy,
-                    services.defer_pdf,
-                    services.prefer_html,
-                    Some(trace),
-                )
-                .map_err(static_javascript_error)
-            }
+            "static" => match fetch_static(
+                source,
+                &url,
+                cfg,
+                explicit_strategy,
+                services.defer_pdf,
+                services.prefer_html,
+            ) {
+                Ok(outcome) => {
+                    let step = if outcome.cache_hit {
+                        outcome_strategy(&outcome).unwrap_or("static")
+                    } else {
+                        "static"
+                    };
+                    trace.record_ok(step);
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    let error = static_javascript_error(error);
+                    trace.record_error("static", &error);
+                    Err(error)
+                }
+            },
             // serve refuses the option for a user token; this guards any other
             // way a remote strategy could reach its fetch.
             "defuddle" | "jina" | "cloudflare" if services.refused => {
-                Err(Error::Fetch(refused_service_message(strategy)))
+                let error = Error::Fetch(refused_service_message(strategy));
+                trace.record_error(strategy, &error);
+                Err(error)
             }
             "defuddle" | "jina" | "cloudflare" => {
                 require_capture_output(cfg, output_available)?;
@@ -1354,7 +1651,6 @@ fn fetch_strategies(
                         (services.public_dns)(&url)?;
                     }
                     services.gate.strategy(service.name());
-                    trace.push(service.name());
                     let document = remote::fetch(service, source, &url, cfg, services)
                         .map_err(|error| with_what_works(error, &url))?;
                     let mut outcome = remote::outcome(document);
@@ -1364,6 +1660,10 @@ fn fetch_strategies(
                     Ok(outcome)
                 })();
                 match remote {
+                    Ok(outcome) => {
+                        trace.record_ok(service.name());
+                        Ok(outcome)
+                    }
                     // A chosen service that was refused or failed: the page is
                     // read locally, and no other remote service is asked. A
                     // configuration or input error stays what it is.
@@ -1382,7 +1682,10 @@ fn fetch_strategies(
                             trace,
                         )
                     }
-                    result => result,
+                    Err(error) => {
+                        trace.record_error(service.name(), &error);
+                        Err(error)
+                    }
                 }
             }
             _ => Err(Error::Unsupported(format!(
@@ -1399,7 +1702,6 @@ fn fetch_strategies(
             browser::attach::AttachMode::Fallback => {
                 let inventory = browser::attach::inspect_live_browsers();
                 if let Some(endpoint) = inventory.live_browsers.into_iter().next() {
-                    trace.push("attach");
                     match fetch_attached_browser_endpoint(
                         &endpoint,
                         source,
@@ -1408,13 +1710,19 @@ fn fetch_strategies(
                         output_available,
                         runtime,
                     ) {
-                        Ok(outcome) => result = Ok(outcome),
+                        Ok(outcome) => {
+                            trace.record_ok("attach");
+                            result = Ok(outcome);
+                        }
                         Err(Error::Fetch(message))
                             if message.starts_with("Live browser connection was rejected") =>
                         {
+                            trace.record_failed("attach", &message);
                             result = Err(Error::Fetch(message));
                         }
-                        Err(_) => {}
+                        Err(attach_error) => {
+                            trace.record_error("attach", &attach_error);
+                        }
                     }
                 } else if !inventory.permission_blocked.is_empty()
                     && let Err(Error::Fetch(message)) = result
@@ -1502,6 +1810,7 @@ fn auto_result(
         chain::Attempts {
             static_fetch: &mut || result.take().expect("one static result"),
             browser_ready: &|| browser_ready.take().expect("asked once")(),
+            browser_strategy: "playwright",
             render: &mut |learn| render.take().expect("rendered once")(learn),
             remote_ready: &mut |_| chain::Readiness::SkipAll(None),
             remote: &mut |_| unreachable!("no remote step"),
@@ -1589,12 +1898,15 @@ fn past_refusal(
         output_available,
         runtime,
         services,
+        browser_step(cfg),
         refusal,
         &trace,
     );
-    let chain = trace.into_vec();
+    let attempts = trace.into_attempts();
+    let chain = crate::fetch_chain_from_attempts(&attempts);
     result.map(|mut outcome| {
         outcome.strategy_chain = chain;
+        outcome.strategy_attempts = attempts;
         outcome
     })
 }
@@ -1608,12 +1920,14 @@ fn past_refusal_with_credentials(
     output_available: bool,
     runtime: Option<&crate::BrowserRuntime>,
     services: &Services<'_>,
+    prior_step: &str,
     refusal: Error,
     trace: &Trace,
 ) -> Result<FetchOutcome> {
     if !matches!(&refusal, Error::Fetch(message) if sites::refusal_page(message))
         || browser::identity_configured(cfg)
     {
+        trace.record_error(prior_step, &refusal);
         return Err(refusal);
     }
     chain_after(
@@ -1698,9 +2012,11 @@ fn chain_after_with_vxtwitter(
         vxtwitter_api,
         &trace,
     );
-    let chain = trace.into_vec();
+    let attempts = trace.into_attempts();
+    let chain = crate::fetch_chain_from_attempts(&attempts);
     result.map(|mut outcome| {
         outcome.strategy_chain = chain;
+        outcome.strategy_attempts = attempts;
         outcome
     })
 }
@@ -1737,6 +2053,7 @@ fn chain_after_with_vxtwitter_traced(
     // The target and consent are settled once, at the first remote step.
     let mut settled: Option<std::result::Result<(), Option<String>>> = None;
     let x_tombstone_tried = std::cell::Cell::new(false);
+    let browser_name = browser_step(cfg);
     let result = chain::run_traced(
         &steps,
         chain::Attempts {
@@ -1747,7 +2064,6 @@ fn chain_after_with_vxtwitter_traced(
                 explicit_strategy,
                 services.defer_pdf,
                 services.prefer_html,
-                Some(trace),
             ) {
                 Err(error)
                     if !x_tombstone_tried.get()
@@ -1760,6 +2076,7 @@ fn chain_after_with_vxtwitter_traced(
                         input_credentialed,
                         cfg,
                         services,
+                        "static",
                         &error,
                         trace,
                     ) {
@@ -1770,6 +2087,7 @@ fn chain_after_with_vxtwitter_traced(
                 other => other,
             },
             browser_ready: &|| browser_ran || (services.browser_ready)(cfg),
+            browser_strategy: browser_name,
             render: &mut |javascript_said| {
                 let x_video_mirror = XVideoMirror {
                     vxtwitter_api,
@@ -1802,6 +2120,7 @@ fn chain_after_with_vxtwitter_traced(
                             input_credentialed,
                             cfg,
                             services,
+                            browser_name,
                             &error,
                             trace,
                         ) {
@@ -2147,6 +2466,7 @@ fn browser_response_outcome_inner(
             view: None,
             authenticated,
             strategy_chain: Vec::new(),
+            strategy_attempts: Vec::new(),
         }),
     }
 }
@@ -2284,6 +2604,7 @@ fn browser_outcome_inner(
         view: page.view,
         authenticated,
         strategy_chain: Vec::new(),
+        strategy_attempts: Vec::new(),
     })
 }
 
@@ -2487,12 +2808,14 @@ fn x_tombstone_fallback_allowed(
 /// (`api.vxtwitter.com`), returning `None` if disallowed or if the mirror fails
 /// so the caller keeps the original error or continues to consented remote
 /// readers.
+#[allow(clippy::too_many_arguments)]
 fn try_x_tombstone_fallback_at(
     base_api: Option<&str>,
     url: &Url,
     input_credentialed: bool,
     cfg: &Value,
     services: &Services<'_>,
+    prior_step: &str,
     error: &Error,
     trace: &Trace,
 ) -> Option<FetchOutcome> {
@@ -2503,8 +2826,17 @@ fn try_x_tombstone_fallback_at(
     if !x_tombstone_fallback_allowed(url, input_credentialed, cfg, services) {
         return None;
     }
-    trace.push("vxtwitter");
-    fetch_x_vxtwitter_from(base_api, url, cfg).ok()
+    trace.record_error(prior_step, error);
+    match fetch_x_vxtwitter_from(base_api, url, cfg) {
+        Ok(outcome) => {
+            trace.record_ok("vxtwitter");
+            Some(outcome)
+        }
+        Err(vx_error) => {
+            trace.record_error("vxtwitter", &vx_error);
+            None
+        }
+    }
 }
 
 /// Fetch an X status JSON document from `base_api/<user>/status/<id>` (respects
@@ -3020,7 +3352,6 @@ fn fetch_static(
     explicit_strategy: Option<&str>,
     always_defer_pdf: bool,
     prefer_html: bool,
-    trace: Option<&Trace>,
 ) -> Result<FetchOutcome> {
     let defer = always_defer_pdf || defer_pdf(cfg);
     let accept = if prefer_html {
@@ -3047,9 +3378,6 @@ fn fetch_static(
                 && entry.last_modified.as_deref().is_none_or(str::is_empty) =>
         {
             // The store enforces TTL and updates access time on reads.
-            if let Some(trace) = trace {
-                trace.replace_last_if("static", &entry.strategy_used);
-            }
             let mut content = FetchContent::Document(cached_document(entry));
             cache_warning(&mut content, cache_unavailable);
             return Ok(FetchOutcome {
@@ -3063,6 +3391,7 @@ fn fetch_static(
                 view: None,
                 authenticated: false,
                 strategy_chain: Vec::new(),
+                strategy_attempts: Vec::new(),
             });
         }
         entry => entry,
@@ -3085,9 +3414,6 @@ fn fetch_static(
                 if let Some(cache) = &cache {
                     cache_unavailable |= cache.touch(source, explicit_strategy).is_err();
                 }
-                if let Some(trace) = trace {
-                    trace.replace_last_if("static", &entry.strategy_used);
-                }
                 let mut content = FetchContent::Document(cached_document(entry));
                 cache_warning(&mut content, cache_unavailable);
                 return Ok(FetchOutcome {
@@ -3101,6 +3427,7 @@ fn fetch_static(
                     view: None,
                     authenticated: false,
                     strategy_chain: Vec::new(),
+                    strategy_attempts: Vec::new(),
                 });
             }
             // A failed status, unreadable body or unusable extracted page takes
@@ -3190,6 +3517,7 @@ fn fetch_static(
         view: None,
         authenticated: false,
         strategy_chain: Vec::new(),
+        strategy_attempts: Vec::new(),
     })
 }
 
@@ -3606,6 +3934,7 @@ fn probe_pdf(
             view: None,
             authenticated: false,
             strategy_chain: Vec::new(),
+            strategy_attempts: Vec::new(),
         }),
         false,
     ))
@@ -5762,6 +6091,21 @@ mod cache_tests {
         );
         assert_eq!(doc.metadata["fetch_strategy"], "vxtwitter");
         assert_eq!(outcome.strategy_chain, ["playwright", "vxtwitter"]);
+        assert_eq!(outcome.strategy_attempts.len(), 2);
+        assert_eq!(outcome.strategy_attempts[0].strategy, "playwright");
+        assert_eq!(outcome.strategy_attempts[0].outcome, "failed");
+        assert!(
+            outcome.strategy_attempts[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("login page")),
+            "{:?}",
+            outcome.strategy_attempts
+        );
+        assert_eq!(
+            outcome.strategy_attempts[1],
+            crate::FetchAttempt::ok("vxtwitter")
+        );
         assert_eq!(doc.metadata["author"], "@foxshuo");
         assert_eq!(doc.metadata["author_name"], "阑夕");
         assert_eq!(doc.metadata["published"], "2026-12-08");
@@ -5837,6 +6181,27 @@ mod cache_tests {
         assert_eq!(
             outcome.strategy_chain,
             ["playwright", "vxtwitter", "defuddle"]
+        );
+        assert_eq!(outcome.strategy_attempts.len(), 3);
+        assert_eq!(outcome.strategy_attempts[0].strategy, "playwright");
+        assert_eq!(outcome.strategy_attempts[0].outcome, "failed");
+        assert!(
+            outcome.strategy_attempts[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("login page")),
+            "{:?}",
+            outcome.strategy_attempts
+        );
+        assert_eq!(outcome.strategy_attempts[1].strategy, "vxtwitter");
+        assert_eq!(outcome.strategy_attempts[1].outcome, "failed");
+        assert_eq!(
+            outcome.strategy_attempts[1].reason.as_deref(),
+            Some("HTTP 503 from the vxtwitter service")
+        );
+        assert_eq!(
+            outcome.strategy_attempts[2],
+            crate::FetchAttempt::ok("defuddle")
         );
         assert_eq!(mirror_down.requests().len(), 1);
         assert_eq!(defuddle_server.requests().len(), 1);
@@ -6258,6 +6623,68 @@ mod cache_tests {
     }
 
     #[test]
+    fn summarize_attempt_reason_sanitizes_prefixes_urls_remediation_and_length() {
+        // Collapses newlines/tabs, strips redundant leading prefixes, compacts HTTP URLs
+        // (stripping query tokens) and trims verbose remediation advice.
+        let raw = "Fetch failed:  HTTP 403 for https://user:pw@zhihu.com/question/1?token=secret123&x=1#frag:\n\tZhihu refuses automated clients; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file; or give the local browser your own logged-in cookies for zhihu.com; the site said: access denied (code 40362)";
+        let summary = summarize_attempt_reason(raw);
+        assert!(!summary.contains('\n') && !summary.contains('\t'));
+        assert!(!summary.contains("Fetch failed:"));
+        assert!(!summary.contains("secret123"));
+        assert!(!summary.contains("user:pw"));
+        assert!(!summary.contains("open the page in your browser"));
+        assert!(
+            summary.starts_with("HTTP 403: Zhihu refuses automated clients"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("the site said: access denied (code 40362)"),
+            "{summary}"
+        );
+
+        // Preserves Cloudflare, login, JS-required, timeout, and network cues.
+        assert_eq!(
+            summarize_attempt_reason(
+                "HTTP 403 for https://example.com/a?api_key=abc: the site's Cloudflare bot check refused this client; open the page in your browser and save it"
+            ),
+            "HTTP 403: the site's Cloudflare bot check refused this client"
+        );
+        assert_eq!(
+            summarize_attempt_reason(
+                "HTTP 401 for https://example.com/p?jwt=eyJ: the site refused access; it may block automated clients or need a login"
+            ),
+            "HTTP 401: the site refused access; it may block automated clients or need a login"
+        );
+        assert_eq!(
+            summarize_attempt_reason(
+                "Error: Redirect to https://alice:pass@example.com/auth?code=secret#top failed"
+            ),
+            "Redirect to https://example.com/auth failed"
+        );
+        assert_eq!(
+            summarize_attempt_reason(CHALLENGE_PAGE),
+            "HTML challenge page cannot be extracted"
+        );
+
+        // Caps cleanly at 160 characters with trailing ellipsis.
+        let very_long = format!(
+            "Browser navigation timed out while waiting for {}",
+            "segment ".repeat(40)
+        );
+        let capped = summarize_attempt_reason(&very_long);
+        assert!(
+            capped.chars().count() <= 160,
+            "len={}: {capped}",
+            capped.chars().count()
+        );
+        assert!(capped.ends_with('…'), "{capped}");
+        assert!(
+            capped.starts_with("Browser navigation timed out"),
+            "{capped}"
+        );
+    }
+
+    #[test]
     fn fetch_and_convert_record_strategy_chains_for_success_cache_failure_attach_and_files() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config::defaults();
@@ -6265,21 +6692,22 @@ mod cache_tests {
         cfg["cache"]["enabled"] = json!(true);
         cfg["fetch"]["remote_consent"] = json!("never");
 
-        // 1. Direct static hit and subsequent cache hit record ["static"].
+        // 1. Direct static hit and subsequent cache hit record [static(ok)].
         let server = Server::new(vec![Reply::html(
             "<html><body><article><h1>Cached Article</h1><p>Static content with enough words to pass extraction cleanly.</p></article></body></html>",
         )]);
         let url = server.url("/article");
-        let mut chain = Vec::new();
+        let mut attempts = Vec::new();
         let first =
-            fetch_with_runtime_traced(&url, &cfg, None, true, None, false, false, &mut chain)
+            fetch_with_runtime_traced(&url, &cfg, None, true, None, false, false, &mut attempts)
                 .unwrap();
         assert!(!first.cache_hit);
         assert_eq!(first.strategy_chain, ["static"]);
-        assert_eq!(chain, ["static"]);
+        assert_eq!(first.strategy_attempts, [crate::FetchAttempt::ok("static")]);
+        assert_eq!(attempts, [crate::FetchAttempt::ok("static")]);
         assert_eq!(first.document().metadata["fetch_strategy"], "static");
 
-        let mut cached_chain = Vec::new();
+        let mut cached_attempts = Vec::new();
         let second = fetch_with_runtime_traced(
             &url,
             &cfg,
@@ -6288,16 +6716,20 @@ mod cache_tests {
             None,
             false,
             false,
-            &mut cached_chain,
+            &mut cached_attempts,
         )
         .unwrap();
         assert!(second.cache_hit);
         assert_eq!(second.strategy_chain, ["static"]);
-        assert_eq!(cached_chain, ["static"]);
+        assert_eq!(
+            second.strategy_attempts,
+            [crate::FetchAttempt::ok("static")]
+        );
+        assert_eq!(cached_attempts, [crate::FetchAttempt::ok("static")]);
 
-        // 2. Failed static fetch propagates ["static"] into ConversionFailure.fetch_chain.
+        // 2. Failed static fetch propagates static(failed, reason) into ConversionFailure.
         let fail_server = Server::new(vec![Reply::text("not found").status(404)]);
-        let fail_url = fail_server.url("/missing");
+        let fail_url = fail_server.url("/missing?token=secret");
         let failure = crate::convert_with_context_detailed(
             &fail_url,
             crate::ConvertOptions {
@@ -6307,9 +6739,15 @@ mod cache_tests {
             crate::ConvertContext::default(),
         )
         .unwrap_err();
-        assert_eq!(failure.fetch_chain, ["static"]);
+        assert_eq!(failure.fetch_chain(), ["static"]);
+        assert_eq!(failure.fetch_attempts.len(), 1);
+        assert_eq!(failure.fetch_attempts[0].strategy, "static");
+        assert_eq!(failure.fetch_attempts[0].outcome, "failed");
+        let reason = failure.fetch_attempts[0].reason.as_deref().unwrap();
+        assert!(reason.starts_with("HTTP 404:"), "{reason}");
+        assert!(!reason.contains("secret"), "{reason}");
 
-        // 3. Explicit remote strategy failing over locally records ["jina", "static"].
+        // 3. Explicit remote strategy failing over locally records [jina(failed, reason), static(ok)].
         let local_server = Server::new(vec![Reply::html(
             "<html><body><article><h1>Local Fallback</h1><p>Read locally after chosen remote strategy was refused.</p></article></body></html>",
         )]);
@@ -6332,6 +6770,18 @@ mod cache_tests {
         .unwrap();
         assert_eq!(outcome.document().metadata["fetch_strategy"], "static");
         assert_eq!(outcome.strategy_chain, ["jina", "static"]);
+        assert_eq!(outcome.strategy_attempts.len(), 2);
+        assert_eq!(outcome.strategy_attempts[0].strategy, "jina");
+        assert_eq!(outcome.strategy_attempts[0].outcome, "failed");
+        assert!(
+            outcome.strategy_attempts[0].reason.is_some(),
+            "{:?}",
+            outcome.strategy_attempts
+        );
+        assert_eq!(
+            outcome.strategy_attempts[1],
+            crate::FetchAttempt::ok("static")
+        );
 
         // 4. Live CDP attach browser outcomes report "attach" while headless reports "playwright".
         let page = |url: &str| {
@@ -6368,7 +6818,7 @@ mod cache_tests {
         assert_eq!(headless.document().metadata["fetch_strategy"], "playwright");
         assert_eq!(headless.document().metadata["renderer"], "playwright");
 
-        // 5. Local file conversion leaves fetch_strategy None and fetch_chain empty.
+        // 5. Local file conversion leaves fetch_strategy None and fetch_chain/fetch_attempts empty.
         let file = dir.path().join("notes.txt");
         std::fs::write(&file, "Plain local text document.").unwrap();
         let file_out = crate::convert_with_context_detailed(
@@ -6382,31 +6832,91 @@ mod cache_tests {
         .unwrap();
         assert_eq!(file_out.fetch_strategy(), None);
         assert!(file_out.fetch_chain().is_empty());
+        assert!(file_out.fetch_attempts().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convert_detailed_records_both_static_and_playwright_failure_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_browser = dir.path().join("fake-chromium");
+        crate::test_scripts::write_executable(&fake_browser, "#!/bin/sh\nexit 1\n");
+
+        let mut cfg = config::defaults();
+        cfg["cache"]["global_dir"] = json!(dir.path().to_string_lossy().as_ref());
+        cfg["cache"]["enabled"] = json!(false);
+        cfg["fetch"]["remote_consent"] = json!("never");
+        cfg["fetch"]["playwright"]["executable_path"] =
+            json!(fake_browser.to_string_lossy().as_ref());
+
+        let js_server = Server::new(vec![Reply::html(
+            "<html><body><noscript>Please enable JavaScript to view this page.</noscript></body></html>",
+        )]);
+        let failure = crate::convert_with_context_detailed(
+            &js_server.url("/spa"),
+            crate::ConvertOptions {
+                config: Some(cfg),
+                ..Default::default()
+            },
+            crate::ConvertContext::default(),
+        )
+        .unwrap_err();
+        assert_eq!(failure.fetch_chain(), ["static", "playwright"]);
+        assert_eq!(failure.fetch_attempts.len(), 2);
+        assert_eq!(failure.fetch_attempts[0].strategy, "static");
+        assert_eq!(failure.fetch_attempts[0].outcome, "failed");
+        assert!(
+            failure.fetch_attempts[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("JavaScript")),
+            "{:?}",
+            failure.fetch_attempts
+        );
+        assert_eq!(failure.fetch_attempts[1].strategy, "playwright");
+        assert_eq!(failure.fetch_attempts[1].outcome, "failed");
+        assert!(
+            failure.fetch_attempts[1]
+                .reason
+                .as_deref()
+                .is_some_and(|r| !r.is_empty()),
+            "{:?}",
+            failure.fetch_attempts
+        );
     }
 
     #[test]
     fn trace_replace_last_dedups_and_auto_capture_probe_pdf_avoids_false_static_step() {
         // 1. Trace::replace_last_if avoids adjacent duplicates when a fallback hits a cached step.
         let dedup = Trace::default();
-        dedup.push("jina");
-        dedup.push("static");
+        dedup.record_ok("jina");
+        dedup.record_ok("static");
         dedup.replace_last_if("static", "jina");
-        assert_eq!(dedup.into_vec(), ["jina"]);
+        assert_eq!(dedup.into_attempts(), [crate::FetchAttempt::ok("jina")]);
 
         let replaced = Trace::default();
-        replaced.push("static");
+        replaced.record_ok("static");
         replaced.replace_last_if("static", "playwright");
-        assert_eq!(replaced.into_vec(), ["playwright"]);
+        assert_eq!(
+            replaced.into_attempts(),
+            [crate::FetchAttempt::ok("playwright")]
+        );
 
         let empty = Trace::default();
         empty.replace_last_if("static", "static");
-        assert_eq!(empty.into_vec(), ["static"]);
+        assert_eq!(empty.into_attempts(), [crate::FetchAttempt::ok("static")]);
 
         let untouched = Trace::default();
-        untouched.push("static");
-        untouched.push("playwright");
+        untouched.record_failed("static", JS_REQUIRED);
+        untouched.record_ok("playwright");
         untouched.replace_last_if("static", "jina");
-        assert_eq!(untouched.into_vec(), ["static", "playwright"]);
+        assert_eq!(
+            untouched.into_attempts(),
+            [
+                crate::FetchAttempt::failed("static", Some(JS_REQUIRED.into())),
+                crate::FetchAttempt::ok("playwright"),
+            ]
+        );
 
         // 2. "auto" with screenshot capture on an HTML page does NOT record "static" for probe_pdf.
         let dir = tempfile::tempdir().unwrap();
@@ -6425,7 +6935,7 @@ mod cache_tests {
         let html_server = Server::new(vec![Reply::html(
             "<html><body><article><h1>Capture Page</h1><p>Page that will render with browser screenshots.</p></article></body></html>",
         )]);
-        let mut html_chain = Vec::new();
+        let mut html_attempts = Vec::new();
         let html_err = fetch_with_runtime_traced(
             &html_server.url("/page"),
             &capture_cfg,
@@ -6434,14 +6944,20 @@ mod cache_tests {
             None,
             false,
             false,
-            &mut html_chain,
+            &mut html_attempts,
         );
         assert!(html_err.is_err());
-        assert_eq!(html_chain, ["playwright"]);
+        assert_eq!(
+            crate::fetch_chain_from_attempts(&html_attempts),
+            ["playwright"]
+        );
+        assert_eq!(html_attempts.len(), 1);
+        assert_eq!(html_attempts[0].outcome, "failed");
+        assert!(html_attempts[0].reason.is_some());
 
-        // 3. "auto" with screenshot capture on a PDF URL records ["static"].
+        // 3. "auto" with screenshot capture on a PDF URL records [static(ok)].
         let pdf_server = Server::new(vec![Reply::bytes("application/pdf", b"%PDF-1.4\n%%EOF\n")]);
-        let mut pdf_chain = Vec::new();
+        let mut pdf_attempts = Vec::new();
         let pdf_outcome = fetch_with_runtime_traced(
             &pdf_server.url("/doc.pdf"),
             &capture_cfg,
@@ -6450,15 +6966,19 @@ mod cache_tests {
             None,
             false,
             false,
-            &mut pdf_chain,
+            &mut pdf_attempts,
         )
         .unwrap();
-        assert_eq!(pdf_chain, ["static"]);
+        assert_eq!(pdf_attempts, [crate::FetchAttempt::ok("static")]);
         assert_eq!(pdf_outcome.strategy_chain, ["static"]);
+        assert_eq!(
+            pdf_outcome.strategy_attempts,
+            [crate::FetchAttempt::ok("static")]
+        );
 
-        // 4. "auto" with screenshot capture failing during probe_pdf records ["static"].
+        // 4. "auto" with screenshot capture failing during probe_pdf records [static(failed, reason)].
         let fail_server = Server::new(vec![Reply::text("not found").status(404)]);
-        let mut fail_chain = Vec::new();
+        let mut fail_attempts = Vec::new();
         let fail_err = fetch_with_runtime_traced(
             &fail_server.url("/gone"),
             &capture_cfg,
@@ -6467,10 +6987,19 @@ mod cache_tests {
             None,
             false,
             false,
-            &mut fail_chain,
+            &mut fail_attempts,
         );
         assert!(fail_err.is_err());
-        assert_eq!(fail_chain, ["static"]);
+        assert_eq!(fail_attempts.len(), 1);
+        assert_eq!(fail_attempts[0].strategy, "static");
+        assert_eq!(fail_attempts[0].outcome, "failed");
+        assert!(
+            fail_attempts[0]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("HTTP 404:")),
+            "{fail_attempts:?}"
+        );
     }
 }
 

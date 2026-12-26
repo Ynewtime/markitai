@@ -9,7 +9,7 @@ pub struct PreparedConversion {
     outcome: DetailedResult<ConversionOutput>,
     plan: output::PreparedOutput,
     usage: ConversionUsage,
-    fetch_chain: Vec<String>,
+    fetch_attempts: Vec<FetchAttempt>,
     /// The item's own conversion and publication time so far; time spent
     /// waiting for a publication group to commit is not part of it.
     worked: std::time::Duration,
@@ -60,7 +60,7 @@ fn prepare_inner(
 ) -> PreparedConversion {
     let started = Instant::now();
     let mut scope = None;
-    let mut fetch_chain = Vec::new();
+    let mut fetch_attempts = Vec::new();
     let mut plan = output::PreparedOutput::default();
     let result = convert_inner(
         source,
@@ -69,7 +69,7 @@ fn prepare_inner(
         context,
         Some(publication),
         &mut scope,
-        &mut fetch_chain,
+        &mut fetch_attempts,
         Some(&mut plan),
         None,
     );
@@ -80,13 +80,13 @@ fn prepare_inner(
     let outcome = result.map_err(|error| ConversionFailure {
         error,
         usage: usage.clone(),
-        fetch_chain: fetch_chain.clone(),
+        fetch_attempts: fetch_attempts.clone(),
     });
     PreparedConversion {
         outcome,
         plan,
         usage,
-        fetch_chain,
+        fetch_attempts,
         worked: started.elapsed(),
     }
 }
@@ -114,14 +114,14 @@ impl PreparedConversion {
             mut outcome,
             plan,
             usage,
-            fetch_chain,
+            fetch_attempts,
             worked,
         } = self;
         let finalizing = Instant::now();
         plan.finalize().map_err(|error| ConversionFailure {
             error,
             usage,
-            fetch_chain,
+            fetch_attempts,
         })?;
         if let Ok(output) = &mut outcome {
             output.duration = (worked + finalizing.elapsed()).as_secs_f64();
@@ -134,7 +134,7 @@ impl PreparedConversion {
         ConversionFailure {
             error,
             usage: self.usage,
-            fetch_chain: self.fetch_chain,
+            fetch_attempts: self.fetch_attempts,
         }
     }
 

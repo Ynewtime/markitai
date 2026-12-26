@@ -4,7 +4,8 @@ use super::{
     security::Trusted,
     store, transaction,
     types::{
-        ApiError, ApiResult, Item, JobOptions, RerunFailure, RerunOperation as Operation, now,
+        ApiError, ApiResult, FetchAttempt, Item, JobOptions, RerunFailure,
+        RerunOperation as Operation, now,
     },
 };
 use crate::diagnostics::AttemptDiagnostics;
@@ -31,19 +32,58 @@ use std::{
 /// browser-captured HTML (`captured_html`).
 const BUILTIN_BROWSER_STRATEGY: &str = "builtin_browser";
 
-/// Ordered fallback chain for an in-place `captured_html` retry: preserves and
-/// appends `"builtin_browser"` when failing over from a failed URL item with a
-/// prior chain (without double-appending), and starts fresh otherwise.
-fn captured_html_chain(prior: &Item) -> Vec<String> {
-    if prior.status == "error" && !prior.fetch_chain.is_empty() {
-        let mut chain = prior.fetch_chain.clone();
-        if chain.last().map(String::as_str) != Some(BUILTIN_BROWSER_STRATEGY) {
-            chain.push(BUILTIN_BROWSER_STRATEGY.to_owned());
-        }
-        chain
-    } else {
-        vec![BUILTIN_BROWSER_STRATEGY.to_owned()]
+/// Prior failed attempts to preserve before a `captured_html` retry on a failed
+/// URL item. Falls back to synthesizing failed attempts from legacy `fetch_chain`
+/// (attaching concise `prior.error` to the final failed entry) when `fetch_attempts`
+/// was not recorded.
+fn prior_failed_attempts(prior: &Item) -> Vec<FetchAttempt> {
+    if prior.status != "error" {
+        return Vec::new();
     }
+    if !prior.fetch_attempts.is_empty() {
+        return prior.fetch_attempts.clone();
+    }
+    if prior.fetch_chain.is_empty() {
+        return Vec::new();
+    }
+    let last_index = prior.fetch_chain.len() - 1;
+    let last_reason = prior
+        .error
+        .as_deref()
+        .map(markitai_core::summarize_attempt_reason)
+        .filter(|reason| !reason.is_empty());
+    prior
+        .fetch_chain
+        .iter()
+        .enumerate()
+        .map(|(index, strategy)| {
+            FetchAttempt::failed(
+                strategy.clone(),
+                if index == last_index {
+                    last_reason.clone()
+                } else {
+                    None
+                },
+            )
+        })
+        .collect()
+}
+
+/// Ordered attempt trace for an in-place `captured_html` retry: preserves prior
+/// failed steps when failing over from an errored URL item and appends (or
+/// replaces a trailing) `builtin_browser` step without double-appending; starts
+/// fresh with `[builtin_browser]` when retrying an already-completed URL item.
+fn captured_html_attempts(prior: &Item, final_attempt: FetchAttempt) -> Vec<FetchAttempt> {
+    let mut attempts = prior_failed_attempts(prior);
+    if attempts
+        .last()
+        .is_some_and(|last| last.strategy == BUILTIN_BROWSER_STRATEGY)
+    {
+        *attempts.last_mut().unwrap() = final_attempt;
+    } else {
+        attempts.push(final_attempt);
+    }
+    attempts
 }
 
 /// Largest browser-captured HTML accepted on a URL item's in-place retry (50 MiB).
@@ -615,6 +655,7 @@ pub(super) async fn retry(
             item.page_sources.clear();
             item.fetch_strategy = None;
             item.fetch_chain.clear();
+            item.fetch_attempts.clear();
             item.remote_processing = opts
                 .remote_disclosure()
                 .or_else(|| prior.remote_processing.clone());
@@ -752,11 +793,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
         let _permit = permit;
         let started = Instant::now();
         let mut attempt_usage = markitai_core::ConversionUsage::default();
-        let mut attempt_fetch_chain = if work.captured_html.is_some() && work.prior.kind == "url" {
-            captured_html_chain(&work.prior)
-        } else {
-            Vec::new()
-        };
+        let mut attempt_fetch_attempts: Vec<FetchAttempt> = Vec::new();
         let result = (|| -> ApiResult<()> {
             let stage = transaction::stage(&worker.folder).map_err(ApiError::internal)?;
             let out = stage.path().join("out");
@@ -858,7 +895,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                     // Later checks and file publication can fail after the provider completed.
                     attempt_usage = result.usage.clone();
                     if work.captured_html.is_none() && work.prior.kind == "url" {
-                        attempt_fetch_chain = result.fetch_chain().to_vec();
+                        attempt_fetch_attempts = result.fetch_attempts().to_vec();
                     }
                     result
                 }
@@ -873,15 +910,26 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                     item.skip_reason = Some("image_only".into());
                     item.error = Some("skipped (image_only)".into());
                     item.fetch_strategy = None;
-                    item.fetch_chain = if work.prior.kind == "url" {
-                        if work.captured_html.is_some() {
-                            std::mem::take(&mut attempt_fetch_chain)
+                    if work.prior.kind == "url" {
+                        let attempts = if work.captured_html.is_some() {
+                            captured_html_attempts(
+                                &work.prior,
+                                FetchAttempt::failed(
+                                    BUILTIN_BROWSER_STRATEGY,
+                                    Some(markitai_core::summarize_attempt_reason(
+                                        &failure.error.to_string(),
+                                    )),
+                                ),
+                            )
                         } else {
-                            failure.fetch_chain
-                        }
+                            failure.fetch_attempts
+                        };
+                        item.fetch_chain = markitai_core::fetch_chain_from_attempts(&attempts);
+                        item.fetch_attempts = attempts;
                     } else {
-                        Vec::new()
-                    };
+                        item.fetch_chain.clear();
+                        item.fetch_attempts.clear();
+                    }
                     item.diagnostics = AttemptDiagnostics::completed(
                         work.operation.diagnostic_operation(),
                         failure.usage,
@@ -901,7 +949,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                 Err(failure) => {
                     attempt_usage = failure.usage;
                     if work.captured_html.is_none() && work.prior.kind == "url" {
-                        attempt_fetch_chain = failure.fetch_chain;
+                        attempt_fetch_attempts = failure.fetch_attempts;
                     }
                     return Err(ApiError::new(
                         500,
@@ -1095,7 +1143,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                 .collect();
             data.assets.insert(work.prior.item_id.clone(), assets);
             let converted_strategy = converted.fetch_strategy().map(str::to_owned);
-            let converted_chain = converted.fetch_chain().to_vec();
+            let converted_attempts = converted.fetch_attempts().to_vec();
             let item = &mut data.items[work.index];
             item.status = "done".into();
             item.output = selected;
@@ -1120,15 +1168,23 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
             item.page_sources = converted.page_sources;
             if work.prior.kind == "url" {
                 if work.captured_html.is_some() {
+                    let attempts = captured_html_attempts(
+                        &work.prior,
+                        FetchAttempt::ok(BUILTIN_BROWSER_STRATEGY),
+                    );
                     item.fetch_strategy = Some(BUILTIN_BROWSER_STRATEGY.into());
-                    item.fetch_chain = std::mem::take(&mut attempt_fetch_chain);
+                    item.fetch_chain = markitai_core::fetch_chain_from_attempts(&attempts);
+                    item.fetch_attempts = attempts;
                 } else {
                     item.fetch_strategy = converted_strategy;
-                    item.fetch_chain = converted_chain;
+                    item.fetch_chain =
+                        markitai_core::fetch_chain_from_attempts(&converted_attempts);
+                    item.fetch_attempts = converted_attempts;
                 }
             } else {
                 item.fetch_strategy = None;
                 item.fetch_chain.clear();
+                item.fetch_attempts.clear();
             }
             worker
                 .retry_pending
@@ -1140,6 +1196,17 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
             Ok(())
         })();
         if let Err(error) = result {
+            let failure_attempts = if work.captured_html.is_some() && work.prior.kind == "url" {
+                captured_html_attempts(
+                    &work.prior,
+                    FetchAttempt::failed(
+                        BUILTIN_BROWSER_STRATEGY,
+                        Some(markitai_core::summarize_attempt_reason(&error.detail)),
+                    ),
+                )
+            } else {
+                attempt_fetch_attempts
+            };
             let diagnostics = AttemptDiagnostics::failed(
                 work.operation.diagnostic_operation(),
                 error.detail.clone(),
@@ -1153,7 +1220,7 @@ async fn run(state: Arc<State>, job: Arc<Job>, work: Work) {
                 RerunFailure::new(work.operation, error.reason, error.detail),
                 started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                 diagnostics,
-                attempt_fetch_chain,
+                failure_attempts,
             );
         }
     })
@@ -1184,7 +1251,7 @@ fn failed(
     failure: RerunFailure,
     duration: u64,
     diagnostics: Option<AttemptDiagnostics>,
-    fetch_chain: Vec<String>,
+    fetch_attempts: Vec<FetchAttempt>,
 ) {
     let mut data = job.data.lock().unwrap();
     let restore = data.persistence_error.is_none()
@@ -1212,11 +1279,13 @@ fn failed(
         item.error_code = Some(failure.error_code);
         item.rerun_failure = None;
         item.fetch_strategy = None;
-        item.fetch_chain = if prior.kind == "url" {
-            fetch_chain
+        if prior.kind == "url" {
+            item.fetch_chain = markitai_core::fetch_chain_from_attempts(&fetch_attempts);
+            item.fetch_attempts = fetch_attempts;
         } else {
-            Vec::new()
-        };
+            item.fetch_chain.clear();
+            item.fetch_attempts.clear();
+        }
         item.finished_at = Some(now());
         item.duration_ms = Some(duration);
     }

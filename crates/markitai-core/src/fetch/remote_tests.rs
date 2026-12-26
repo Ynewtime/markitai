@@ -1572,6 +1572,7 @@ fn a_zhihu_login_wall_from_jina_fails_with_the_site_aware_refusal_and_every_serv
         chain::Attempts {
             static_fetch: &mut || Err(local.take().expect("one static request")),
             browser_ready: &|| false,
+            browser_strategy: "playwright",
             render: &mut |_| unreachable!("the static refusal ends the local steps"),
             remote_ready: &mut |service| match service {
                 Service::Cloudflare => chain::Readiness::SkipService,
@@ -1781,6 +1782,7 @@ fn a_zhihu_json_refusal_cloudflare_rendered_fails_with_every_service_and_why() {
             chain::Attempts {
                 static_fetch: &mut || Err(local.take().expect("one static request")),
                 browser_ready: &|| false,
+                browser_strategy: "playwright",
                 render: &mut |_| unreachable!("the static refusal ends the local steps"),
                 remote_ready: &mut |_| chain::Readiness::Ready,
                 remote: &mut |service| {

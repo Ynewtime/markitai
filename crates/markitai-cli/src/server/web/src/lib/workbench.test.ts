@@ -333,3 +333,24 @@ test("a phone window keeps Stop as a button while the other secondary actions fo
   );
   assert.deepEqual(headerActs(shown, false), { inline: shown, folded: [] });
 });
+
+test("URL item payloads carry fetch_attempts cleanly while file items leave attempts empty", () => {
+  const urlRow = item("j", "u1", {
+    kind: "url",
+    name: "https://example.com/post",
+    fetch_strategy: "playwright",
+    fetch_chain: ["static", "playwright"],
+    fetch_attempts: [
+      { strategy: "static", outcome: "failed", reason: "Page requires JavaScript rendering (empty shell)" },
+      { strategy: "playwright", outcome: "ok" },
+    ],
+  });
+  assert.equal(urlRow.fetchStrategy, "playwright");
+  assert.deepEqual(urlRow.fetchAttempts, [
+    { strategy: "static", outcome: "failed", reason: "Page requires JavaScript rendering (empty shell)" },
+    { strategy: "playwright", outcome: "ok", reason: null },
+  ]);
+  const fileRow = item("j", "f1");
+  assert.equal(fileRow.fetchStrategy, null);
+  assert.deepEqual(fileRow.fetchAttempts, []);
+});

@@ -3094,16 +3094,6 @@ main:focus {
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
 }
-.insp-val-output {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 8px;
-}
-.insp-output-name {
-  min-width: 0;
-  max-width: 100%;
-}
 .insp-val-num {
   font-variant-numeric: tabular-nums;
 }
@@ -3162,53 +3152,96 @@ main:focus {
 }
 .strategy-tip {
   display: grid;
-  gap: 6px;
+  gap: 8px;
+  min-width: 132px;
+  max-width: 316px;
 }
 .strategy-tip-head {
   font-size: var(--text-xs);
   font-weight: 500;
+  line-height: 1.3;
   color: var(--text-3);
+  letter-spacing: 0.01em;
 }
-.strategy-tip-chain {
+.strategy-tip-steps {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.strategy-tip-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 8px;
+  position: relative;
+}
+.strategy-tip-row:not(:last-child) {
+  padding-bottom: 10px;
+}
+.strategy-tip-rail {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
+  justify-content: center;
 }
-.strategy-tip-entry {
+.strategy-tip-row:not(:last-child) .strategy-tip-rail::after {
+  content: "";
+  position: absolute;
+  top: 19px;
+  bottom: 1px;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-0.5px);
+  background: var(--hairline-strong);
+}
+.strategy-tip-node {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-}
-.strategy-tip-arrow {
-  color: var(--text-3);
-  font-size: var(--text-xs);
-  user-select: none;
-}
-.strategy-tip-step {
-  padding: 1px 6px;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 999px;
   border: 1px solid var(--hairline);
-  border-radius: var(--r-box);
-  background: var(--strip);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--text-2);
 }
-.strategy-tip-step.is-final {
-  border-color: var(--hairline-strong);
-  color: var(--text-1);
-  font-weight: 600;
-}
-.strategy-tip-step.is-failed {
-  border-color: color-mix(in srgb, var(--err) 28%, var(--hairline));
+.strategy-tip-row.is-failed .strategy-tip-node {
+  border-color: color-mix(in srgb, var(--err) 26%, var(--hairline));
   background: var(--err-wash);
   color: var(--err);
-  font-weight: 600;
 }
-.strategy-tip-note {
-  font-size: var(--text-xs);
+.strategy-tip-row.is-ok .strategy-tip-node {
+  border-color: color-mix(in srgb, var(--success) 30%, var(--hairline));
+  background: var(--callout-tip-bg);
+  color: var(--success);
+}
+.strategy-tip-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.strategy-tip-name {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.strategy-tip-row.is-ok .strategy-tip-name {
+  font-weight: 600;
+  color: var(--text-1);
+}
+.strategy-tip-row.is-failed .strategy-tip-name {
+  font-weight: 500;
   color: var(--text-2);
-  line-height: 1.5;
+}
+.strategy-tip-reason {
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
 }
 .insp-card-req {
   padding: 6px 14px;
@@ -11434,10 +11467,6 @@ a.btn.config-bookmarklet-link:not(:disabled):not([aria-disabled="true"]):active 
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
-}
-.config-relay-empty {
-  font-size: var(--text-sm);
-  color: var(--text-3);
 }
 .config-relay-box {
   display: flex;

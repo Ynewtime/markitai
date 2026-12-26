@@ -517,6 +517,28 @@ fn read_job(path: &Path) -> Value {
             );
             item_keys.push("fetch_chain");
         }
+        if let Some(attempts) = item.get("fetch_attempts") {
+            assert_eq!(item["kind"], "url", "{item}");
+            let entries = attempts.as_array().unwrap();
+            assert!(!entries.is_empty(), "{item}");
+            for entry in entries {
+                let obj = entry.as_object().unwrap();
+                assert!(
+                    obj.get("strategy")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()),
+                    "{item}"
+                );
+                let outcome = obj.get("outcome").and_then(Value::as_str).unwrap();
+                assert!(matches!(outcome, "ok" | "failed"), "{item}");
+                if outcome == "ok" {
+                    assert!(obj.get("reason").is_none(), "{item}");
+                } else if let Some(reason) = obj.get("reason") {
+                    assert!(reason.as_str().is_some_and(|s| !s.is_empty()), "{item}");
+                }
+            }
+            item_keys.push("fetch_attempts");
+        }
         if let Some(diagnostics) = item.get("diagnostics") {
             item_keys.push("diagnostics");
             keys(diagnostics, &["last_attempt"]);

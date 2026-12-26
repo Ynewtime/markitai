@@ -538,8 +538,13 @@ async fn convert_one(
             let fetch_strategy = (item.kind == "url")
                 .then(|| result.fetch_strategy().map(str::to_owned))
                 .flatten();
+            let fetch_attempts = if item.kind == "url" {
+                result.fetch_attempts().to_vec()
+            } else {
+                Vec::new()
+            };
             let fetch_chain = if item.kind == "url" {
-                result.fetch_chain().to_vec()
+                markitai_core::fetch_chain_from_attempts(&fetch_attempts)
             } else {
                 Vec::new()
             };
@@ -562,6 +567,7 @@ async fn convert_one(
             item.page_sources = result.page_sources;
             item.fetch_strategy = fetch_strategy;
             item.fetch_chain = fetch_chain;
+            item.fetch_attempts = fetch_attempts;
             item.output = result
                 .llm_output_path
                 .or(result.output_path)
@@ -585,22 +591,28 @@ async fn convert_one(
             item.skip_reason = Some("image_only".into());
             item.error = Some("skipped (image_only)".into());
             item.fetch_strategy = None;
-            item.fetch_chain = if item.kind == "url" {
-                failure.fetch_chain
+            if item.kind == "url" {
+                item.fetch_chain =
+                    markitai_core::fetch_chain_from_attempts(&failure.fetch_attempts);
+                item.fetch_attempts = failure.fetch_attempts;
             } else {
-                Vec::new()
-            };
+                item.fetch_chain.clear();
+                item.fetch_attempts.clear();
+            }
         }
         Ok(Err(failure)) => {
             item.status = "error".into();
             let message = failure.error.to_string();
             item.error_code = Some(failure.code().into());
             item.fetch_strategy = None;
-            item.fetch_chain = if item.kind == "url" {
-                failure.fetch_chain
+            if item.kind == "url" {
+                item.fetch_chain =
+                    markitai_core::fetch_chain_from_attempts(&failure.fetch_attempts);
+                item.fetch_attempts = failure.fetch_attempts;
             } else {
-                Vec::new()
-            };
+                item.fetch_chain.clear();
+                item.fetch_attempts.clear();
+            }
             item.diagnostics =
                 AttemptDiagnostics::failed(Operation::Convert, message.clone(), failure.usage);
             item.error = Some(message);
@@ -611,6 +623,7 @@ async fn convert_one(
             item.error_code = Some("internal_error".into());
             item.fetch_strategy = None;
             item.fetch_chain.clear();
+            item.fetch_attempts.clear();
         }
     }
     let id = item.item_id.clone();

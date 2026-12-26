@@ -401,6 +401,7 @@ pub(crate) fn outcome(document: Document) -> FetchOutcome {
         view: None,
         authenticated: false,
         strategy_chain: Vec::new(),
+        strategy_attempts: Vec::new(),
     }
 }
 

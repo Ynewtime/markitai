@@ -31,6 +31,30 @@ export async function settleCurrentJobSnapshot(
   if (snapshot.status !== "running") complete(snapshot);
 }
 
+export interface FetchAttempt {
+  strategy: string;
+  outcome: "ok" | "failed";
+  reason: string | null;
+}
+
+function normalizeFetchAttempts(raw: ItemPayload["fetch_attempts"]): FetchAttempt[] {
+  if (!Array.isArray(raw)) return [];
+  const attempts: FetchAttempt[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const strategy = typeof entry.strategy === "string" ? entry.strategy.trim() : "";
+    if (!strategy) continue;
+    const outcome = entry.outcome === "failed" ? "failed" : entry.outcome === "ok" ? "ok" : null;
+    if (!outcome) continue;
+    const reason =
+      outcome === "failed" && typeof entry.reason === "string" && entry.reason.trim()
+        ? entry.reason.trim()
+        : null;
+    attempts.push({ strategy, outcome, reason });
+  }
+  return attempts;
+}
+
 export interface SessionItem {
   /** `${jobId}/${itemId}` */
   key: string;
@@ -66,6 +90,8 @@ export interface SessionItem {
   fetchStrategy?: string | null;
   /** Ordered attempted fetch strategies for a URL item (e.g. ["static", "playwright"]). */
   fetchChain?: string[];
+  /** Ordered per-step fetch attempts with failure/fallback reasons for a URL item. */
+  fetchAttempts?: FetchAttempt[];
   /** Upload size: reported by the backend, else known to this tab (files only). */
   sizeBytes: number | null;
   /** When this tab first saw the item running, for the live timer. */
@@ -116,6 +142,7 @@ export function seedItem(jobId: string, seed: Seed): SessionItem {
     models: [],
     fetchStrategy: null,
     fetchChain: [],
+    fetchAttempts: [],
     sizeBytes: seed.sizeBytes,
     startedAt: null,
   };
@@ -158,6 +185,7 @@ export function mergeItem(previous: SessionItem, payload: ItemPayload, now: numb
     fetchChain: Array.isArray(payload.fetch_chain)
       ? payload.fetch_chain.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim())
       : [],
+    fetchAttempts: normalizeFetchAttempts(payload.fetch_attempts),
     sizeBytes: typeof payload.source_size === "number" ? payload.source_size : previous.sizeBytes,
     startedAt,
   };
@@ -190,6 +218,7 @@ export function requeued(item: SessionItem, operation: "retry" | "enhance"): Ses
     models: [],
     fetchStrategy: null,
     fetchChain: [],
+    fetchAttempts: [],
     startedAt: null,
   };
 }

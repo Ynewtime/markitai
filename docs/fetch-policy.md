@@ -43,7 +43,7 @@ flowchart TD
 
 A local-only URL is private, carries credentials, or matches `local_only_patterns` or `NO_PROXY` ([below](#remote-readers-and-local-only-urls)); this also wins over a custom order.
 
-For each URL conversion, markitai tracks the ordered list of attempted strategies (`fetch_chain`) alongside the final winning strategy (`fetch_strategy`: `static`, `playwright`, `attach`, `vxtwitter`, `defuddle`, `jina`, `cloudflare`, or `builtin_browser` on desktop browser-captured retries). Both optional fields are recorded on `markitai serve` URL items and CLI `--record-history` archives (omitted for local files), and the workbench **Details** view displays the final strategy with the full `→` fallback chain on hover, focus, or tap (including attempted chains on failed URLs).
+For each URL conversion, markitai tracks the ordered list of attempted strategies (`fetch_chain`), per-step outcomes and concise failure reasons (`fetch_attempts`: `{ strategy, outcome, reason? }`), and the final winning strategy (`fetch_strategy`: `static`, `playwright`, `attach`, `vxtwitter`, `defuddle`, `jina`, `cloudflare`, or `builtin_browser` on desktop browser-captured retries). These optional fields are recorded on `markitai serve` URL items and CLI `--record-history` archives (omitted for local files), and the workbench **Details** view displays the final strategy with a vertical stepped fallback timeline and per-step failure reasons on hover, focus, or tap (including attempted steps on failed URLs).
 
 ### Default Order
 

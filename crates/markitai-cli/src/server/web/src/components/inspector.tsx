@@ -15,7 +15,7 @@ import { isDesktopRelayAvailable } from "../lib/page-capture.ts";
 import { extractBaseDomain } from "../lib/relay-session.ts";
 import { counts, isFailed, isStopped, presetOf, submissionLabel, type ConvJob, type LabelWords } from "../lib/conversions.ts";
 import { costState, fmtUsd, itemCost, itemCostPhase, totalCost, totalCostPhase, type CostState } from "../lib/cost.ts";
-import { basename, displayName, fmtBytes, fmtDateTime, fmtDay, localeTag, readable, timestampMs } from "../lib/format.ts";
+import { displayName, fmtBytes, fmtDateTime, fmtDay, localeTag, readable, timestampMs } from "../lib/format.ts";
 import { cardFacts, parseFrontMatter } from "../lib/frontmatter.ts";
 import { FrontCard } from "./front-matter.tsx";
 import { loadArtifactImages, renderMarkdown, splitFrontmatter, type ImageLoads } from "../lib/markdown.ts";
@@ -30,7 +30,6 @@ import { batchRequestView, ranApart, requestView, sharedRun, wrapUnits, type Req
 import { cachedExcerpt, loadExcerpt, resultKey, sourceStart } from "../lib/results.ts";
 import { canRetry, isPreviewable, type SessionItem } from "../lib/session.ts";
 import type { MenuDanger } from "./action-menu.tsx";
-import { FileName } from "./file-name.tsx";
 import { HelpTooltip } from "./help-tooltip.tsx";
 import { Duration, type Glyph, glyphOf, StatusGlyph, statusWord, useElapsed } from "./item-bits.tsx";
 import type { IconName } from "./icon-paths.ts";
@@ -619,11 +618,17 @@ export function ItemInspector({
   const { t, locale } = ctx;
   const glyph = glyphOf(item);
   const elapsed = useElapsed(item.status === "running" ? item.startedAt : null);
-  const result = cachedExcerpt(resultKey(item));
+  const needsFrontmatterStrategy =
+    item.kind === "url" &&
+    item.status === "done" &&
+    !item.fetchStrategy &&
+    !(item.fetchChain?.length) &&
+    !(item.fetchAttempts?.length);
+  const result = needsFrontmatterStrategy ? cachedExcerpt(resultKey(item)) : null;
   const [, rerender] = useState(0);
-  // The facts that come from the result (output size, images) appear once it is read.
+  // Legacy backends omit API strategy fields; load the excerpt once to read frontmatter fetch_strategy.
   useEffect(() => {
-    if (!isPreviewable(item) || result) return;
+    if (!needsFrontmatterStrategy || !isPreviewable(item) || result) return;
     let stale = false;
     loadExcerpt(item, ctx.excerpts).then(
       () => !stale && rerender((value) => value + 1),
@@ -632,30 +637,23 @@ export function ItemInspector({
     return () => {
       stale = true;
     };
-  }, [resultKey(item)]);
-  const artifacts = result?.artifacts ?? [];
-  const output = item.output ? artifacts.find((artifact) => artifact.relpath === item.output) : undefined;
-  const images = artifacts.filter((artifact) => /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(artifact.relpath) && !artifact.relpath.includes("/screenshots/")).length;
-  const shots = artifacts.filter((artifact) => artifact.relpath.includes("/screenshots/")).length;
-  const base = item.llmEnhanced ? artifacts.find((artifact) => artifact.relpath.endsWith(".md") && !artifact.relpath.endsWith(".llm.md")) : undefined;
+  }, [resultKey(item), needsFrontmatterStrategy]);
   const failed = isFailed(item);
   const problem = failed || item.rerunFailure ? itemErrorText(locale, { error: item.rerunFailure?.error ?? item.error, error_code: item.rerunFailure?.error_code ?? item.errorCode, kind: item.kind }) : null;
   const notices = useMemo(() => groupNotices(noticeEntries(item)), [item.warnings, item.key, item.name]);
   const cost = itemCost(item);
   const kept = keptUntil(ctx, item.finishedAt);
-  const also = [
-    base ? t.alsoBase(basename(base.relpath)) : null,
-    images > 0 ? t.imagesSaved(images) : null,
-    shots > 0 ? t.screenshotsSaved(shots) : null,
-  ].filter(Boolean);
   const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
   const frontmatterStrategy = useMemo(() => {
-    if (item.kind !== "url" || item.status !== "done" || item.fetchStrategy || (item.fetchChain?.length ?? 0) > 0 || !result) return null;
+    if (!needsFrontmatterStrategy || !result) return null;
     const fm = parseFrontMatter(splitFrontmatter(result.markdown).frontmatter);
     return fm?.fields.find(([key]) => key === "fetch_strategy")?.[1] ?? null;
-  }, [result, item.kind, item.status, item.fetchStrategy, item.fetchChain]);
-  const strategy = useMemo(() => resolveItemStrategy(item, frontmatterStrategy), [item.kind, item.status, item.fetchStrategy, item.fetchChain, frontmatterStrategy]);
-  const strategyTip = useMemo(() => (strategy ? strategyTooltipSummary(t, strategy) : null), [t, strategy]);
+  }, [needsFrontmatterStrategy, result]);
+  const strategy = useMemo(
+    () => resolveItemStrategy(item, frontmatterStrategy),
+    [item.kind, item.status, item.error, item.fetchStrategy, item.fetchChain, item.fetchAttempts, frontmatterStrategy],
+  );
+  const strategyTip = useMemo(() => (strategy ? strategyTooltipSummary(t, locale, strategy) : null), [t, locale, strategy]);
   const request = requestOf(ctx, { inputs: [item.name], options: item.options ?? job?.options, settings: item.settings ?? (item.options ? null : job?.settings), url: item.kind === "url", origin: job?.origin ?? "web" });
   const [requestOpen, toggleRequest] = useRequestOpen();
   const statusLabel = itemStatusLabel(t, item, glyph);
@@ -745,6 +743,24 @@ export function ItemInspector({
                 {item.sizeBytes !== null && <span class="fact-dim"> {fmtBytes(item.sizeBytes)}</span>}
               </dd>
             </div>
+            {(item.models.length > 0 || (item.llmEnhanced && cost.kind !== "none")) && (
+              <div class="insp-row">
+                <dt>{t.factModels}</dt>
+                <dd class="mono">{item.models.length ? item.models.join(", ") : t.modelsNotReported}</dd>
+              </div>
+            )}
+            {!request && legacyOptions && (
+              <div class="insp-row">
+                <dt>{t.factOptions}</dt>
+                <dd>{legacyOptions}</dd>
+              </div>
+            )}
+            {item.finishedAt && (
+              <div class="insp-row">
+                <dt>{t.factFinished}</dt>
+                <dd class="insp-val-num">{fmtWhen(item.finishedAt, locale)}</dd>
+              </div>
+            )}
             {strategy && strategyTip && (
               <div class="insp-row">
                 <dt>{t.factStrategy}</dt>
@@ -754,23 +770,24 @@ export function ItemInspector({
                     content={
                       <div class="strategy-tip">
                         <div class="strategy-tip-head">{strategyTip.heading}</div>
-                        <div class="strategy-tip-chain" aria-hidden="true">
-                          {strategy.chain.map((step, index) => {
-                            const isLast = index === strategy.chain.length - 1;
-                            const stepClass = isLast
-                              ? strategy.failed
-                                ? "strategy-tip-step is-failed"
-                                : "strategy-tip-step is-final"
-                              : "strategy-tip-step";
-                            return (
-                              <span key={`${index}-${step}`} class="strategy-tip-entry">
-                                {index > 0 && <span class="strategy-tip-arrow">→</span>}
-                                <code class={stepClass}>{step}</code>
+                        <ol class="strategy-tip-steps" aria-hidden="true">
+                          {strategyTip.steps.map((step, index) => (
+                            <li
+                              key={`${index}-${step.strategy}`}
+                              class={step.outcome === "ok" ? "strategy-tip-row is-ok" : "strategy-tip-row is-failed"}
+                            >
+                              <span class="strategy-tip-rail">
+                                <span class="strategy-tip-node">
+                                  <Icon name={step.outcome === "ok" ? "Check" : "X"} size={10} />
+                                </span>
                               </span>
-                            );
-                          })}
-                        </div>
-                        <p class="strategy-tip-note">{strategyTip.note}</p>
+                              <div class="strategy-tip-content">
+                                <code class="strategy-tip-name">{step.strategy}</code>
+                                {step.reason && <span class="strategy-tip-reason">{step.reason}</span>}
+                              </div>
+                            </li>
+                          ))}
+                        </ol>
                       </div>
                     }
                   >
@@ -790,42 +807,6 @@ export function ItemInspector({
                     )}
                   </HelpTooltip>
                 </dd>
-              </div>
-            )}
-            {item.output && (
-              <div class="insp-row">
-                <dt>{t.factOutput}</dt>
-                <dd class="insp-val-output">
-                  <span class="mono insp-output-name">
-                    <FileName name={basename(item.output)} />
-                  </span>
-                  {output && <span class="fact-dim fact-size">{fmtBytes(output.size)}</span>}
-                  {also.length > 0 && <span class="fact-dim">· {also.join(" · ")}</span>}
-                </dd>
-              </div>
-            )}
-            {!item.output && also.length > 0 && (
-              <div class="insp-row">
-                <dt>{t.factAlso}</dt>
-                <dd>{also.join(" · ")}</dd>
-              </div>
-            )}
-            {(item.models.length > 0 || (item.llmEnhanced && cost.kind !== "none")) && (
-              <div class="insp-row">
-                <dt>{t.factModels}</dt>
-                <dd class="mono">{item.models.length ? item.models.join(", ") : t.modelsNotReported}</dd>
-              </div>
-            )}
-            {!request && legacyOptions && (
-              <div class="insp-row">
-                <dt>{t.factOptions}</dt>
-                <dd>{legacyOptions}</dd>
-              </div>
-            )}
-            {item.finishedAt && (
-              <div class="insp-row">
-                <dt>{t.factFinished}</dt>
-                <dd class="insp-val-num">{fmtWhen(item.finishedAt, locale)}</dd>
               </div>
             )}
           </dl>

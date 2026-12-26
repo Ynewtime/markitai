@@ -101,6 +101,12 @@ export interface RerunFailure {
   failed_at: string;
 }
 
+export interface FetchAttemptPayload {
+  strategy: string;
+  outcome: "ok" | "failed";
+  reason?: string | null;
+}
+
 export interface ItemPayload {
   /** This item's saved selections, without permission for another request. Older servers omit it. */
   options?: JobOptions;
@@ -139,6 +145,8 @@ export interface ItemPayload {
   fetch_strategy?: string | null;
   /** Ordered list of attempted fetch strategies for a URL item (present on both success and failure when recorded). */
   fetch_chain?: string[];
+  /** Ordered per-step fetch attempts with concise failure/fallback reasons for a URL item. */
+  fetch_attempts?: FetchAttemptPayload[];
   /** A PDF's pages, each with where its text came from; empty otherwise. Older servers omit it. */
   page_sources?: PageSource[];
 }

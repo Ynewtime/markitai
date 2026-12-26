@@ -418,6 +418,7 @@ pub(super) fn link_items(links: &[String], first: usize) -> Vec<RunItem> {
             fetch_cache_hit: false,
             fetch_strategy: None,
             fetch_chain: Vec::new(),
+            fetch_attempts: Vec::new(),
             page_sources: Vec::new(),
         })
         .collect()

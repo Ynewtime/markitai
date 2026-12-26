@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn item_schema_documents_optional_fetch_strategy_and_chain() {
+    fn item_schema_documents_optional_fetch_strategy_chain_and_attempts() {
         let document = parsed();
         let item = &document["components"]["schemas"]["Item"];
         let required: BTreeSet<&str> = item["required"]
@@ -338,13 +338,34 @@ mod tests {
         let properties = item["properties"].as_object().unwrap();
         assert!(properties.contains_key("fetch_strategy"));
         assert!(properties.contains_key("fetch_chain"));
+        assert!(properties.contains_key("fetch_attempts"));
         assert!(!required.contains("fetch_strategy"));
         assert!(!required.contains("fetch_chain"));
+        assert!(!required.contains("fetch_attempts"));
         assert_eq!(
             properties["fetch_strategy"]["type"],
             serde_json::json!(["string", "null"])
         );
         assert_eq!(properties["fetch_chain"]["type"], "array");
         assert_eq!(properties["fetch_chain"]["items"]["type"], "string");
+        assert_eq!(properties["fetch_attempts"]["type"], "array");
+        assert_eq!(
+            properties["fetch_attempts"]["items"]["$ref"],
+            "#/components/schemas/FetchAttempt"
+        );
+        let attempt = &document["components"]["schemas"]["FetchAttempt"];
+        assert_eq!(
+            attempt["required"],
+            serde_json::json!(["strategy", "outcome"])
+        );
+        assert_eq!(attempt["properties"]["strategy"]["type"], "string");
+        assert_eq!(
+            attempt["properties"]["outcome"]["enum"],
+            serde_json::json!(["ok", "failed"])
+        );
+        assert_eq!(
+            attempt["properties"]["reason"]["type"],
+            serde_json::json!(["string", "null"])
+        );
     }
 }

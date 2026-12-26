@@ -53,7 +53,7 @@ export function HelpTooltip({
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hovered = useRef(false);
   const [open, setOpen] = useState(false);
-  const cap = items?.length ? 320 : 200;
+  const cap = items?.length || content !== undefined ? 320 : 200;
   const cancelHide = () => {
     if (hideTimer.current) clearTimeout(hideTimer.current);
     hideTimer.current = null;

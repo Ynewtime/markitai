@@ -487,6 +487,8 @@ impl RerunFailure {
     }
 }
 
+pub(super) use markitai_core::FetchAttempt;
+
 /// A warning's stable code (`markitai_core::notices`, `other` for a sentence
 /// no family claims) and the pages, images or sheets it names.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -579,6 +581,15 @@ pub(super) struct Item {
         deserialize_with = "strategy_chain"
     )]
     pub fetch_chain: Vec<String>,
+    /// Ordered list of fetch strategy attempts for a URL item with per-step
+    /// outcomes and concise failure/fallback reasons; absent for non-URL items
+    /// and older histories.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "fetch_attempts"
+    )]
+    pub fetch_attempts: Vec<FetchAttempt>,
     /// A URL item's address as submitted, when `name` shows it without the
     /// credentials it carries (userinfo, a secret parameter's value). Held in
     /// memory only: answers, events and the saved history carry `name`.
@@ -620,6 +631,59 @@ fn strategy_chain<'de, D: serde::Deserializer<'de>>(
                 .filter(|s| valid_strategy_label(s))
                 .take(32)
                 .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+const MAX_FETCH_ATTEMPT_REASON_CHARS: usize = 256;
+fn valid_attempt_reason(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_FETCH_ATTEMPT_REASON_CHARS {
+        let cut: String = trimmed
+            .chars()
+            .take(MAX_FETCH_ATTEMPT_REASON_CHARS - 1)
+            .collect();
+        Some(format!("{}…", cut.trim_end()))
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+fn fetch_attempts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<FetchAttempt>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|entry| {
+                    let obj = entry.as_object()?;
+                    let strategy = obj
+                        .get("strategy")
+                        .and_then(Value::as_str)
+                        .filter(|s| valid_strategy_label(s))?;
+                    let outcome = obj
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .filter(|o| matches!(*o, "ok" | "failed"))?;
+                    let reason = if outcome == "ok" {
+                        None
+                    } else {
+                        obj.get("reason")
+                            .and_then(Value::as_str)
+                            .and_then(valid_attempt_reason)
+                    };
+                    Some(FetchAttempt {
+                        strategy: strategy.to_owned(),
+                        outcome: outcome.to_owned(),
+                        reason,
+                    })
+                })
+                .take(32)
                 .collect()
         })
         .unwrap_or_default())
@@ -669,6 +733,7 @@ impl Item {
             page_sources: Vec::new(),
             fetch_strategy: None,
             fetch_chain: Vec::new(),
+            fetch_attempts: Vec::new(),
             address: None,
             address_withheld: false,
         }

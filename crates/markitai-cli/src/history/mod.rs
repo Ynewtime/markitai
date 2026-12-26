@@ -360,6 +360,8 @@ struct Item<'a> {
     fetch_strategy: Option<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     fetch_chain: &'a [String],
+    #[serde(skip_serializing_if = "<[markitai_core::FetchAttempt]>::is_empty")]
+    fetch_attempts: &'a [markitai_core::FetchAttempt],
     /// The URL carried credentials, which `name` leaves out: the server
     /// cannot fetch it again from the history.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -456,6 +458,11 @@ impl<'a> Item<'a> {
                 .flatten(),
             fetch_chain: if item.kind == ItemKind::Url {
                 &item.fetch_chain
+            } else {
+                &[]
+            },
+            fetch_attempts: if item.kind == ItemKind::Url {
+                &item.fetch_attempts
             } else {
                 &[]
             },
@@ -654,6 +661,7 @@ mod tests {
             fetch_cache_hit: false,
             fetch_strategy: None,
             fetch_chain: Vec::new(),
+            fetch_attempts: Vec::new(),
             page_sources: Vec::new(),
         }
     }
@@ -1336,6 +1344,13 @@ mod tests {
         url_ok.display = "https://example.test/article".into();
         url_ok.fetch_strategy = Some("playwright".into());
         url_ok.fetch_chain = vec!["static".into(), "playwright".into()];
+        url_ok.fetch_attempts = vec![
+            markitai_core::FetchAttempt::failed(
+                "static",
+                Some("Page requires JavaScript rendering (empty shell)".into()),
+            ),
+            markitai_core::FetchAttempt::ok("playwright"),
+        ];
 
         let mut url_err = record(1, "https://example.test/blocked", None);
         url_err.kind = ItemKind::Url;
@@ -1344,10 +1359,21 @@ mod tests {
         url_err.error = Some("HTTP 403".into());
         url_err.fetch_strategy = None;
         url_err.fetch_chain = vec!["static".into(), "playwright".into()];
+        url_err.fetch_attempts = vec![
+            markitai_core::FetchAttempt::failed(
+                "static",
+                Some("HTTP 403: the site refused access".into()),
+            ),
+            markitai_core::FetchAttempt::failed(
+                "playwright",
+                Some("Browser navigation timed out".into()),
+            ),
+        ];
 
         let mut file_ok = record(2, "notes.txt", Some(out_file));
         file_ok.fetch_strategy = Some("ignored".into());
         file_ok.fetch_chain = vec!["ignored".into()];
+        file_ok.fetch_attempts = vec![markitai_core::FetchAttempt::ok("ignored")];
 
         let job = plan(root, RunMode::UrlList)
             .publish(&[url_ok, url_err, file_ok])
@@ -1360,12 +1386,42 @@ mod tests {
             meta["items"][0]["fetch_chain"],
             json!(["static", "playwright"])
         );
+        assert_eq!(
+            meta["items"][0]["fetch_attempts"],
+            json!([
+                {
+                    "strategy": "static",
+                    "outcome": "failed",
+                    "reason": "Page requires JavaScript rendering (empty shell)"
+                },
+                {
+                    "strategy": "playwright",
+                    "outcome": "ok"
+                }
+            ])
+        );
         assert!(meta["items"][1].get("fetch_strategy").is_none());
         assert_eq!(
             meta["items"][1]["fetch_chain"],
             json!(["static", "playwright"])
         );
+        assert_eq!(
+            meta["items"][1]["fetch_attempts"],
+            json!([
+                {
+                    "strategy": "static",
+                    "outcome": "failed",
+                    "reason": "HTTP 403: the site refused access"
+                },
+                {
+                    "strategy": "playwright",
+                    "outcome": "failed",
+                    "reason": "Browser navigation timed out"
+                }
+            ])
+        );
         assert!(meta["items"][2].get("fetch_strategy").is_none());
         assert!(meta["items"][2].get("fetch_chain").is_none());
+        assert!(meta["items"][2].get("fetch_attempts").is_none());
     }
 }

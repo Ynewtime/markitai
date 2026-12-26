@@ -61,6 +61,42 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// One fetch strategy step attempted for a URL, with its outcome (`"ok"` or
+/// `"failed"`) and a concise, sanitized single-line reason on failure/fallback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchAttempt {
+    pub strategy: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl FetchAttempt {
+    pub fn ok(strategy: impl Into<String>) -> Self {
+        Self {
+            strategy: strategy.into(),
+            outcome: "ok".into(),
+            reason: None,
+        }
+    }
+
+    pub fn failed(strategy: impl Into<String>, reason: Option<String>) -> Self {
+        Self {
+            strategy: strategy.into(),
+            outcome: "failed".into(),
+            reason: reason.filter(|r| !r.trim().is_empty()),
+        }
+    }
+}
+
+/// Derive the flat `fetch_chain` strategy list consistently from `fetch_attempts`.
+pub fn fetch_chain_from_attempts(attempts: &[FetchAttempt]) -> Vec<String> {
+    attempts
+        .iter()
+        .map(|attempt| attempt.strategy.clone())
+        .collect()
+}
+
 /// A failed conversion's existing error category and already recorded model usage.
 /// Costs remain subject to the same pricing limitations as successful results.
 #[derive(Debug, thiserror::Error)]
@@ -69,8 +105,9 @@ pub struct ConversionFailure {
     #[source]
     pub error: Error,
     pub usage: ConversionUsage,
-    /// Ordered fetch strategies attempted for a URL before failure; empty for non-URLs.
-    pub fetch_chain: Vec<String>,
+    /// Ordered fetch strategy attempts with per-step outcomes and concise failure reasons;
+    /// empty for non-URLs.
+    pub fetch_attempts: Vec<FetchAttempt>,
 }
 
 impl From<Error> for ConversionFailure {
@@ -78,7 +115,7 @@ impl From<Error> for ConversionFailure {
         Self {
             error,
             usage: ConversionUsage::default(),
-            fetch_chain: Vec::new(),
+            fetch_attempts: Vec::new(),
         }
     }
 }
@@ -86,6 +123,12 @@ impl From<Error> for ConversionFailure {
 impl ConversionFailure {
     pub fn code(&self) -> &'static str {
         self.error.code()
+    }
+
+    /// Ordered fetch strategies attempted for a URL before failure, derived
+    /// consistently from `fetch_attempts`; empty for non-URLs.
+    pub fn fetch_chain(&self) -> Vec<String> {
+        fetch_chain_from_attempts(&self.fetch_attempts)
     }
 }
 
@@ -466,6 +509,8 @@ pub struct ConversionOutput {
     #[serde(skip)]
     pub(crate) fetch_chain: Vec<String>,
     #[serde(skip)]
+    pub(crate) fetch_attempts: Vec<FetchAttempt>,
+    #[serde(skip)]
     pub(crate) no_model_succeeded: bool,
 }
 
@@ -518,5 +563,11 @@ impl ConversionOutput {
     /// Ordered fetch strategies attempted for a URL; empty for non-URLs.
     pub fn fetch_chain(&self) -> &[String] {
         &self.fetch_chain
+    }
+
+    /// Ordered fetch strategy attempts with outcomes and failure reasons for a URL;
+    /// empty for non-URLs.
+    pub fn fetch_attempts(&self) -> &[FetchAttempt] {
+        &self.fetch_attempts
     }
 }

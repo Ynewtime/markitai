@@ -31,7 +31,7 @@
 | **侧栏与构建信息** | 点按钮或按 `Ctrl+B`/`⌘B` 收起为图标栏。底部显示版本、提交（`-dirty`）、本机时区构建时间和 `↻` 检查更新（手机端在设置页单行显示）。 |
 | **转换与选项** | 文件/文件夹/`.urls` 暂存至点**转换**才提交。选项继承服务器默认值（`llm.enabled`、`ocr.enabled`、`image.alt_enabled`、`image.desc_enabled`、`screenshot.enabled`、`screenshot.screenshot_only`、`llm.pure`、`cache.no_cache`、`image.compress`、`output.profile`、`fetch.strategy`、`output.format`、`ocr.lang`、`ocr.per_page_routing`、`output.page_markers`）。**选项**圆点表示已改默认值；底部可复制命令行或**设为默认**（管理员写 `config.json`，用户写自己的文件；Cloudflare 永不为默认）。 |
 | **转换任务列表** | 按来源文件夹/`.urls` 命名；勾选已完成行（`空格`勾选、`Shift`连选、`Ctrl/⌘+A`全选、`Esc`清除）批量删除；**停止剩余**取消排队项；后台标签页完成时发通知。 |
-| **转换窗口** | `↑`/`↓` 切换条目，**F** 全屏。标题栏含**下载**（Markdown、PDF…、[JSON](./cli.md#format)、`.zip`、文件列表）及快捷修复（**重试**、**添加模型**、**启用 OCR 并重试**）；“⋯”含复制、**重新转换…**、不用 LLM 重试、删除。URL 条目的**详情**页显示**转换策略**行，默认展示最终策略标签，悬停、聚焦或轻点可展开完整有序回退链（`→`，含失败 URL 的已尝试策略链；旧版服务端或历史记录自动降级读取 Markdown frontmatter；本地文件不显示）。**查看请求参数**显示等效命令行（开 LLM 时带 `--keep-base`）与无参数标签（`--config-json`）。 |
+| **转换窗口** | `↑`/`↓` 切换条目，**F** 全屏。标题栏含**下载**（Markdown、PDF…、[JSON](./cli.md#format)、`.zip`、文件列表）及快捷修复（**重试**、**添加模型**、**启用 OCR 并重试**）；“⋯”含复制、**重新转换…**、不用 LLM 重试、删除。**详情**页精简展示核心元信息（省略与**文件**页重复的输出/附带文件行），并在 URL 条目的**完成于**之后显示**转换策略**行：默认展示最终策略标签，悬停、聚焦或轻点可展开带逐步失败原因的纵向步骤时间线（含失败 URL 的已尝试步骤；旧版服务端或历史记录自动降级读取 `fetch_chain` 或 Markdown frontmatter；本地文件不显示）。**查看请求参数**显示等效命令行（开 LLM 时带 `--keep-base`）与无参数标签（`--config-json`）。 |
 | **预览与文件** | **预览**配备独立文档工具栏，提供**渲染** / **源码**（及**差异**）、目录开关、**Base** / **LLM** 与一键**复制 Markdown**；**PDF…** 可选页眉页脚打印。清单就绪后，**文件**标签显示输出文件及上传/转换阶段保留的可下载原件总数（点击**对照**按需补抓的快照仅作预览缓存，不加入**文件**列表或 `.zip`）。可将它们一起打包下载为 `.zip`。`https://` 图片不发来源页；视频封面图点击才加载播放；超 500 行表格分段加载（**显示全部行**）。 |
 | **提示** | 按条目归类并以区间合并页码（`pages 3–5, 9`）：疑似扫描件（≥90% 合并为单条提示）、PDF 隐藏文字、OCR 无文字、幻灯片/截图/图片分析失败、LLM 回退，或被拒的模型回答（重试成功的回答不算提示）。 |
 
@@ -97,7 +97,7 @@ flowchart LR
 
 ## 配置 {#edit-config}
 
-**系统设置 → 配置**以文本编辑当前配置文件，密钥和 HTTP 请求头均打码（`sk…7890`；`env:` 原样保留；未改动的打码值保留原密钥）。实时校验 JSON、**查看修改**展示差异、保留排版与 CRLF、拒绝过期版本（**加载当前文件**）；模型改动立即生效，其他改动提示重启。在 macOS 桌面端，**系统设置 → 配置 → 网页浏览器**还提供保存在 `NSUserDefaults` 中的桌面端偏好，包括**打开网页的方式**与**内置浏览器自动回退**（默认**开启**；设为**关闭**后，站点拒访时的自动内置浏览器回退与普通单条/批量重试的内置浏览器路由均会停用，仅走服务端策略，但仍可随时手动**在内置浏览器提取**）。**恢复默认**会同时恢复配置页选项与桌面端浏览器偏好，同时保留已配置的模型、密钥与已保存 Cookie。
+**系统设置 → 配置**以文本编辑当前配置文件，密钥和 HTTP 请求头均打码（`sk…7890`；`env:` 原样保留；未改动的打码值保留原密钥）。实时校验 JSON、**查看修改**展示差异、保留排版与 CRLF、拒绝过期版本（**加载当前文件**）；模型改动立即生效，其他改动提示重启。在**系统设置 → 配置 → 网页浏览器**中，仅当 `fetch.playwright.attach` 设为 `fallback` 或 `always` 时展示本机 Chromium 复用状态与权限诊断（设为 `off` 时隐藏）；在 macOS 桌面端，该分组还提供保存在 `NSUserDefaults` 中的桌面端偏好，包括**打开网页的方式**、**内置浏览器自动回退**（默认**开启**；设为**关闭**后，站点拒访时的自动内置浏览器回退与普通单条/批量重试的内置浏览器路由均会停用，仅走服务端策略，但仍可随时手动**在内置浏览器提取**），以及内置浏览器持久会话列表（仅在已保存站点会话时展示，无会话时不显示占位提示）。**恢复默认**会同时恢复配置页选项与桌面端浏览器偏好，同时保留已配置的模型、密钥与已保存 Cookie。
 
 ## API {#api}
 
@@ -119,8 +119,8 @@ flowchart LR
 | 端点 | 说明 |
 |------|------|
 | `GET /api/capabilities` | 构建信息、预设、功能开关、OCR 语言、限制及调用者 `access.role` |
-| `POST /api/jobs`、`GET/PATCH /api/jobs/{job_id}`、`/events`、`/cancel` | 提交（`files`、`urls`、`options`、`label`；展开 `.urls`）、查询（`warnings`、`error_code`、`page_sources`、`pricing`、可选的 URL `fetch_strategy` / `fetch_chain`）、重命名（`{"label": string \| null}`）、SSE 进度流、停止排队项 |
-| `POST …/items/{item_id}/retry`、`DELETE …/items/{item_id}` | 重试（支持可选 `captured_html` 原地重试 URL，记录 `fetch_strategy: "builtin_browser"` 并续接此前失败的 `fetch_chain`）或 `operation: "enhance"` / 永久删除条目及文件 |
+| `POST /api/jobs`、`GET/PATCH /api/jobs/{job_id}`、`/events`、`/cancel` | 提交（`files`、`urls`、`options`、`label`；展开 `.urls`）、查询（`warnings`、`error_code`、`page_sources`、`pricing`、可选的 URL `fetch_strategy` / `fetch_chain` / `fetch_attempts`）、重命名（`{"label": string \| null}`）、SSE 进度流、停止排队项 |
+| `POST …/items/{item_id}/retry`、`DELETE …/items/{item_id}` | 重试（支持可选 `captured_html` 原地重试 URL，记录 `fetch_strategy: "builtin_browser"` 并保留续接此前失败的 `fetch_attempts` / `fetch_chain`）或 `operation: "enhance"` / 永久删除条目及文件 |
 | `GET …/items/{item_id}/result`、`/document`、`/assets/{path}`、`/archive` | Markdown（`?max_bytes=N >= 1024`，上限 64 MiB）、[文档 JSON](./cli.md#format)、内联图片、单条 `.zip` |
 | `GET …/items/{item_id}/original`（`/file`、`/view`、`/pages/{n}`、`/outline`、`/blocks`）、`POST …/original/capture` | 对照原件元数据、PDF 页面/文本/书签、网页快照与区块；对转换时未保留原件的 URL 条目按需抓拍并仅作为对照预览缓存（`download: null`，不计入文件列表与 `.zip`） |
 | `GET /api/jobs/{job_id}/archive`、`/files/{path}`、`POST /api/download-tickets` | 任务 `.zip`、配套文件、60 秒单次 `?ticket=`（最多 64 个活跃票据） |

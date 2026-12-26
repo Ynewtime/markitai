@@ -60,6 +60,7 @@ pub(crate) struct RunItem {
     pub(crate) fetch_cache_hit: bool,
     pub(crate) fetch_strategy: Option<String>,
     pub(crate) fetch_chain: Vec<String>,
+    pub(crate) fetch_attempts: Vec<markitai_core::FetchAttempt>,
     /// For a PDF, where each page's text came from; in memory only (an
     /// item an earlier run completed has none).
     pub(crate) page_sources: Vec<markitai_core::PageSource>,
@@ -2297,6 +2298,7 @@ mod tests {
             fetch_cache_hit: false,
             fetch_strategy: Some("static".into()),
             fetch_chain: Vec::new(),
+            fetch_attempts: Vec::new(),
             page_sources: Vec::new(),
         }
     }

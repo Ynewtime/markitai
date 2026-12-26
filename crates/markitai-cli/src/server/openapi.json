@@ -1650,7 +1650,19 @@
           "source_size": { "type": ["integer", "null"], "description": "Bytes of the uploaded original; absent for URLs and CLI records" },
           "page_sources": { "type": "array", "items": { "$ref": "#/components/schemas/PageSource" }, "description": "A PDF's pages, each with where its text came from; empty for other items and for earlier records" },
           "fetch_strategy": { "type": ["string", "null"], "description": "v1.35. Final winning fetch strategy for a URL item (e.g. static, playwright, attach, vxtwitter, defuddle, jina, cloudflare, builtin_browser); absent while queued or running, on failure, for non-URL items, and from older servers or histories" },
-          "fetch_chain": { "type": "array", "items": { "type": "string" }, "description": "v1.35. Ordered list of fetch strategies attempted for a URL item on both success and failure (for example [\"static\", \"playwright\"] or [\"static\", \"playwright\", \"builtin_browser\"]); absent for non-URL items and from older servers or histories" }
+          "fetch_chain": { "type": "array", "items": { "type": "string" }, "description": "v1.35. Ordered list of fetch strategies attempted for a URL item on both success and failure (for example [\"static\", \"playwright\"] or [\"static\", \"playwright\", \"builtin_browser\"]); absent for non-URL items and from older servers or histories" },
+          "fetch_attempts": { "type": "array", "items": { "$ref": "#/components/schemas/FetchAttempt" }, "description": "v1.35. Ordered fetch strategy attempts for a URL item with per-step outcomes and concise failure/fallback reasons; absent for non-URL items and from older servers or histories" }
+        }
+      },
+      "FetchAttempt": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "v1.35. One fetch strategy step attempted for a URL item, with its outcome and optional concise single-line failure/fallback reason",
+        "required": ["strategy", "outcome"],
+        "properties": {
+          "strategy": { "type": "string", "description": "Strategy identifier (e.g. static, playwright, attach, vxtwitter, defuddle, jina, cloudflare, builtin_browser)" },
+          "outcome": { "type": "string", "enum": ["ok", "failed"], "description": "Whether this strategy step succeeded or failed/fell back" },
+          "reason": { "type": ["string", "null"], "description": "Concise, sanitized single-line failure or fallback reason when outcome is failed; omitted when outcome is ok" }
         }
       },
       "ItemNotice": {

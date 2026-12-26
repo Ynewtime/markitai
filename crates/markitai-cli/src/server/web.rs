@@ -592,7 +592,7 @@ mod tests {
     fn the_workbench_types_match_the_service_payloads() {
         use super::super::{
             jobs::JobData,
-            types::{Item, JobOptions, RerunFailure, RerunOperation, now},
+            types::{FetchAttempt, Item, JobOptions, RerunFailure, RerunOperation, now},
         };
         use crate::diagnostics::{AttemptDiagnostics, Operation};
         use serde_json::json;
@@ -666,6 +666,13 @@ mod tests {
         full.source_size = Some(5);
         full.fetch_strategy = Some("playwright".into());
         full.fetch_chain = vec!["static".into(), "playwright".into()];
+        full.fetch_attempts = vec![
+            FetchAttempt::failed(
+                "static",
+                Some("Page requires JavaScript rendering (empty shell)".into()),
+            ),
+            FetchAttempt::ok("playwright"),
+        ];
         let priced = full.clone();
         let mut complete = job(vec![priced], Some("history could not be persisted".into()));
         complete
@@ -680,6 +687,21 @@ mod tests {
         assert_eq!(full_payload["options"]["backend"], "cloudflare");
         assert!(full_payload["options"].get("remote_processing").is_none());
         assert!(minimal_payload.get("remote_processing").is_none());
+        assert_eq!(
+            full_payload["fetch_attempts"],
+            json!([
+                {
+                    "strategy": "static",
+                    "outcome": "failed",
+                    "reason": "Page requires JavaScript rendering (empty shell)"
+                },
+                {
+                    "strategy": "playwright",
+                    "outcome": "ok"
+                }
+            ])
+        );
+        assert!(minimal_payload.get("fetch_attempts").is_none());
         assert_eq!(complete.snapshot()["items"][0], full_payload);
         assert_eq!(plain.snapshot()["items"][0], minimal_payload);
         agree("JobSnapshot", &complete.snapshot(), &plain.snapshot());

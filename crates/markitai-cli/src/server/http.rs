@@ -1801,8 +1801,9 @@ mod error_code_tests {
         assert_eq!(file_done["items"][0]["status"], "done");
         assert!(file_done["items"][0].get("fetch_strategy").is_none());
         assert!(file_done["items"][0].get("fetch_chain").is_none());
+        assert!(file_done["items"][0].get("fetch_attempts").is_none());
 
-        // 2. Live 127.0.0.1 HTTP URL succeeds with static strategy and ["static"] chain.
+        // 2. Live 127.0.0.1 HTTP URL succeeds with static strategy, ["static"] chain, and ok attempt.
         let ok_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let ok_port = ok_listener.local_addr().unwrap().port();
         let ok_server = std::thread::spawn(move || {
@@ -1835,8 +1836,12 @@ mod error_code_tests {
         assert_eq!(ok_done["items"][0]["status"], "done", "{ok_done}");
         assert_eq!(ok_done["items"][0]["fetch_strategy"], "static");
         assert_eq!(ok_done["items"][0]["fetch_chain"], json!(["static"]));
+        assert_eq!(
+            ok_done["items"][0]["fetch_attempts"],
+            json!([{"strategy": "static", "outcome": "ok"}])
+        );
 
-        // Retrying a previously done URL with a failing live retry restores prior strategy+chain.
+        // Retrying a previously done URL with a failing live retry restores prior strategy+chain+attempts.
         let (retry_fail_status, _) = send_trusted(
             "POST",
             &format!("/api/jobs/{ok_job}/items/i1/retry"),
@@ -1850,9 +1855,13 @@ mod error_code_tests {
         assert!(restored["items"][0]["rerun_failure"].is_object());
         assert_eq!(restored["items"][0]["fetch_strategy"], "static");
         assert_eq!(restored["items"][0]["fetch_chain"], json!(["static"]));
+        assert_eq!(
+            restored["items"][0]["fetch_attempts"],
+            json!([{"strategy": "static", "outcome": "ok"}])
+        );
 
-        // 3. Failed URL records fetch_chain without fetch_strategy, then captured_html appends
-        //    "builtin_browser" without duplicating when prior chain already ended with it.
+        // 3. Failed URL records fetch_chain + fetch_attempts without fetch_strategy, then
+        //    captured_html preserves prior failure reasons and appends "builtin_browser" without duplicating.
         let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_port = dead_listener.local_addr().unwrap().port();
         drop(dead_listener);
@@ -1873,8 +1882,16 @@ mod error_code_tests {
         assert_eq!(failed_snap["items"][0]["status"], "error", "{failed_snap}");
         assert!(failed_snap["items"][0].get("fetch_strategy").is_none());
         assert_eq!(failed_snap["items"][0]["fetch_chain"], json!(["static"]));
+        let failed_attempts = failed_snap["items"][0]["fetch_attempts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(failed_attempts.len(), 1);
+        assert_eq!(failed_attempts[0]["strategy"], "static");
+        assert_eq!(failed_attempts[0]["outcome"], "failed");
+        let static_fail_reason = failed_attempts[0]["reason"].as_str().unwrap().to_owned();
+        assert!(!static_fail_reason.is_empty());
 
-        // Failed captured_html retry on a failed URL appends "builtin_browser" to failure chain.
+        // Failed captured_html retry on a failed URL preserves static reason and appends failed builtin_browser.
         let (empty_retry_status, _) = send_trusted(
             "POST",
             &format!("/api/jobs/{dead_job}/items/i1/retry"),
@@ -1898,9 +1915,23 @@ mod error_code_tests {
             failed_again["items"][0]["fetch_chain"],
             json!(["static", "builtin_browser"])
         );
+        let again_attempts = failed_again["items"][0]["fetch_attempts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(again_attempts.len(), 2);
+        assert_eq!(again_attempts[0]["strategy"], "static");
+        assert_eq!(again_attempts[0]["outcome"], "failed");
+        assert_eq!(again_attempts[0]["reason"], static_fail_reason);
+        assert_eq!(again_attempts[1]["strategy"], "builtin_browser");
+        assert_eq!(again_attempts[1]["outcome"], "failed");
+        assert!(
+            again_attempts[1]["reason"]
+                .as_str()
+                .is_some_and(|r| !r.is_empty())
+        );
 
         // Succeeding captured_html retry after an earlier failed captured_html retry does NOT
-        // double-append "builtin_browser".
+        // double-append "builtin_browser", and preserves the prior static failure reason.
         let good_html = "<!doctype html><html><body><article><h1>Recovered</h1><p>Full article body captured by the built-in browser.</p></article></body></html>";
         let (ok_retry_status, _) = send_trusted(
             "POST",
@@ -1922,8 +1953,15 @@ mod error_code_tests {
             recovered["items"][0]["fetch_chain"],
             json!(["static", "builtin_browser"])
         );
+        assert_eq!(
+            recovered["items"][0]["fetch_attempts"],
+            json!([
+                {"strategy": "static", "outcome": "failed", "reason": static_fail_reason},
+                {"strategy": "builtin_browser", "outcome": "ok"}
+            ])
+        );
 
-        // Retrying an already-done URL with captured_html starts a fresh ["builtin_browser"] chain.
+        // Retrying an already-done URL with captured_html starts a fresh [builtin_browser(ok)] trace.
         let (fresh_retry_status, _) = send_trusted(
             "POST",
             &format!("/api/jobs/{dead_job}/items/i1/retry"),
@@ -1941,15 +1979,28 @@ mod error_code_tests {
         assert_eq!(fresh["items"][0]["status"], "done", "{fresh}");
         assert_eq!(fresh["items"][0]["fetch_strategy"], "builtin_browser");
         assert_eq!(fresh["items"][0]["fetch_chain"], json!(["builtin_browser"]));
+        assert_eq!(
+            fresh["items"][0]["fetch_attempts"],
+            json!([{"strategy": "builtin_browser", "outcome": "ok"}])
+        );
 
-        // Simulate a failed URL item with a multi-hop ["static", "playwright"] chain failing over
-        // to captured_html -> ["static", "playwright", "builtin_browser"].
+        // Multi-hop failed URL with recorded per-step failure reasons preserves both reasons before builtin_browser.
         {
             let job = state.jobs.lock().unwrap().get(&dead_job).unwrap().clone();
             let mut data = job.data.lock().unwrap();
             data.items[0].status = "error".into();
             data.items[0].fetch_strategy = None;
             data.items[0].fetch_chain = vec!["static".into(), "playwright".into()];
+            data.items[0].fetch_attempts = vec![
+                markitai_core::FetchAttempt::failed(
+                    "static",
+                    Some("Page requires JavaScript rendering (empty shell)".into()),
+                ),
+                markitai_core::FetchAttempt::failed(
+                    "playwright",
+                    Some("HTTP 403: the site refused access".into()),
+                ),
+            ];
         }
         let (chain_retry_status, _) = send_trusted(
             "POST",
@@ -1970,6 +2021,78 @@ mod error_code_tests {
         assert_eq!(
             multi["items"][0]["fetch_chain"],
             json!(["static", "playwright", "builtin_browser"])
+        );
+        assert_eq!(
+            multi["items"][0]["fetch_attempts"],
+            json!([
+                {
+                    "strategy": "static",
+                    "outcome": "failed",
+                    "reason": "Page requires JavaScript rendering (empty shell)"
+                },
+                {
+                    "strategy": "playwright",
+                    "outcome": "failed",
+                    "reason": "HTTP 403: the site refused access"
+                },
+                {
+                    "strategy": "builtin_browser",
+                    "outcome": "ok"
+                }
+            ])
+        );
+
+        // Legacy failed URL with fetch_chain only (no fetch_attempts) synthesizes prior failed
+        // attempts and attaches summarized prior error to the last failed step before builtin_browser.
+        {
+            let job = state.jobs.lock().unwrap().get(&dead_job).unwrap().clone();
+            let mut data = job.data.lock().unwrap();
+            data.items[0].status = "error".into();
+            data.items[0].error = Some(
+                "HTTP 403 for https://example.test/blocked?token=secret: the site refused access"
+                    .into(),
+            );
+            data.items[0].fetch_strategy = None;
+            data.items[0].fetch_chain = vec!["static".into(), "playwright".into()];
+            data.items[0].fetch_attempts.clear();
+        }
+        let (legacy_retry_status, _) = send_trusted(
+            "POST",
+            &format!("/api/jobs/{dead_job}/items/i1/retry"),
+            Some("application/json"),
+            serde_json::to_string(&json!({
+                "operation": "retry",
+                "options": { "preset": "minimal", "no_cache": true },
+                "captured_html": good_html
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(legacy_retry_status, 202);
+        let legacy_recovered = settled(&router, &dead_job).await;
+        assert_eq!(
+            legacy_recovered["items"][0]["status"], "done",
+            "{legacy_recovered}"
+        );
+        assert_eq!(
+            legacy_recovered["items"][0]["fetch_strategy"],
+            "builtin_browser"
+        );
+        assert_eq!(
+            legacy_recovered["items"][0]["fetch_chain"],
+            json!(["static", "playwright", "builtin_browser"])
+        );
+        assert_eq!(
+            legacy_recovered["items"][0]["fetch_attempts"],
+            json!([
+                {"strategy": "static", "outcome": "failed"},
+                {
+                    "strategy": "playwright",
+                    "outcome": "failed",
+                    "reason": "HTTP 403: the site refused access"
+                },
+                {"strategy": "builtin_browser", "outcome": "ok"}
+            ])
         );
     }
 

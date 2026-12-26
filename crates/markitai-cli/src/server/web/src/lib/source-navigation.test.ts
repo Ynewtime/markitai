@@ -234,4 +234,6 @@ test("R26: macOS WKWebView handles file/folder pickers, sidebar Docs/GitHub resp
   assert.match(zhSrc, /configOpenWebPageInApp: "内置浏览器"/);
   assert.match(zhSrc, /configRelaySessionImportBtn: "导入 Cookie"/);
   assert.match(zhSrc, /configRelaySessionOpenBtn: "打开内置浏览器"/);
+  assert.ok(!cfgSrc.includes("configRelaySessionEmpty") && !css.includes(".config-relay-empty"), "relay session section omits empty-state hint when 0 domains are saved");
+  assert.match(cfgSrc, /\(configuredAttach === "fallback" \|\| configuredAttach === "always"\) && \(/);
 });
