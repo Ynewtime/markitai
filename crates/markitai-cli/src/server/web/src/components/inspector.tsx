@@ -45,7 +45,7 @@ import { Duration, type Glyph, glyphOf, StatusGlyph, statusWord, useElapsed } fr
 import type { IconName } from "./icon-paths.ts";
 import { Icon } from "./icons.tsx";
 import { KpiStrip, type KpiCell } from "./kpi-strip.tsx";
-import { resolveItemStrategy, strategyDisplayName, strategyTooltipSummary } from "../lib/fetch-strategy.ts";
+import { resolveItemStrategy, strategyDisplayName, strategySteps } from "../lib/fetch-strategy.ts";
 import { StrategyFact, StrategyStepsList } from "./strategy-steps.tsx";
 import type { DownloadEntry } from "./pick-menu.tsx";
 
@@ -583,7 +583,10 @@ export function ItemInspector({
     () => resolveItemStrategy(item, frontmatterStrategy),
     [item.kind, item.status, item.error, item.fetchStrategy, item.fetchChain, item.fetchAttempts, frontmatterStrategy],
   );
-  const strategyTip = useMemo(() => (strategy ? strategyTooltipSummary(t, locale, strategy) : null), [t, locale, strategy]);
+  const failedStrategySteps = useMemo(
+    () => (failed && strategy?.failed ? strategySteps(locale, strategy) : null),
+    [failed, strategy, locale],
+  );
   const request = requestOf(ctx, {
     inputs: [item.name],
     options: item.options ?? job?.options,
@@ -701,7 +704,7 @@ export function ItemInspector({
               </div>
             )}
             {strategy && (
-              <div class="insp-row">
+              <div class="insp-row is-strategy">
                 <dt>{t.factStrategy}</dt>
                 <dd class="insp-val-strategy">
                   <StrategyFact t={t} locale={locale} strategy={strategy} />
@@ -746,8 +749,8 @@ export function ItemInspector({
               </p>
               <p class="insp-diag-text">{problem.text}</p>
               {recoveryHint && <p class="insp-diag-hint">{recoveryHint}</p>}
-              {failed && strategy?.failed && strategyTip && (
-                <StrategyStepsList t={t} steps={strategyTip.steps} heading={strategyTip.heading} variant="ledger" />
+              {failedStrategySteps && (
+                <StrategyStepsList t={t} steps={failedStrategySteps} heading={t.strategyChainFailedHeading} />
               )}
               {problem.formats && (
                 <details class="notice-details">

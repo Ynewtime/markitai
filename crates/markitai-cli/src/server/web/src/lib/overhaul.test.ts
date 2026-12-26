@@ -9,7 +9,7 @@ import { ConfirmPopover } from "../components/confirm-popover.tsx";
 import { ConversionsPage } from "../components/conversions-page.tsx";
 import { CookieImportDialog } from "../components/cookie-import-dialog.tsx";
 import { HelpTooltip } from "../components/help-tooltip.tsx";
-import { JobInspector, type InspectorContext, type ItemActionsApi, type JobActionsApi } from "../components/inspector.tsx";
+import { ItemInspector, JobInspector, type InspectorContext, type ItemActionsApi, type JobActionsApi } from "../components/inspector.tsx";
 import { MAX_NOTES, visibleNotes, type Note } from "../components/notes.tsx";
 import { AccessSettings } from "../components/settings-page.tsx";
 import { ConfigSettings, hasNonDefaultConfigPageSettings } from "../components/settings-config.tsx";
@@ -122,8 +122,8 @@ test("P1: placeBubble defaults to bottom-start and maintains zero overlap with p
   assert.equal(overlapArea(bubbleBox, kpiRect), 0);
   assert.equal(overlapArea(bubbleBox, rowAbove), 0);
 
-  // Subpixel bottom-edge anchor (e.g. .insp-strategy-chip inside .insp-rows with 9px bottom padding)
-  // clears the .insp-rows container hairline with strictly 0 px² overlap via gap=10 + Math.ceil.
+  // Subpixel bottom-edge anchor inside a bordered card container clears the container hairline
+  // with strictly 0 px² overlap via gap=10 + Math.ceil.
   const rowsContainer = { left: 343, top: 189.14, right: 1097, bottom: 308.14, width: 754, height: 119 };
   const chipAnchor = { left: 453, top: 275.14, right: 576.8, bottom: 299.14, width: 123.8, height: 24 };
   const chipPlaced = placeBubble({
@@ -200,6 +200,34 @@ test("P1: HelpTooltip keeps open and pinned states separate for WebKit click tog
     dispatchWindow("keydown", { key: "Escape" });
     await flush();
     assert.equal(body.querySelectorAll('[role="tooltip"]').length, 0);
+  });
+});
+
+test("P1: ItemInspector fallback fetch strategy renders strictly inline without HelpTooltip or chip button", async () => {
+  await withStubDom(async ({ host, body, renderView, flush }) => {
+    const fallback = makeItem({
+      fetchStrategy: "playwright",
+      fetchChain: ["static", "playwright"],
+      fetchAttempts: [
+        { strategy: "static", outcome: "failed", reason: "Page requires JavaScript rendering (empty shell)" },
+        { strategy: "playwright", outcome: "ok", reason: null },
+      ],
+    });
+    renderView(h(ItemInspector, { ctx: dummyCtx, item: fallback, job: undefined, actions: dummyItemActions, peek: true }));
+    await flush();
+
+    const strategyCell = host.querySelector(".insp-val-strategy")!;
+    assert.ok(strategyCell);
+    assert.equal(strategyCell.querySelectorAll("button").length, 0);
+    assert.equal(host.querySelectorAll(".help-anchor").length, 0);
+    assert.equal(body.querySelectorAll('[role="tooltip"]').length, 0);
+
+    const trail = strategyCell.querySelector(".strategy-inline")!;
+    assert.ok(trail);
+    assert.equal(trail.getAttribute("title"), "Static (Requires JS) → Playwright");
+    assert.equal(trail.querySelectorAll(".strategy-inline-step").length, 2);
+    assert.equal(trail.querySelectorAll(".strategy-inline-arrow").length, 1);
+    assert.equal(trail.querySelector(".strategy-inline-step.is-ok .strategy-inline-name")?.textContent, "Playwright");
   });
 });
 

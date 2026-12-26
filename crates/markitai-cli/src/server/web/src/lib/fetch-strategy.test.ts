@@ -14,7 +14,8 @@ import {
   formatAttemptReason,
   resolveItemStrategy,
   strategyDisplayName,
-  strategyTooltipSummary,
+  strategyInlineTitle,
+  strategySteps,
 } from "./fetch-strategy.ts";
 import { itemFromPayload, type SessionItem } from "./session.ts";
 
@@ -258,7 +259,7 @@ test("resolveItemStrategy handles explicit fetchAttempts, legacy fetchChain synt
   assert.equal(localFile, null);
 });
 
-test("strategyDisplayName and strategyTooltipSummary emit minimal headers and per-step reasons without filler copy", () => {
+test("strategyDisplayName, strategySteps, and strategyInlineTitle emit localized per-step reasons and single-line title", () => {
   for (const dict of [en, zh, ja]) {
     assert.notEqual(strategyDisplayName(dict, "builtin_browser"), "builtin_browser");
     assert.notEqual(strategyDisplayName(dict, "attach"), "attach");
@@ -266,7 +267,7 @@ test("strategyDisplayName and strategyTooltipSummary emit minimal headers and pe
     assert.equal(strategyDisplayName(dict, "custom_engine"), "custom_engine");
   }
 
-  const fallback = resolveItemStrategy(
+  const twoStep = resolveItemStrategy(
     makeUrlItem({
       fetchStrategy: "playwright",
       fetchAttempts: [
@@ -276,27 +277,42 @@ test("strategyDisplayName and strategyTooltipSummary emit minimal headers and pe
     }),
   )!;
 
-  const zhTip = strategyTooltipSummary(zh, "zh", fallback);
-  assert.equal(zhTip.heading, "回退链");
-  assert.deepEqual(zhTip.steps, [
+  const zhSteps = strategySteps("zh", twoStep);
+  assert.deepEqual(zhSteps, [
     { strategy: "static", outcome: "failed", code: null, tone: "failed", reason: "需要 JS 渲染" },
     { strategy: "playwright", outcome: "ok", code: null, tone: "ok", reason: null },
   ]);
-  assert.equal(zhTip.srText, "回退链: static (失败: 需要 JS 渲染) → playwright");
-  assert.ok(!/最终策略|未触发回退|均未成功/.test(zhTip.srText));
+  assert.equal(strategyInlineTitle(zh, zhSteps), "静态 (需要 JS 渲染) → Playwright");
 
-  const enTip = strategyTooltipSummary(en, "en", fallback);
-  assert.equal(enTip.heading, "Fallback chain");
-  assert.deepEqual(enTip.steps, [
+  const enSteps = strategySteps("en", twoStep);
+  assert.deepEqual(enSteps, [
     { strategy: "static", outcome: "failed", code: null, tone: "failed", reason: "Requires JS" },
     { strategy: "playwright", outcome: "ok", code: null, tone: "ok", reason: null },
   ]);
-  assert.equal(enTip.srText, "Fallback chain: static (failed: Requires JS) → playwright");
+  assert.equal(strategyInlineTitle(en, enSteps), "Static (Requires JS) → Playwright");
 
-  const direct = resolveItemStrategy(makeUrlItem({ fetchStrategy: "static", fetchChain: ["static"] }))!;
-  assert.equal(strategyTooltipSummary(en, "en", direct).heading, "Fetch strategy");
-  assert.equal(strategyTooltipSummary(zh, "zh", direct).heading, "抓取方式");
-  assert.equal(strategyTooltipSummary(ja, "ja", direct).heading, "取得方法");
+  const jaSteps = strategySteps("ja", twoStep);
+  assert.equal(strategyInlineTitle(ja, jaSteps), "静的 (JS レンダリング必要) → Playwright");
+
+  const threeStep = resolveItemStrategy(
+    makeUrlItem({
+      fetchStrategy: "builtin_browser",
+      fetchAttempts: [
+        { strategy: "static", outcome: "failed", reason: "Page requires JavaScript rendering (empty shell)" },
+        { strategy: "playwright", outcome: "failed", reason: "HTTP 403 Forbidden: Cloudflare bot check" },
+        { strategy: "builtin_browser", outcome: "ok", reason: null },
+      ],
+    }),
+  )!;
+  assert.equal(
+    strategyInlineTitle(zh, strategySteps("zh", threeStep)),
+    "静态 (需要 JS 渲染) → Playwright (Cloudflare 拦截 (403)) → 内置浏览器",
+  );
+
+  const legacyFallback = resolveItemStrategy(
+    makeUrlItem({ fetchStrategy: "playwright", fetchChain: ["static", "playwright"], fetchAttempts: [] }),
+  )!;
+  assert.equal(strategyInlineTitle(zh, strategySteps("zh", legacyFallback)), "静态 → Playwright");
 
   const failed = resolveItemStrategy(
     makeUrlItem({
@@ -308,13 +324,10 @@ test("strategyDisplayName and strategyTooltipSummary emit minimal headers and pe
       ],
     }),
   )!;
-  const failedTip = strategyTooltipSummary(zh, "zh", failed);
-  assert.equal(failedTip.heading, "已尝试方式");
-  assert.deepEqual(failedTip.steps, [
+  assert.deepEqual(strategySteps("zh", failed), [
     { strategy: "static", outcome: "failed", code: null, tone: "failed", reason: "Cloudflare 拦截 (403)" },
     { strategy: "playwright", outcome: "failed", code: null, tone: "failed", reason: "请求超时" },
   ]);
-  assert.equal(failedTip.srText, "已尝试方式: static (失败: Cloudflare 拦截 (403)) → playwright (失败: 请求超时)");
 });
 
 const dummyCtx: InspectorContext = {
@@ -349,9 +362,9 @@ const dummyActions: ItemActionsApi = {
   openModels() {},
 };
 
-test("ItemInspector renders plain direct strategy, fallback chip + bottom-start popover, inline failed ledger, and omits strategy for files", async () => {
-  await withStubDom(async ({ host, body, dispatchWindow, flush }) => {
-    // 1. Direct 1-step static URL: renders plain text (zero noisy chip/tooltip)
+test("ItemInspector renders plain direct strategy, single-line inline fallback trail (zero popover/button), inline failed ledger, and omits strategy for files", async () => {
+  await withStubDom(async ({ host, body, flush }) => {
+    // 1. Direct 1-step static URL: renders plain text (zero inline trail, zero tooltip/button)
     const directItem = makeUrlItem({
       output: null,
       fetchStrategy: "static",
@@ -360,13 +373,49 @@ test("ItemInspector renders plain direct strategy, fallback chip + bottom-start 
     });
     render(h(ItemInspector, { ctx: dummyCtx, item: directItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
-    assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-chip")).length, 0);
-    const plain = host.queryAll((el) => el.className.includes("insp-strategy-plain"));
+    const directCell = host.querySelector(".insp-val-strategy")!;
+    assert.equal(directCell.querySelectorAll("button").length, 0);
+    assert.equal(host.querySelectorAll(".help-anchor").length, 0);
+    assert.equal(body.querySelectorAll('[role="tooltip"]').length, 0);
+    assert.equal(host.querySelectorAll(".strategy-inline").length, 0);
+    const plain = host.querySelectorAll(".insp-strategy-plain");
     assert.equal(plain.length, 1);
     assert.equal(plain[0]!.textContent, strategyDisplayName(zh, "static"));
 
-    // 2. URL item with 3-step fallback chain + per-step reasons
-    const fallbackItem = makeUrlItem({
+    // 2. 2-step fallback URL (`static → playwright`): inline single-line trail, zero popover/button
+    const twoStepItem = makeUrlItem({
+      output: null,
+      fetchStrategy: "playwright",
+      fetchChain: ["static", "playwright"],
+      fetchAttempts: [
+        { strategy: "static", outcome: "failed", reason: "Page requires JavaScript rendering (empty shell)" },
+        { strategy: "playwright", outcome: "ok", reason: null },
+      ],
+    });
+    render(h(ItemInspector, { ctx: dummyCtx, item: twoStepItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
+    await flush();
+
+    const twoStepCell = host.querySelector(".insp-val-strategy")!;
+    assert.equal(twoStepCell.querySelectorAll("button").length, 0, "no clickable chip button for fallback");
+    assert.equal(host.querySelectorAll(".help-anchor").length, 0, "no HelpTooltip wrapper for fallback");
+    assert.equal(body.querySelectorAll('[role="tooltip"]').length, 0, "no tooltip portal rendered");
+    const twoInline = twoStepCell.querySelector(".strategy-inline")!;
+    assert.ok(twoInline);
+    assert.equal(twoInline.getAttribute("title"), "静态 (需要 JS 渲染) → Playwright");
+    assert.equal(twoInline.querySelectorAll(".strategy-inline-arrow").length, 1);
+    assert.equal(twoInline.querySelector(".strategy-inline-arrow")!.textContent, "→");
+    const twoSteps = twoInline.querySelectorAll(".strategy-inline-step");
+    assert.equal(twoSteps.length, 2);
+    assert.ok(twoSteps[0]!.classList.contains("is-failed"));
+    assert.ok(twoSteps[0]!.classList.contains("has-reason"));
+    assert.equal(twoSteps[0]!.querySelector(".strategy-inline-name")!.textContent, "静态");
+    assert.ok(twoSteps[0]!.querySelector(".strategy-inline-reason")!.textContent.includes("需要 JS 渲染"));
+    assert.ok(twoSteps[1]!.classList.contains("is-ok"));
+    assert.equal(twoSteps[1]!.querySelector(".strategy-inline-name")!.textContent, "Playwright");
+    assert.equal(twoSteps[1]!.querySelector(".strategy-inline-reason"), null);
+
+    // 3. 3-step fallback URL (`static → playwright → builtin_browser`): single-line inline trail, zero popover/button
+    const threeStepItem = makeUrlItem({
       output: null,
       models: ["openai/gpt-4o"],
       fetchStrategy: "builtin_browser",
@@ -377,51 +426,49 @@ test("ItemInspector renders plain direct strategy, fallback chip + bottom-start 
         { strategy: "builtin_browser", outcome: "ok", reason: null },
       ],
     });
-    render(h(ItemInspector, { ctx: dummyCtx, item: fallbackItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
+    render(h(ItemInspector, { ctx: dummyCtx, item: threeStepItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
 
     // Row ordering & cleanup: Strategy is last, strictly after Finished.
     const rowLabels = host.queryAll((el) => el.tagName === "DT").map((dt) => dt.textContent);
     assert.deepEqual(rowLabels, [zh.factSource, zh.factModels, zh.factFinished, zh.factStrategy]);
 
-    const chips = host.queryAll((el) => el.className.includes("insp-strategy-chip"));
-    assert.equal(chips.length, 1);
-    const chip = chips[0]!;
-    assert.ok(chip.className.includes("has-fallback"));
-    assert.ok(chip.textContent.includes(strategyDisplayName(zh, "builtin_browser")));
-    assert.ok(chip.textContent.includes("3 步"));
-    assert.ok(chip.getAttribute("aria-describedby")?.startsWith("help-"));
+    const threeStepCell = host.querySelector(".insp-val-strategy")!;
+    assert.equal(threeStepCell.querySelectorAll("button").length, 0);
+    assert.equal(host.querySelectorAll(".help-anchor").length, 0);
+    assert.equal(body.querySelectorAll('[role="tooltip"]').length, 0);
+    const threeInline = threeStepCell.querySelector(".strategy-inline")!;
+    assert.equal(threeInline.getAttribute("title"), "静态 (需要 JS 渲染) → Playwright (Cloudflare 拦截 (403)) → 内置浏览器");
+    assert.equal(threeInline.querySelectorAll(".strategy-inline-arrow").length, 2);
 
-    // Hover the HelpTooltip anchor: portal bubble opens showing vertical stepped timeline + reasons, zero filler.
-    const anchor = host.queryAll((el) => el.className === "help-anchor")[0]!;
-    anchor.dispatch("mouseenter");
-    await flush(60);
+    const threeSteps = threeInline.querySelectorAll(".strategy-inline-step");
+    assert.equal(threeSteps.length, 3);
+    assert.ok(threeSteps[0]!.classList.contains("is-failed"));
+    assert.equal(threeSteps[0]!.querySelector(".strategy-inline-name")!.textContent, strategyDisplayName(zh, "static"));
+    assert.ok(threeSteps[0]!.querySelector(".strategy-inline-reason")!.textContent.includes("需要 JS 渲染"));
+    assert.ok(threeSteps[1]!.classList.contains("is-failed"));
+    assert.equal(threeSteps[1]!.querySelector(".strategy-inline-name")!.textContent, strategyDisplayName(zh, "playwright"));
+    assert.ok(threeSteps[1]!.querySelector(".strategy-inline-reason")!.textContent.includes("Cloudflare 拦截 (403)"));
+    assert.ok(threeSteps[2]!.classList.contains("is-ok"));
+    assert.equal(threeSteps[2]!.querySelector(".strategy-inline-name")!.textContent, strategyDisplayName(zh, "builtin_browser"));
+    assert.equal(threeSteps[2]!.querySelector(".strategy-inline-reason"), null);
 
-    const bubbles = body.queryAll((el) => el.getAttribute("role") === "tooltip");
-    assert.equal(bubbles.length, 1);
-    const bubble = bubbles[0]!;
-    assert.ok(!/最终策略|未触发回退|均未成功/.test(bubble.textContent));
-    assert.equal(bubble.queryAll((el) => el.tagName === "OL" && el.className.includes("strategy-steps-list")).length, 1);
-
-    const stepRows = bubble.queryAll((el) => el.className.includes("strategy-steps-row"));
-    assert.equal(stepRows.length, 3);
-    assert.ok(stepRows[0]!.className.includes("is-failed"));
-    assert.ok(stepRows[0]!.textContent.includes(strategyDisplayName(zh, "static")));
-    assert.ok(stepRows[0]!.textContent.includes("需要 JS 渲染"));
-    assert.ok(stepRows[1]!.className.includes("is-failed"));
-    assert.ok(stepRows[1]!.textContent.includes(strategyDisplayName(zh, "playwright")));
-    assert.ok(stepRows[1]!.textContent.includes("Cloudflare 拦截 (403)"));
-    assert.ok(stepRows[2]!.className.includes("is-ok"));
-    assert.ok(stepRows[2]!.textContent.includes(strategyDisplayName(zh, "builtin_browser")));
-    assert.equal(stepRows[2]!.queryAll((el) => el.className.includes("strategy-steps-reason")).length, 0);
-
-    // Escape closes the tooltip bubble cleanly via LayerStack without propagating
-    const escRes = dispatchWindow("keydown", { key: "Escape" });
+    // 4. 1-step partial_text warning also renders inline (zero popover/button)
+    const partialItem = makeUrlItem({
+      output: null,
+      fetchStrategy: "static",
+      fetchChain: ["static"],
+      fetchAttempts: [{ strategy: "static", outcome: "ok", code: "partial_text", reason: null }],
+    });
+    render(h(ItemInspector, { ctx: dummyCtx, item: partialItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
-    assert.equal(escRes.stopped, true);
-    assert.equal(body.queryAll((el) => el.getAttribute("role") === "tooltip").length, 0);
+    assert.equal(host.querySelector(".insp-val-strategy")!.querySelectorAll("button").length, 0);
+    assert.equal(host.querySelectorAll(".help-anchor").length, 0);
+    const partialInline = host.querySelector(".strategy-inline")!;
+    assert.equal(partialInline.getAttribute("title"), "静态 (仅保留静态文本)");
+    assert.ok(partialInline.querySelector(".strategy-inline-step")!.classList.contains("is-warn"));
 
-    // 3. Failed URL item renders plain failed label in metadata row and INLINE attempt ledger inside .insp-diag
+    // 5. Failed URL item renders concise failed status in metadata row and INLINE attempt ledger inside .insp-diag
     const failedItem = makeUrlItem({
       status: "error",
       output: null,
@@ -436,10 +483,11 @@ test("ItemInspector renders plain direct strategy, fallback chip + bottom-start 
     render(h(ItemInspector, { ctx: dummyCtx, item: failedItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
 
-    // No hover-trapped tooltip chip on failed URL items
-    assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-chip")).length, 0);
-    const failedPlain = host.queryAll((el) => el.className.includes("insp-strategy-plain"))[0]!;
-    assert.ok(failedPlain.className.includes("is-failed"));
+    // Concise status in metadata row, zero popover/button, zero inline fallback trail
+    assert.equal(host.querySelector(".insp-val-strategy")!.querySelectorAll("button").length, 0);
+    assert.equal(host.querySelectorAll(".strategy-inline").length, 0);
+    const failedPlain = host.querySelectorAll(".insp-strategy-plain")[0]!;
+    assert.ok(failedPlain.classList.contains("is-failed"));
     assert.ok(failedPlain.textContent.includes(strategyDisplayName(zh, "playwright")));
     assert.ok(failedPlain.textContent.includes("失败"));
 
@@ -450,7 +498,7 @@ test("ItemInspector renders plain direct strategy, fallback chip + bottom-start 
     assert.ok(ledger.textContent.includes("HTTP 403 拒绝访问"));
     assert.ok(ledger.textContent.includes("请求超时"));
 
-    // 4. Local file omits Strategy row
+    // 6. Local file omits Strategy row
     const fileItem = makeUrlItem({
       kind: "file",
       name: "notes.pdf",
@@ -461,8 +509,8 @@ test("ItemInspector renders plain direct strategy, fallback chip + bottom-start 
     });
     render(h(ItemInspector, { ctx: dummyCtx, item: fileItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
-    assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-chip")).length, 0);
-    assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-plain")).length, 0);
+    assert.equal(host.querySelectorAll(".strategy-inline").length, 0);
+    assert.equal(host.querySelectorAll(".insp-strategy-plain").length, 0);
     assert.deepEqual(host.queryAll((el) => el.tagName === "DT").map((dt) => dt.textContent), [zh.factSource, zh.factFinished]);
   });
 });

@@ -29,18 +29,12 @@ export interface ResolvedStrategy {
 
 export type StrategyStepTone = "ok" | "warn" | "failed" | "cancelled";
 
-export interface StrategyTooltipStep {
+export interface StrategyStepView {
   strategy: string;
   outcome: "ok" | "failed";
   code: string | null;
   tone: StrategyStepTone;
   reason: string | null;
-}
-
-export interface StrategyTooltipSummary {
-  heading: string;
-  steps: StrategyTooltipStep[];
-  srText: string;
 }
 
 const MAX_FALLBACK_REASON_LEN = 80;
@@ -212,18 +206,9 @@ function stepTone(attempt: ResolvedAttempt): StrategyStepTone {
   return "ok";
 }
 
-/** Build minimal localized tooltip/ledger steps and screen-reader summary for a resolved fetch strategy. */
-export function strategyTooltipSummary(
-  t: Dict,
-  locale: Locale,
-  resolved: ResolvedStrategy,
-): StrategyTooltipSummary {
-  const heading = resolved.failed
-    ? t.strategyChainFailedHeading
-    : resolved.hadFallback
-      ? t.strategyChainFallbackHeading
-      : t.strategyChainHeading;
-  const steps: StrategyTooltipStep[] = resolved.attempts.map((attempt) => {
+/** Resolve localized step views (tone + concise reason) for inline fallback trails and failed ledgers. */
+export function strategySteps(locale: Locale, resolved: ResolvedStrategy): StrategyStepView[] {
+  return resolved.attempts.map((attempt) => {
     const tone = stepTone(attempt);
     const reason =
       attempt.outcome === "failed" || attempt.code === "partial_text"
@@ -237,19 +222,15 @@ export function strategyTooltipSummary(
       reason,
     };
   });
-  const srSteps = steps
+}
+
+/** Build a clean single-line plain-text summary for the inline fallback trail `title` attribute
+ * (e.g. `静态 (需要 JS 渲染) → Playwright`). */
+export function strategyInlineTitle(t: Dict, steps: readonly StrategyStepView[]): string {
+  return steps
     .map((step) => {
-      if (step.tone === "ok") return step.strategy;
-      if (step.tone === "warn") return step.reason ? `${step.strategy} (${step.reason})` : step.strategy;
-      if (step.tone === "cancelled") return step.reason ? `${step.strategy} (${step.reason})` : step.strategy;
-      return step.reason
-        ? `${step.strategy} (${t.strategyAttemptFailed}: ${step.reason})`
-        : `${step.strategy} (${t.strategyAttemptFailed})`;
+      const name = strategyDisplayName(t, step.strategy);
+      return step.reason ? `${name} (${step.reason})` : name;
     })
     .join(" → ");
-  return {
-    heading,
-    steps,
-    srText: `${heading}: ${srSteps}`,
-  };
 }

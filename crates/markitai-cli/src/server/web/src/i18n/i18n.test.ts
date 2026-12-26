@@ -609,17 +609,15 @@ test("fetch strategy and built-in browser auto-fallback copy is localized in en,
   assert.equal(en.factStrategy, "Fetch strategy");
   assert.equal(zh.factStrategy, "抓取方式");
   assert.equal(ja.factStrategy, "取得方法");
-  assert.equal(en.strategyChainHeading, "Fetch strategy");
-  assert.equal(zh.strategyChainHeading, "抓取方式");
-  assert.equal(ja.strategyChainHeading, "取得方法");
-  assert.equal(zh.strategyChainFailedHeading, "已尝试方式");
   assert.equal(en.strategyChainFailedHeading, "Attempted strategies");
+  assert.equal(zh.strategyChainFailedHeading, "已尝试方式");
+  assert.equal(ja.strategyChainFailedHeading, "試行した方式");
   assert.equal(en.configRelayAutoFallbackTitle, "Built-in browser auto-fallback");
   assert.equal(zh.configRelayAutoFallbackTitle, "内置浏览器自动回退");
   assert.equal(ja.configRelayAutoFallbackTitle, "内蔵ブラウザーへの自動フォールバック");
   for (const dict of [en, zh, ja]) {
-    assert.ok(!/[–—]/.test(dict.strategyChainHeading));
-    assert.ok(!/[–—]/.test(dict.strategyChainFallbackHeading));
+    assert.ok(!/[–—]/.test(dict.factStrategy));
+    assert.ok(!/[–—]/.test(dict.strategyAttemptFailed));
     assert.ok(!/[–—]/.test(dict.strategyChainFailedHeading));
   }
   for (const locale of ["en", "zh", "ja"] as const) {

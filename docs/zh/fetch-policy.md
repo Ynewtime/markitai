@@ -43,7 +43,7 @@ flowchart TD
 
 仅限本地的 URL 指私有地址、带凭据，或匹配 `local_only_patterns`、`NO_PROXY` 的 URL（[见下文](#remote-readers-and-local-only-urls)），它也优先于自定义顺序。
 
-每次转换 URL 时，markitai 都会按顺序记录实际尝试过的策略链（`fetch_chain`）、逐步结果、可选机器可读状态码与精简失败原因（`fetch_attempts`：`{ strategy, outcome, code?, reason? }`，例如无本机浏览器时的 `code: "browser_unavailable"`、保留 JS 壳正文时的 `code: "partial_text"`，以及经 `POST /api/jobs/{job_id}/items/{item_id}/attempts` 上报的 `builtin_browser` 失败码），以及最终胜出的策略（`fetch_strategy`：`static`、`playwright`、`attach`、`vxtwitter`、`defuddle`、`jina`、`cloudflare`，以及桌面端内置浏览器捕获重试的 `builtin_browser`）。这些可选字段会写入 `markitai serve` 的 URL 条目与 CLI `--record-history` 历史归档（本地文件省略）。在工作台任务**详情**页中，单步直连 `static` 显示纯文本，多步回退提供不遮挡指标的弹层（悬停、聚焦或点击固定），失败 URL 则在诊断区内联展示完整尝试链。
+每次转换 URL 时，markitai 都会按顺序记录实际尝试过的策略链（`fetch_chain`）、逐步结果、可选机器可读状态码与精简失败原因（`fetch_attempts`：`{ strategy, outcome, code?, reason? }`，例如无本机浏览器时的 `code: "browser_unavailable"`、保留 JS 壳正文时的 `code: "partial_text"`，以及经 `POST /api/jobs/{job_id}/items/{item_id}/attempts` 上报的 `builtin_browser` 失败码），以及最终胜出的策略（`fetch_strategy`：`static`、`playwright`、`attach`、`vxtwitter`、`defuddle`、`jina`、`cloudflare`，以及桌面端内置浏览器捕获重试的 `builtin_browser`）。这些可选字段会写入 `markitai serve` 的 URL 条目与 CLI `--record-history` 历史归档（本地文件省略）。在工作台任务**详情**页中，单步直连 `static` 显示纯文本，多步回退直接在**抓取方式**行内以单行不换行的方式内联呈现回退轨迹（前置失败步骤与精简原因 `→` 胜出策略，无需弹层），失败 URL 则在行内显示精简状态并在诊断区内联展示完整尝试链。
 
 ### 默认顺序
 

@@ -178,6 +178,13 @@ test("Details: ItemInspector, JobInspector and Overview share the unified KpiStr
   assert.match(block(".insp-kpis"), /grid-template-columns: repeat\(var\(--kpi-cols, 4\), minmax\(0, 1fr\)\);/);
   assert.match(block(".peek.is-summary"), /height: auto;/);
   assert.match(block(".peek.is-compact"), /height: auto;/);
+  assert.ok(!css.includes(".insp-strategy-chip"), "fallback strategy popover chip CSS is removed");
+  assert.match(block(".insp-val-strategy"), /min-width: 0;/);
+  assert.match(block(".strategy-inline"), /flex-wrap: nowrap;/);
+  assert.match(block(".strategy-inline"), /white-space: nowrap;/);
+  assert.match(block(".strategy-inline"), /overflow: hidden;/);
+  assert.match(block(".strategy-inline-step.is-ok"), /flex: none;/);
+  assert.match(block(".strategy-inline-reason"), /text-overflow: ellipsis;/);
 });
 
 test("Details facts CSS: .facts keeps its scrolling label column rule", () => {

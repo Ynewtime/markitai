@@ -213,7 +213,6 @@ const SAMPLE_ARGS = {
   configRelaySessionClearedToast: ["example.com"],
   configRelaySessionSummary: [4],
   skippedLine: ["image_only"],
-  strategySteps: [3],
   strategyMixFallback: [2],
   strategyMixFailed: [1],
   costSoFar: ["$0.01"],
@@ -409,7 +408,6 @@ assertEq("zh.presetName('minimal')", zh.presetName("minimal"), "精简");
 assertEq("zh.kpiDuration", zh.kpiDuration, "用时");
 assertEq("zh.colDuration", zh.colDuration, "用时");
 assertEq("zh.factStrategy", zh.factStrategy, "抓取方式");
-assertEq("zh.strategyChainHeading", zh.strategyChainHeading, "抓取方式");
 assertEq("zh.advStrategy", zh.advStrategy, "抓取方式");
 assertEq("zh.frontKey('fetch_strategy')", zh.frontKey("fetch_strategy"), "抓取方式");
 assertEq("en.factStrategy", en.factStrategy, "Fetch strategy");
