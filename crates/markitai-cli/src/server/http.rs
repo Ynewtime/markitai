@@ -167,11 +167,14 @@ pub(super) async fn capabilities(
     request: Request,
 ) -> Json<Value> {
     let trusted = request.extensions().get::<Trusted>().is_some_and(|v| v.0);
+    let auth_required = state.auth_required();
     // Anonymous callers may not use the settings, so they are users here.
     let access = match request.extensions().get::<Principal>() {
-        Some(Principal::Admin) => json!({"role":"admin"}),
-        Some(Principal::User { label, .. }) => json!({"role":"user","label":label}),
-        _ => json!({"role":"user"}),
+        Some(Principal::Admin) => json!({"role":"admin","auth_required":auth_required}),
+        Some(Principal::User { label, .. }) => {
+            json!({"role":"user","label":label,"auth_required":auth_required})
+        }
+        _ => json!({"role":"user","auth_required":auth_required}),
     };
     let cfg = state.settings.snapshot();
     // A user's are the pool its conversions route to.
@@ -214,7 +217,7 @@ pub(super) async fn capabilities(
         "user_models":state.issues_tokens(),"user_config":state.issues_tokens(),
         "convert_defaults":true,"pdf_outline":true,"document_json":true,"text_only":true,
         "ocr_lang":true,"ocr_all_pages":true,"page_markers":true,"browser_settings":true,
-        "clip_inbox":direct_loopback,"captured_html_retry":true
+        "clip_inbox":direct_loopback,"captured_html_retry":true,"fetch_attempt_report":true
     });
     let mut capabilities = json!({
         "version":version,
@@ -1364,6 +1367,10 @@ mod error_code_tests {
                 post(super::super::rerun::retry),
             )
             .route(
+                "/api/jobs/{job_id}/items/{item_id}/attempts",
+                post(super::super::rerun::record_attempt),
+            )
+            .route(
                 "/api/jobs/{job_id}/items/{item_id}/result",
                 get(super::super::files::result),
             )
@@ -2094,6 +2101,302 @@ mod error_code_tests {
                 {"strategy": "builtin_browser", "outcome": "ok"}
             ])
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn record_attempt_validates_persists_emits_sse_and_replaces_idempotently() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, router) = service(temp.path());
+
+        let send = |trusted: bool, path: &str, body: String| {
+            let router = router.clone();
+            let mut req = HttpRequest::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut()
+                .insert(crate::server::security::Trusted(trusted));
+            async move {
+                let response = router.oneshot(req).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+                )
+            }
+        };
+
+        // Submit a file item and a failing URL item (dead local port on 127.0.0.1).
+        let (file_status, created_file) = {
+            let req = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/jobs")
+                .header("content-type", "multipart/form-data; boundary=edge")
+                .body(Body::from(job_form("notes.txt", r#"{"preset":"minimal"}"#)))
+                .unwrap();
+            let mut req = req;
+            req.extensions_mut()
+                .insert(crate::server::security::Trusted(true));
+            let response = router.clone().oneshot(req).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        assert_eq!(file_status, 201);
+        let file_job = created_file["job_id"].as_str().unwrap().to_owned();
+        let _ = settled(&router, &file_job).await;
+
+        let dead_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let dead_url = format!("http://127.0.0.1:{dead_port}/blocked");
+        let (url_status, created_url) = {
+            let body = format!(
+                "--edge\r\nContent-Disposition: form-data; name=\"urls\"\r\n\r\n{}\r\n--edge\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n{{\"preset\":\"minimal\",\"no_cache\":true}}\r\n--edge--\r\n",
+                json!([dead_url])
+            );
+            let mut req = HttpRequest::builder()
+                .method("POST")
+                .uri("/api/jobs")
+                .header("content-type", "multipart/form-data; boundary=edge")
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut()
+                .insert(crate::server::security::Trusted(true));
+            let response = router.clone().oneshot(req).await.unwrap();
+            let status = response.status().as_u16();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        assert_eq!(url_status, 201);
+        let url_job = created_url["job_id"].as_str().unwrap().to_owned();
+        let initial = settled(&router, &url_job).await;
+        let initial_item = initial["items"][0].clone();
+        assert_eq!(initial_item["status"], "error", "{initial}");
+        let finished_at = initial_item["finished_at"].as_str().unwrap().to_owned();
+        let initial_error = initial_item["error"].clone();
+        let initial_error_code = initial_item["error_code"].clone();
+        let path = format!("/api/jobs/{url_job}/items/i1/attempts");
+
+        // Subscribe to SSE broadcast channel to verify ("item", ...) emission.
+        let mut events_rx = state
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&url_job)
+            .unwrap()
+            .events
+            .subscribe();
+
+        // Untrusted caller -> 403 remote_url_forbidden.
+        let (st, err) = send(
+            false,
+            &path,
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            (st, err["reason"].as_str()),
+            (403, Some("remote_url_forbidden"))
+        );
+
+        // Unknown job / item -> 404.
+        let (st, err) = send(
+            true,
+            "/api/jobs/000000000000/items/i1/attempts",
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}).to_string(),
+        )
+        .await;
+        assert_eq!((st, err["reason"].as_str()), (404, Some("job_not_found")));
+        let (st, err) = send(
+            true,
+            &format!("/api/jobs/{url_job}/items/i99/attempts"),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}).to_string(),
+        )
+        .await;
+        assert_eq!((st, err["reason"].as_str()), (404, Some("item_not_found")));
+
+        // File item -> 422 invalid_attempt_body.
+        let (st, err) = send(
+            true,
+            &format!("/api/jobs/{file_job}/items/i1/attempts"),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            (st, err["reason"].as_str()),
+            (422, Some("invalid_attempt_body"))
+        );
+
+        // Validation errors -> 422 invalid_attempt_body.
+        for bad in [
+            "not-json".to_owned(),
+            "[]".to_owned(),
+            json!({"strategy":"playwright","outcome":"failed","code":"timeout"}).to_string(),
+            json!({"strategy":"builtin_browser","outcome":"ok","code":"timeout"}).to_string(),
+            json!({"strategy":"builtin_browser","outcome":"cancelled","code":"cancelled"}).to_string(),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"invalid_url"}).to_string(),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout","reason":"client text"}).to_string(),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout","expected_finished_at":123}).to_string(),
+        ] {
+            let (st, err) = send(true, &path, bad.clone()).await;
+            assert_eq!(
+                (st, err["reason"].as_str()),
+                (422, Some("invalid_attempt_body")),
+                "{bad}"
+            );
+        }
+
+        // Oversized body (>16 KiB) -> 413 request_too_large.
+        let huge = json!({
+            "strategy": "builtin_browser",
+            "outcome": "failed",
+            "code": "timeout",
+            "expected_finished_at": "x".repeat(17 * 1024)
+        })
+        .to_string();
+        let (st, err) = send(true, &path, huge).await;
+        assert_eq!(
+            (st, err["reason"].as_str()),
+            (413, Some("request_too_large"))
+        );
+
+        // Stale expected_finished_at -> 409 stale_revision.
+        let (st, err) = send(
+            true,
+            &path,
+            json!({
+                "strategy": "builtin_browser",
+                "outcome": "failed",
+                "code": "timeout",
+                "expected_finished_at": "2020-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!((st, err["reason"].as_str()), (409, Some("stale_revision")));
+
+        // Every closed-enum code maps to its canonical server-owned reason and replaces idempotently.
+        let expected_codes = [
+            (
+                "verification_required",
+                "Verification required in built-in browser",
+            ),
+            (
+                "navigation_failed",
+                "Built-in browser could not load the page",
+            ),
+            ("timeout", "Built-in browser timed out"),
+            ("cancelled", "Built-in browser capture cancelled"),
+            ("empty", "Built-in browser returned no extractable content"),
+            ("too_large", "Page exceeded the 50 MiB capture limit"),
+            (
+                "probe_failed",
+                "Built-in browser could not inspect the page",
+            ),
+            (
+                "extract_failed",
+                "Built-in browser could not extract the page",
+            ),
+        ];
+        for (code, expected_reason) in expected_codes {
+            let (st, body) = send(
+                true,
+                &path,
+                json!({
+                    "strategy": "builtin_browser",
+                    "outcome": "failed",
+                    "code": code,
+                    "expected_finished_at": finished_at
+                })
+                .to_string(),
+            )
+            .await;
+            assert_eq!(st, 200, "{code}: {body}");
+            assert_eq!(body["status"], "error");
+            assert_eq!(body["error"], initial_error);
+            assert_eq!(body["error_code"], initial_error_code);
+            assert_eq!(body["finished_at"], json!(finished_at));
+            assert!(body["output"].is_null());
+            assert!(body["options"].is_object());
+            let attempts = body["fetch_attempts"].as_array().unwrap();
+            let last = attempts.last().unwrap();
+            assert_eq!(
+                last,
+                &json!({
+                    "strategy": "builtin_browser",
+                    "outcome": "failed",
+                    "code": code,
+                    "reason": expected_reason
+                })
+            );
+            // Trailing builtin_browser is replaced rather than duplicated across repeats.
+            let bb_count = attempts
+                .iter()
+                .filter(|a| a["strategy"] == "builtin_browser")
+                .count();
+            assert_eq!(bb_count, 1, "{attempts:?}");
+            assert_eq!(
+                body["fetch_chain"].as_array().unwrap().last().unwrap(),
+                "builtin_browser"
+            );
+            let (kind, ev) = events_rx.try_recv().expect("SSE item event emitted");
+            assert_eq!(kind, "item");
+            assert_eq!(
+                ev["fetch_attempts"].as_array().unwrap().last().unwrap()["code"],
+                code
+            );
+        }
+
+        // Verify meta.json on disk stays FORMAT = 2 and has the persisted attempt.
+        let meta_path = temp.path().join(&url_job).join("meta.json");
+        let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        assert_eq!(meta["version"], 2);
+        assert_eq!(
+            meta["items"][0]["fetch_attempts"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            &json!({
+                "strategy": "builtin_browser",
+                "outcome": "failed",
+                "code": "extract_failed",
+                "reason": "Built-in browser could not extract the page"
+            })
+        );
+
+        // persistence_error -> 409 persistence_failed; closing -> 503 shutting_down.
+        {
+            let job = state.jobs.lock().unwrap().get(&url_job).unwrap().clone();
+            job.data.lock().unwrap().persistence_error = Some("disk fault".into());
+        }
+        let (st, err) = send(
+            true,
+            &path,
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            (st, err["reason"].as_str()),
+            (409, Some("persistence_failed"))
+        );
+        {
+            let job = state.jobs.lock().unwrap().get(&url_job).unwrap().clone();
+            job.data.lock().unwrap().persistence_error = None;
+        }
+        state.closing.store(true, Ordering::SeqCst);
+        let (st, err) = send(
+            true,
+            &path,
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}).to_string(),
+        )
+        .await;
+        assert_eq!((st, err["reason"].as_str()), (503, Some("shutting_down")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

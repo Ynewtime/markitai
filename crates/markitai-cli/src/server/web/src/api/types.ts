@@ -101,9 +101,27 @@ export interface RerunFailure {
   failed_at: string;
 }
 
+export type BuiltinBrowserAttemptCode =
+  | "verification_required"
+  | "navigation_failed"
+  | "timeout"
+  | "cancelled"
+  | "empty"
+  | "too_large"
+  | "probe_failed"
+  | "extract_failed";
+
+export interface FetchAttemptReportRequest {
+  strategy: "builtin_browser";
+  outcome: "failed";
+  code: BuiltinBrowserAttemptCode;
+  expected_finished_at?: string | null;
+}
+
 export interface FetchAttemptPayload {
   strategy: string;
   outcome: "ok" | "failed";
+  code?: string | null;
   reason?: string | null;
 }
 
@@ -244,7 +262,7 @@ export interface Capabilities {
   source_url?: string;
   features?: Features;
   /** v1.13: who is asking. Absent = an older backend, where one token does everything (admin). */
-  access?: { role: "admin" | "user"; label?: string };
+  access?: { role: "admin" | "user"; label?: string; auth_required?: boolean };
   /** v1.16: which build answers, for the sidebar's version line. */
   build?: BuildInfo;
   /** v1.20 (`features.ocr_lang`): the `ocr_lang` values, the automatic default ("en") first. */
@@ -372,6 +390,8 @@ export interface Features {
   clip_inbox?: boolean;
   /** POST /api/jobs/{job_id}/items/{item_id}/retry accepts optional `captured_html` to retry a URL item in-place. */
   captured_html_retry?: boolean;
+  /** POST /api/jobs/{job_id}/items/{item_id}/attempts persists failed/timed-out/cancelled built-in browser attempts. */
+  fetch_attempt_report?: boolean;
 }
 
 export interface DetectedBrowserApp {

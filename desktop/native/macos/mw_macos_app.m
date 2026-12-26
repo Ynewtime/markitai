@@ -795,7 +795,7 @@ typedef struct {
 - (void)showPhase:(mw_phase_t)phase;
 - (int)unfinishedCount:(int *)outN;
 - (void)deliverRelayCapture:(NSDictionary *)payload;
-- (void)openRelayPaneWithURL:(NSURL *)url operationId:(NSString *)operationId intent:(NSString *)intent;
+- (void)openRelayPaneWithURL:(NSURL *)url operationId:(NSString *)operationId intent:(NSString *)intent reason:(NSString *)reason;
 - (void)closeRelayPaneWithReason:(NSString *)reason;
 - (void)closeRelayPane;
 - (void)closeRelayPaneImmediate;
@@ -1101,6 +1101,115 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 
 @end
 
+static BOOL mw_string_has_non_whitespace(NSString *s) {
+    if (!s || s.length == 0) return NO;
+    NSCharacterSet *nonWs = [[NSCharacterSet whitespaceAndNewlineCharacterSet] invertedSet];
+    return [s rangeOfCharacterFromSet:nonWs].location != NSNotFound;
+}
+
+static NSString *mw_percent_encode_non_ascii(NSString *input) {
+    if (!input || input.length == 0) return @"";
+    const char *utf8 = input.UTF8String;
+    if (!utf8) return input;
+    BOOL hasNonAscii = NO;
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; p++) {
+        if (*p >= 0x80) {
+            hasNonAscii = YES;
+            break;
+        }
+    }
+    if (!hasNonAscii) return input;
+    NSMutableString *out = [NSMutableString stringWithCapacity:input.length * 2];
+    for (const unsigned char *p = (const unsigned char *)utf8; *p; p++) {
+        unsigned char c = *p;
+        if (c < 0x80) {
+            [out appendFormat:@"%c", (char)c];
+        } else {
+            [out appendFormat:@"%%%02X", (unsigned int)c];
+        }
+    }
+    return out;
+}
+
+static NSURL *mw_parse_relay_field_url(NSString *input) {
+    if (!input) return nil;
+    NSString *raw = [input stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (raw.length == 0) return nil;
+    if ([raw rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound) {
+        return nil;
+    }
+    BOOL hasExplicitScheme = NO;
+    if (![raw hasPrefix:@"["]) {
+        NSCharacterSet *pathDelims = [NSCharacterSet characterSetWithCharactersInString:@"/?#"];
+        NSRange delimRange = [raw rangeOfCharacterFromSet:pathDelims];
+        NSUInteger delimPos = (delimRange.location != NSNotFound) ? delimRange.location : raw.length;
+        NSRange colonRange = [raw rangeOfString:@":" options:0 range:NSMakeRange(0, delimPos)];
+        if (colonRange.location != NSNotFound) {
+            if (colonRange.location == 0) return nil;
+            NSString *afterColon = [raw substringFromIndex:colonRange.location + 1];
+            if ([afterColon hasPrefix:@"//"]) {
+                hasExplicitScheme = YES;
+            } else {
+                NSRange afterDelim = [afterColon rangeOfCharacterFromSet:pathDelims];
+                NSUInteger portEnd = (afterDelim.location != NSNotFound) ? afterDelim.location : afterColon.length;
+                NSString *maybePort = [afterColon substringToIndex:portEnd];
+                BOOL allDigits = (maybePort.length > 0 && maybePort.length <= 5);
+                for (NSUInteger i = 0; i < maybePort.length && allDigits; i++) {
+                    unichar ch = [maybePort characterAtIndex:i];
+                    if (ch < '0' || ch > '9') allDigits = NO;
+                }
+                if (!allDigits) {
+                    /* Non-http(s) schemed URI such as javascript:, data:, mailto:, about: */
+                    return nil;
+                }
+            }
+        }
+    }
+    NSString *candidate = raw;
+    if (hasExplicitScheme) {
+        NSString *lower = raw.lowercaseString;
+        if (![lower hasPrefix:@"http://"] && ![lower hasPrefix:@"https://"]) {
+            return nil;
+        }
+    } else {
+        candidate = [@"https://" stringByAppendingString:raw];
+    }
+    NSURLComponents *comps = [NSURLComponents componentsWithString:mw_percent_encode_non_ascii(candidate)];
+    if (!comps) return nil;
+    NSString *scheme = comps.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return nil;
+    NSString *host = comps.host;
+    if (!host || host.length == 0) return nil;
+    if ([host hasPrefix:@"."] || [host hasSuffix:@"."] || [host containsString:@".."]) return nil;
+    if (comps.port && (comps.port.integerValue <= 0 || comps.port.integerValue > 65535)) return nil;
+    if (!hasExplicitScheme) {
+        NSString *lowerHost = host.lowercaseString;
+        BOOL isLocalhost = [lowerHost isEqualToString:@"localhost"];
+        BOOL isIPv6 = [host containsString:@":"];
+        if (!isLocalhost && !isIPv6 && ![host containsString:@"."]) {
+            return nil;
+        }
+    }
+    NSURL *url = comps.URL;
+    if (!url || !url.host || url.host.length == 0) return nil;
+    return url;
+}
+
+typedef NS_ENUM(NSInteger, MWRelayBannerKind) {
+    MWRelayBannerNone = 0,
+    MWRelayBannerInfo,
+    MWRelayBannerError,
+};
+
+typedef NS_ENUM(NSInteger, MWRelayBannerReason) {
+    MWRelayBannerReasonNone = 0,
+    MWRelayBannerReasonVerify,
+    MWRelayBannerReasonInvalidURL,
+    MWRelayBannerReasonExtractFailed,
+    MWRelayBannerReasonExtractEmpty,
+    MWRelayBannerReasonExtractTooLarge,
+};
+
 @interface MWRelayPaneView : NSView
 @property (nonatomic, weak) MWRelayController *controller;
 @end
@@ -1110,10 +1219,19 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 @property (nonatomic, strong) MWRelayPaneView *paneView;
 @property (nonatomic, strong) NSView *toolbarView;
 @property (nonatomic, strong) NSView *toolbarSep;
+@property (nonatomic, strong) NSView *bannerView;
+@property (nonatomic, strong) NSView *bannerSep;
+@property (nonatomic, strong) NSImageView *bannerIcon;
+@property (nonatomic, strong) NSTextField *bannerLabel;
+@property (nonatomic, assign) MWRelayBannerKind bannerKind;
+@property (nonatomic, assign) MWRelayBannerReason bannerReason;
+@property (nonatomic, assign) BOOL verificationPending;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) NSView *urlBox;
 @property (nonatomic, strong) NSTextField *urlField;
 @property (nonatomic, copy) NSString *fullURLString;
+@property (nonatomic, copy) NSString *invalidURLDraft;
+@property (nonatomic, assign) BOOL keepingInvalidURL;
 @property (nonatomic, assign) BOOL urlEditing;
 @property (nonatomic, strong) NSButton *backButton;
 @property (nonatomic, strong) NSButton *forwardButton;
@@ -1126,6 +1244,11 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 @property (nonatomic, copy) NSString *extractingLabel;
 @property (nonatomic, copy) NSString *importCookiesLabel;
 @property (nonatomic, copy) NSString *openExternalLabel;
+@property (nonatomic, copy) NSString *verifyHintText;
+@property (nonatomic, copy) NSString *invalidURLText;
+@property (nonatomic, copy) NSString *extractFailedText;
+@property (nonatomic, copy) NSString *extractEmptyText;
+@property (nonatomic, copy) NSString *extractTooLargeText;
 @property (nonatomic, assign) BOOL extracting;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) NSUInteger navGen;
@@ -1135,7 +1258,11 @@ static NSButton *mw_make_toolbar_icon_button(NSString *symbolName, NSString *fal
 @property (nonatomic, copy) NSString *currentIntent;
 @property (nonatomic, weak) WKNavigation *activeNavigation;
 - (instancetype)initWithOwner:(MWAppController *)owner texts:(const mw_texts_t *)texts;
-- (void)openURL:(NSURL *)url operationId:(NSString *)operationId intent:(NSString *)intent texts:(const mw_texts_t *)texts;
+- (void)prepareOperationId:(NSString *)operationId intent:(NSString *)intent reason:(NSString *)reason texts:(const mw_texts_t *)texts;
+- (void)loadPreparedURL:(NSURL *)url;
+- (void)emitRelayState:(NSString *)phase code:(NSString *)code url:(NSString *)url closeReason:(NSString *)closeReason error:(NSString *)errorMsg;
+- (void)showBannerForReason:(MWRelayBannerReason)reason;
+- (void)clearBanner;
 - (void)applyTexts:(const mw_texts_t *)texts;
 - (void)resetPage;
 - (void)layoutSubcontrols;
@@ -1210,6 +1337,34 @@ static NSString * const MWRelayFitProbeJS =
     sep.wantsLayer = YES;
     [bar addSubview:sep];
     _toolbarSep = sep;
+
+    NSView *banner = [[NSView alloc] initWithFrame:NSMakeRect(0, initFrame.size.height - barH, initFrame.size.width, 0.0)];
+    banner.wantsLayer = YES;
+    banner.hidden = YES;
+    [pane addSubview:banner];
+    _bannerView = banner;
+
+    NSView *bannerSep = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, initFrame.size.width, 1.0)];
+    bannerSep.wantsLayer = YES;
+    [banner addSubview:bannerSep];
+    _bannerSep = bannerSep;
+
+    NSImageView *bannerIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 9, 14, 14)];
+    bannerIcon.imageScaling = NSImageScaleProportionallyDown;
+    [banner addSubview:bannerIcon];
+    _bannerIcon = bannerIcon;
+
+    NSTextField *bannerLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(32, 8, initFrame.size.width - 44, 16)];
+    bannerLabel.editable = NO;
+    bannerLabel.selectable = NO;
+    bannerLabel.bordered = NO;
+    bannerLabel.drawsBackground = NO;
+    bannerLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    bannerLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    bannerLabel.usesSingleLineMode = YES;
+    bannerLabel.cell.truncatesLastVisibleLine = YES;
+    [banner addSubview:bannerLabel];
+    _bannerLabel = bannerLabel;
 
     _backButton = mw_make_toolbar_icon_button(@"chevron.left", @"\u2190", self, @selector(goBack:));
     [bar addSubview:_backButton];
@@ -1420,17 +1575,138 @@ static NSString * const MWRelayFitProbeJS =
 - (void)controlTextDidBeginEditing:(NSNotification *)notification {
     if (notification.object != self.urlField) return;
     self.urlEditing = YES;
-    self.urlField.stringValue = self.fullURLString ?: @"";
+    self.urlField.stringValue = self.invalidURLDraft ?: (self.fullURLString ?: @"");
     NSText *editor = self.urlField.currentEditor;
     if (editor) [editor selectAll:nil];
     [self updateURLBoxAppearance];
 }
 
+- (void)controlTextDidChange:(NSNotification *)notification {
+    if (notification.object != self.urlField) return;
+    if (self.invalidURLDraft) {
+        self.invalidURLDraft = nil;
+    }
+}
+
 - (void)controlTextDidEndEditing:(NSNotification *)notification {
     if (notification.object != self.urlField) return;
+    NSNumber *movement = notification.userInfo[@"NSTextMovement"];
+    if (self.keepingInvalidURL || (movement && movement.integerValue == NSTextMovementReturn)) {
+        return;
+    }
+    self.invalidURLDraft = nil;
     self.urlEditing = NO;
     [self updateURLBoxAppearance];
     [self refreshURLDisplay];
+}
+
+- (NSString *)textForBannerReason:(MWRelayBannerReason)reason {
+    switch (reason) {
+        case MWRelayBannerReasonVerify:
+            return self.verifyHintText.length > 0 ? self.verifyHintText : @"Finish verification, then click Extract.";
+        case MWRelayBannerReasonInvalidURL:
+            return self.invalidURLText.length > 0 ? self.invalidURLText : @"Enter a valid http or https address.";
+        case MWRelayBannerReasonExtractFailed:
+            return self.extractFailedText.length > 0 ? self.extractFailedText : @"Couldn't read this page. Try again after it loads.";
+        case MWRelayBannerReasonExtractEmpty:
+            return self.extractEmptyText.length > 0 ? self.extractEmptyText : @"This page has no content to extract.";
+        case MWRelayBannerReasonExtractTooLarge:
+            return self.extractTooLargeText.length > 0 ? self.extractTooLargeText : @"This page is over the 50 MiB limit.";
+        case MWRelayBannerReasonNone:
+        default:
+            return @"";
+    }
+}
+
+- (void)updateBannerAppearance {
+    BOOL dark = [self isDarkAppearance];
+    if (self.bannerKind == MWRelayBannerError) {
+        NSColor *bg = dark
+            ? [NSColor colorWithSRGBRed:0x2c / 255.0 green:0x15 / 255.0 blue:0x17 / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0xfe / 255.0 green:0xf2 / 255.0 blue:0xf2 / 255.0 alpha:1.0];
+        NSColor *sep = dark
+            ? [NSColor colorWithSRGBRed:0x5c / 255.0 green:0x22 / 255.0 blue:0x26 / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0xfe / 255.0 green:0xca / 255.0 blue:0xca / 255.0 alpha:1.0];
+        NSColor *fg = dark
+            ? [NSColor colorWithSRGBRed:0xfc / 255.0 green:0xa5 / 255.0 blue:0xa5 / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0x99 / 255.0 green:0x1b / 255.0 blue:0x1b / 255.0 alpha:1.0];
+        NSColor *iconTint = dark
+            ? [NSColor colorWithSRGBRed:0xf8 / 255.0 green:0x71 / 255.0 blue:0x71 / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0xb9 / 255.0 green:0x1c / 255.0 blue:0x1c / 255.0 alpha:1.0];
+        self.bannerView.layer.backgroundColor = bg.CGColor;
+        self.bannerSep.layer.backgroundColor = sep.CGColor;
+        self.bannerLabel.textColor = fg;
+        if (@available(macOS 11.0, *)) {
+            NSImage *img = [NSImage imageWithSystemSymbolName:@"exclamationmark.triangle" accessibilityDescription:self.bannerLabel.stringValue];
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightMedium];
+            self.bannerIcon.image = img ? ([img imageWithSymbolConfiguration:cfg] ?: img) : nil;
+            self.bannerIcon.contentTintColor = iconTint;
+            self.bannerIcon.hidden = (self.bannerIcon.image == nil);
+        } else {
+            self.bannerIcon.hidden = YES;
+        }
+    } else {
+        NSColor *bg = dark
+            ? [NSColor colorWithSRGBRed:0x18 / 255.0 green:0x18 / 255.0 blue:0x1b / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0xf4 / 255.0 green:0xf4 / 255.0 blue:0xf5 / 255.0 alpha:1.0];
+        NSColor *sep = dark
+            ? [NSColor colorWithSRGBRed:0x27 / 255.0 green:0x27 / 255.0 blue:0x2a / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0xe4 / 255.0 green:0xe4 / 255.0 blue:0xe7 / 255.0 alpha:1.0];
+        NSColor *fg = dark
+            ? [NSColor colorWithSRGBRed:0xf4 / 255.0 green:0xf4 / 255.0 blue:0xf5 / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0x27 / 255.0 green:0x27 / 255.0 blue:0x2a / 255.0 alpha:1.0];
+        NSColor *iconTint = dark
+            ? [NSColor colorWithSRGBRed:0xa1 / 255.0 green:0xa1 / 255.0 blue:0xaa / 255.0 alpha:1.0]
+            : [NSColor colorWithSRGBRed:0x52 / 255.0 green:0x52 / 255.0 blue:0x5b / 255.0 alpha:1.0];
+        self.bannerView.layer.backgroundColor = bg.CGColor;
+        self.bannerSep.layer.backgroundColor = sep.CGColor;
+        self.bannerLabel.textColor = fg;
+        if (@available(macOS 11.0, *)) {
+            NSImage *img = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:self.bannerLabel.stringValue];
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightMedium];
+            self.bannerIcon.image = img ? ([img imageWithSymbolConfiguration:cfg] ?: img) : nil;
+            self.bannerIcon.contentTintColor = iconTint;
+            self.bannerIcon.hidden = (self.bannerIcon.image == nil);
+        } else {
+            self.bannerIcon.hidden = YES;
+        }
+    }
+}
+
+- (void)showBannerForReason:(MWRelayBannerReason)reason {
+    if (reason == MWRelayBannerReasonNone) {
+        [self clearBanner];
+        return;
+    }
+    self.bannerReason = reason;
+    self.bannerKind = (reason == MWRelayBannerReasonVerify) ? MWRelayBannerInfo : MWRelayBannerError;
+    NSString *msg = [self textForBannerReason:reason];
+    self.bannerLabel.stringValue = msg;
+    self.bannerLabel.toolTip = msg;
+    self.bannerView.hidden = NO;
+    [self updateBannerAppearance];
+    [self layoutSubcontrols];
+}
+
+- (void)clearBanner {
+    self.bannerReason = MWRelayBannerReasonNone;
+    self.bannerKind = MWRelayBannerNone;
+    self.bannerLabel.stringValue = @"";
+    self.bannerLabel.toolTip = @"";
+    if (!self.bannerView.hidden) {
+        self.bannerView.hidden = YES;
+        [self layoutSubcontrols];
+    }
+}
+
+- (void)clearTransientErrorBanner {
+    if (self.bannerKind == MWRelayBannerError) {
+        if (self.verificationPending) {
+            [self showBannerForReason:MWRelayBannerReasonVerify];
+        } else {
+            [self clearBanner];
+        }
+    }
 }
 
 - (void)updateAppearanceColors {
@@ -1444,6 +1720,7 @@ static NSString * const MWRelayFitProbeJS =
     self.paneView.layer.backgroundColor = bg.CGColor;
     self.toolbarView.layer.backgroundColor = bg.CGColor;
     self.toolbarSep.layer.backgroundColor = sepColor.CGColor;
+    [self updateBannerAppearance];
     [self updateURLBoxAppearance];
     [self updateExtractButtonState];
 }
@@ -1462,11 +1739,25 @@ static NSString * const MWRelayFitProbeJS =
 - (void)layoutSubcontrols {
     NSRect bounds = self.paneView.bounds;
     const CGFloat barH = 44.0;
+    const CGFloat bannerH = self.bannerView.hidden ? 0.0 : 32.0;
     CGFloat w = bounds.size.width;
     CGFloat h = bounds.size.height;
     self.toolbarView.frame = NSMakeRect(0, MAX(0, h - barH), w, barH);
     self.toolbarSep.frame = NSMakeRect(0, 0, w, 1.0);
-    self.webView.frame = NSMakeRect(0, 0, w, MAX(0, h - barH));
+    if (bannerH > 0.0) {
+        self.bannerView.frame = NSMakeRect(0, MAX(0, h - barH - bannerH), w, bannerH);
+        self.bannerSep.frame = NSMakeRect(0, 0, w, 1.0);
+        const CGFloat iconSize = 14.0;
+        CGFloat iconY = floor((bannerH - 1.0 - iconSize) / 2.0) + 1.0;
+        self.bannerIcon.frame = NSMakeRect(12.0, iconY, iconSize, iconSize);
+        CGFloat labelX = self.bannerIcon.hidden ? 12.0 : 32.0;
+        CGFloat labelH = MIN(bannerH - 4.0, MAX(16.0, ceil(self.bannerLabel.fittingSize.height)));
+        CGFloat labelY = floor((bannerH - 1.0 - labelH) / 2.0) + 1.0;
+        self.bannerLabel.frame = NSMakeRect(labelX, labelY, MAX(0.0, w - labelX - 12.0), labelH);
+    } else {
+        self.bannerView.frame = NSMakeRect(0, MAX(0, h - barH), w, 0.0);
+    }
+    self.webView.frame = NSMakeRect(0, 0, w, MAX(0, h - barH - bannerH));
 
     self.backButton.frame = NSMakeRect(8, 8, 28, 28);
     self.forwardButton.frame = NSMakeRect(36, 8, 28, 28);
@@ -1493,7 +1784,8 @@ static NSString * const MWRelayFitProbeJS =
 - (BOOL)isAllowedWebURL:(NSURL *)url {
     if (!url) return NO;
     NSString *scheme = url.scheme.lowercaseString;
-    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return NO;
+    return url.host.length > 0;
 }
 
 - (void)updateExtractButtonState {
@@ -1545,38 +1837,68 @@ static NSString * const MWRelayFitProbeJS =
     self.extractingLabel = [NSString stringWithUTF8String:texts->relay_extracting ?: "Extracting\xE2\x80\xA6"];
     self.importCookiesLabel = [NSString stringWithUTF8String:texts->relay_import_cookies ?: "Import Cookies"];
     self.openExternalLabel = [NSString stringWithUTF8String:texts->relay_open_external ?: "Open in System Browser"];
+    self.verifyHintText = [NSString stringWithUTF8String:texts->relay_verify_hint ?: "Finish verification, then click Extract."];
+    self.invalidURLText = [NSString stringWithUTF8String:texts->relay_invalid_url ?: "Enter a valid http or https address."];
+    self.extractFailedText = [NSString stringWithUTF8String:texts->relay_extract_failed ?: "Couldn't read this page. Try again after it loads."];
+    self.extractEmptyText = [NSString stringWithUTF8String:texts->relay_extract_empty ?: "This page has no content to extract."];
+    self.extractTooLargeText = [NSString stringWithUTF8String:texts->relay_extract_too_large ?: "This page is over the 50 MiB limit."];
     self.backButton.toolTip = [NSString stringWithUTF8String:texts->relay_back ?: "Back"];
     self.forwardButton.toolTip = [NSString stringWithUTF8String:texts->relay_forward ?: "Forward"];
     self.reloadButton.toolTip = [NSString stringWithUTF8String:texts->relay_reload ?: "Reload"];
     self.moreButton.toolTip = [NSString stringWithUTF8String:texts->relay_more ?: "More Actions"];
     self.closeButton.toolTip = [NSString stringWithUTF8String:texts->relay_close ?: "Close Browser Pane"];
+    if (self.bannerReason != MWRelayBannerReasonNone) {
+        NSString *msg = [self textForBannerReason:self.bannerReason];
+        self.bannerLabel.stringValue = msg;
+        self.bannerLabel.toolTip = msg;
+    }
     [self updateExtractButtonState];
 }
 
-- (void)emitRelayState:(NSString *)phase url:(NSString *)url closeReason:(NSString *)closeReason error:(NSString *)errorMsg {
+- (void)emitRelayState:(NSString *)phase
+                  code:(NSString *)code
+                   url:(NSString *)url
+           closeReason:(NSString *)closeReason
+                 error:(NSString *)errorMsg {
     NSMutableDictionary *payload = [NSMutableDictionary dictionary];
     payload[@"phase"] = phase ?: @"";
+    payload[@"navGen"] = @(self.navGen);
     if (self.currentOperationId.length > 0) payload[@"operationId"] = self.currentOperationId;
     if (self.currentIntent.length > 0) payload[@"intent"] = self.currentIntent;
+    if (code.length > 0) payload[@"code"] = code;
     if (url.length > 0) payload[@"url"] = url;
     if (closeReason.length > 0) payload[@"closeReason"] = closeReason;
     if (errorMsg.length > 0) payload[@"error"] = errorMsg;
     [self.owner dispatchWebEvent:@"markitai:relay-state" payload:payload];
 }
 
-- (void)openURL:(NSURL *)url operationId:(NSString *)operationId intent:(NSString *)intent texts:(const mw_texts_t *)texts {
+- (void)prepareOperationId:(NSString *)operationId
+                    intent:(NSString *)intent
+                    reason:(NSString *)reason
+                     texts:(const mw_texts_t *)texts {
     [self applyTexts:texts];
     self.navGen += 1;
     self.extracting = NO;
+    self.invalidURLDraft = nil;
+    self.keepingInvalidURL = NO;
     self.currentOperationId = [operationId copy] ?: @"";
     self.currentIntent = (intent.length > 0) ? [intent copy] : @"browse";
+    self.verificationPending = [reason isEqualToString:@"verification_required"];
+    if (self.verificationPending) {
+        [self showBannerForReason:MWRelayBannerReasonVerify];
+    } else {
+        [self clearBanner];
+    }
+}
+
+- (void)loadPreparedURL:(NSURL *)url {
     if (url && [self isAllowedWebURL:url]) {
         self.loading = YES;
         self.fullURLString = url.absoluteString ?: @"";
         [self refreshURLDisplay];
         self.activeNavigation = [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
-        [self emitRelayState:@"navigating" url:url.absoluteString closeReason:nil error:nil];
-    } else {
+        [self emitRelayState:@"navigating" code:nil url:url.absoluteString closeReason:nil error:nil];
+    } else if (!self.webView.isLoading) {
         self.loading = NO;
     }
     [self updateExtractButtonState];
@@ -1588,11 +1910,15 @@ static NSString * const MWRelayFitProbeJS =
     self.loading = NO;
     self.naturalPageWidth = 0.0;
     self.userAdjustedZoom = NO;
+    self.verificationPending = NO;
+    self.invalidURLDraft = nil;
+    self.keepingInvalidURL = NO;
     self.currentOperationId = @"";
     self.currentIntent = @"browse";
     self.activeNavigation = nil;
     self.urlEditing = NO;
     self.fullURLString = @"";
+    [self clearBanner];
     if (@available(macOS 11.0, *)) {
         self.webView.pageZoom = 1.0;
     }
@@ -1671,29 +1997,135 @@ static NSString * const MWRelayFitProbeJS =
 
 - (void)navigateFromField:(id)sender {
     (void)sender;
-    NSString *raw = [self.urlField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (raw.length == 0) return;
-    if (![raw.lowercaseString hasPrefix:@"http://"] && ![raw.lowercaseString hasPrefix:@"https://"]) {
-        raw = [@"https://" stringByAppendingString:raw];
-    }
-    NSURL *u = [NSURL URLWithString:raw];
-    if (![self isAllowedWebURL:u]) {
+    NSString *typed = self.urlField.stringValue ?: @"";
+    NSURL *u = mw_parse_relay_field_url(typed);
+    if (!u || ![self isAllowedWebURL:u]) {
+        self.invalidURLDraft = typed;
+        self.keepingInvalidURL = YES;
+        self.urlEditing = YES;
+        self.urlField.stringValue = typed;
+        [self updateURLBoxAppearance];
+        [self showBannerForReason:MWRelayBannerReasonInvalidURL];
+        [self emitRelayState:@"failed"
+                        code:@"invalid_url"
+                         url:nil
+                 closeReason:nil
+                       error:self.invalidURLText];
+        if (self.owner.window) {
+            [self.owner.window makeFirstResponder:self.urlField];
+        }
+        NSText *editor = self.urlField.currentEditor;
+        if (editor) {
+            editor.string = typed;
+            [editor selectAll:nil];
+        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MWRelayController *s = weakSelf;
+            if (!s || !s.keepingInvalidURL) return;
+            s.keepingInvalidURL = NO;
+            if (s.owner.window && s.owner.relayPaneOpen) {
+                NSString *draft = s.invalidURLDraft ?: @"";
+                s.urlField.stringValue = draft;
+                [s.owner.window makeFirstResponder:s.urlField];
+                NSText *ed = s.urlField.currentEditor;
+                if (ed) {
+                    ed.string = draft;
+                    [ed selectAll:nil];
+                }
+                s.urlEditing = YES;
+                [s updateURLBoxAppearance];
+            }
+        });
         return;
     }
-    self.fullURLString = u.absoluteString ?: raw;
+
+    self.invalidURLDraft = nil;
+    self.keepingInvalidURL = NO;
+    self.verificationPending = NO;
+    [self clearBanner];
+    if ([self.currentIntent isEqualToString:@"retry"] && self.currentOperationId.length > 0) {
+        [self emitRelayState:@"closed" code:nil url:nil closeReason:@"replaced" error:nil];
+        self.currentOperationId = @"";
+        self.currentIntent = @"browse";
+    }
+    self.fullURLString = u.absoluteString ?: typed;
     self.urlEditing = NO;
     [self updateURLBoxAppearance];
     [self refreshURLDisplay];
     [self.owner.window makeFirstResponder:self.webView];
-    [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+    self.activeNavigation = [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+}
+
+- (void)handleExtractResult:(id)result
+                      error:(NSError *)error
+                        gen:(NSUInteger)gen
+                       opId:(NSString *)opId
+                     intent:(NSString *)intent
+                   startUrl:(NSString *)startUrl {
+    if (self.navGen != gen) return;
+    self.extracting = NO;
+    [self updateExtractButtonState];
+    NSURL *nativeURL = self.webView.URL;
+    NSString *url = ([self isAllowedWebURL:nativeURL] && nativeURL.absoluteString.length > 0)
+        ? nativeURL.absoluteString
+        : @"";
+    NSString *reportUrl = url.length > 0 ? url : startUrl;
+    if (error || ![result isKindOfClass:[NSDictionary class]]) {
+        [self showBannerForReason:MWRelayBannerReasonExtractFailed];
+        [self emitRelayState:@"failed"
+                        code:@"extract_failed"
+                         url:reportUrl
+                 closeReason:nil
+                       error:(error.localizedDescription ?: self.extractFailedText)];
+        return;
+    }
+    NSDictionary *raw = (NSDictionary *)result;
+    NSString *html = [raw[@"html"] isKindOfClass:[NSString class]] ? raw[@"html"] : @"";
+    NSString *title = [raw[@"title"] isKindOfClass:[NSString class]] ? raw[@"title"] : @"";
+    NSUInteger utf8Bytes = [html lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (utf8Bytes > 50UL * 1024UL * 1024UL) {
+        [self showBannerForReason:MWRelayBannerReasonExtractTooLarge];
+        [self emitRelayState:@"failed"
+                        code:@"too_large"
+                         url:reportUrl
+                 closeReason:nil
+                       error:self.extractTooLargeText];
+        return;
+    }
+    if (url.length == 0 || utf8Bytes == 0 || !mw_string_has_non_whitespace(html)) {
+        [self showBannerForReason:MWRelayBannerReasonExtractEmpty];
+        [self emitRelayState:@"failed"
+                        code:@"empty"
+                         url:reportUrl
+                 closeReason:nil
+                       error:self.extractEmptyText];
+        return;
+    }
+    self.verificationPending = NO;
+    [self clearBanner];
+    NSMutableDictionary *sanitized = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"url": url,
+        @"title": title,
+        @"html": html,
+        @"navGen": @(gen),
+        @"intent": intent,
+    }];
+    if (opId.length > 0) {
+        sanitized[@"operationId"] = opId;
+    }
+    [self.owner deliverRelayCapture:sanitized];
+    [self.owner closeRelayPaneWithReason:@"extracted"];
 }
 
 - (void)extractCurrentPage:(id)sender {
     (void)sender;
     if (self.extracting || self.loading || ![self isAllowedWebURL:self.webView.URL]) return;
+    [self clearTransientErrorBanner];
     self.extracting = YES;
     [self updateExtractButtonState];
-    [self emitRelayState:@"extracting" url:self.webView.URL.absoluteString closeReason:nil error:nil];
+    NSString *startUrl = self.webView.URL.absoluteString ?: @"";
+    [self emitRelayState:@"extracting" code:nil url:startUrl closeReason:nil error:nil];
     NSUInteger gen = self.navGen;
     NSString *opId = [self.currentOperationId copy] ?: @"";
     NSString *intent = [self.currentIntent copy] ?: @"browse";
@@ -1701,37 +2133,7 @@ static NSString * const MWRelayFitProbeJS =
     void (^handleResult)(id, NSError *) = ^(id result, NSError *error) {
         MWRelayController *strongSelf = weakSelf;
         if (!strongSelf) return;
-        if (strongSelf.navGen != gen) return;
-        strongSelf.extracting = NO;
-        [strongSelf updateExtractButtonState];
-        if (error || ![result isKindOfClass:[NSDictionary class]]) {
-            NSBeep();
-            return;
-        }
-        NSDictionary *raw = (NSDictionary *)result;
-        NSString *html = [raw[@"html"] isKindOfClass:[NSString class]] ? raw[@"html"] : @"";
-        NSString *title = [raw[@"title"] isKindOfClass:[NSString class]] ? raw[@"title"] : @"";
-        NSURL *nativeURL = strongSelf.webView.URL;
-        NSString *url = ([strongSelf isAllowedWebURL:nativeURL] && nativeURL.absoluteString.length > 0)
-            ? nativeURL.absoluteString
-            : @"";
-        NSUInteger utf8Bytes = [html lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        if (html.length == 0 || url.length == 0 || utf8Bytes == 0 || utf8Bytes > 50UL * 1024UL * 1024UL) {
-            NSBeep();
-            return;
-        }
-        NSMutableDictionary *sanitized = [NSMutableDictionary dictionaryWithDictionary:@{
-            @"url": url,
-            @"title": title,
-            @"html": html,
-            @"navGen": @(gen),
-            @"intent": intent,
-        }];
-        if (opId.length > 0) {
-            sanitized[@"operationId"] = opId;
-        }
-        [strongSelf.owner deliverRelayCapture:sanitized];
-        [strongSelf.owner closeRelayPaneWithReason:@"extracted"];
+        [strongSelf handleExtractResult:result error:error gen:gen opId:opId intent:intent startUrl:startUrl];
     };
     if (@available(macOS 11.0, *)) {
         [self.webView evaluateJavaScript:MWRelayExtractJS
@@ -1754,12 +2156,14 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     (void)webView;
+    if (!self.owner.relayPaneOpen) return;
     self.activeNavigation = navigation;
     self.navGen += 1;
     self.extracting = NO;
     self.loading = YES;
     self.naturalPageWidth = 0.0;
     self.userAdjustedZoom = NO;
+    [self clearTransientErrorBanner];
     if (@available(macOS 11.0, *)) {
         self.webView.pageZoom = 1.0;
     }
@@ -1768,37 +2172,43 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
     (void)webView;
+    if (!self.owner.relayPaneOpen) return;
     if (self.activeNavigation && navigation != self.activeNavigation) return;
     [self syncNavButtons];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)webView;
+    if (!self.owner.relayPaneOpen) return;
     if (self.activeNavigation && navigation != self.activeNavigation) return;
     self.loading = NO;
     [self syncNavButtons];
     [self scheduleAutoFitChecks];
     if ([self isAllowedWebURL:self.webView.URL]) {
-        [self emitRelayState:@"loaded" url:self.webView.URL.absoluteString closeReason:nil error:nil];
+        [self emitRelayState:@"loaded" code:nil url:self.webView.URL.absoluteString closeReason:nil error:nil];
     }
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView;
+    if (!self.owner.relayPaneOpen) return;
     if (self.activeNavigation && navigation != self.activeNavigation) return;
     if (error.code == NSURLErrorCancelled) return;
     self.loading = NO;
     [self syncNavButtons];
-    [self emitRelayState:@"failed" url:self.webView.URL.absoluteString closeReason:nil error:error.localizedDescription];
+    NSString *failUrl = self.webView.URL.absoluteString.length > 0 ? self.webView.URL.absoluteString : self.fullURLString;
+    [self emitRelayState:@"failed" code:@"navigation_failed" url:failUrl closeReason:nil error:error.localizedDescription];
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView;
+    if (!self.owner.relayPaneOpen) return;
     if (self.activeNavigation && navigation != self.activeNavigation) return;
     if (error.code == NSURLErrorCancelled) return;
     self.loading = NO;
     [self syncNavButtons];
-    [self emitRelayState:@"failed" url:self.webView.URL.absoluteString closeReason:nil error:error.localizedDescription];
+    NSString *failUrl = self.webView.URL.absoluteString.length > 0 ? self.webView.URL.absoluteString : self.fullURLString;
+    [self emitRelayState:@"failed" code:@"navigation_failed" url:failUrl closeReason:nil error:error.localizedDescription];
 }
 
 - (void)webView:(WKWebView *)webView
@@ -1936,7 +2346,16 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
             ? cur.absoluteString
             : (s.targetURL.absoluteString ?: @"");
         NSUInteger utf8Bytes = [html lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        if (html.length == 0 || utf8Bytes == 0 || utf8Bytes > 50UL * 1024UL * 1024UL) {
+        if (utf8Bytes > 50UL * 1024UL * 1024UL) {
+            [s finishWithPayload:@{
+                @"requestId": s.requestId ?: @"",
+                @"ok": @NO,
+                @"reason": @"too_large",
+                @"url": finalUrl,
+            }];
+            return;
+        }
+        if (utf8Bytes == 0 || !mw_string_has_non_whitespace(html)) {
             [s finishWithPayload:@{
                 @"requestId": s.requestId ?: @"",
                 @"ok": @NO,
@@ -3627,17 +4046,27 @@ static void persist_apple_language(const char *locale_tag) {
         NSString *rawUrl = (args.count >= 1 && [args[0] isKindOfClass:[NSString class]]) ? args[0] : @"";
         NSString *opId = (args.count >= 2 && [args[1] isKindOfClass:[NSString class]]) ? args[1] : @"";
         NSString *intent = (args.count >= 3 && [args[2] isKindOfClass:[NSString class]]) ? args[2] : @"browse";
+        NSString *reason = (args.count >= 4 && [args[3] isKindOfClass:[NSString class]]) ? args[3] : @"";
         NSURL *targetUrl = rawUrl.length > 0 ? [NSURL URLWithString:rawUrl] : nil;
-        if (targetUrl && (![targetUrl.scheme.lowercaseString isEqualToString:@"http"] &&
-                          ![targetUrl.scheme.lowercaseString isEqualToString:@"https"])) {
+        if (rawUrl.length > 0 && (!targetUrl ||
+            (![targetUrl.scheme.lowercaseString isEqualToString:@"http"] &&
+             ![targetUrl.scheme.lowercaseString isEqualToString:@"https"]) ||
+            targetUrl.host.length == 0)) {
             return;
         }
-        [self openRelayPaneWithURL:targetUrl operationId:opId intent:intent];
+        [self openRelayPaneWithURL:targetUrl operationId:opId intent:intent reason:reason];
     } else if ([method isEqualToString:@"CloseRelay"]) {
         mw_phase_t p = _sidecar ? mw_sidecar_phase(_sidecar) : (mw_phase_t){ .kind = MW_PHASE_PREPARING };
         NSString *frameURL = message.frameInfo.request.URL.absoluteString ?: @"";
         if (p.kind != MW_PHASE_READY || !mw_stays(&p, frameURL.UTF8String)) {
             return;
+        }
+        NSString *reqOpId = (args.count >= 1 && [args[0] isKindOfClass:[NSString class]]) ? args[0] : @"";
+        if (reqOpId.length > 0) {
+            NSString *curOpId = self.relayController.currentOperationId ?: @"";
+            if (![curOpId isEqualToString:reqOpId]) {
+                return;
+            }
         }
         [self closeRelayPaneWithReason:@"programmatic"];
     } else if ([method isEqualToString:@"CancelSilentRelayCapture"] && args.count >= 1) {
@@ -4466,11 +4895,12 @@ typedef enum {
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
-- (void)openRelayPaneWithURL:(NSURL *)url operationId:(NSString *)operationId intent:(NSString *)intent {
+- (void)openRelayPaneWithURL:(NSURL *)url operationId:(NSString *)operationId intent:(NSString *)intent reason:(NSString *)reason {
     const mw_texts_t *texts = [self currentTexts];
     if (!self.relayController) {
         self.relayController = [[MWRelayController alloc] initWithOwner:self texts:texts];
     }
+    [self.relayController prepareOperationId:operationId intent:intent reason:reason texts:texts];
     BOOL wasOpen = self.relayPaneOpen;
     if (!wasOpen && self.splitView) {
         NSRect cur = self.window.frame;
@@ -4560,13 +4990,9 @@ typedef enum {
             [s.relayController layoutSubcontrols];
             [s.relayController scheduleAutoFitChecks];
         }];
-        [self dispatchWebEvent:@"markitai:relay-pane" payload:@{ @"open": @YES }];
-        NSMutableDictionary *st = [NSMutableDictionary dictionaryWithDictionary:@{ @"phase": @"opened" }];
-        if (operationId.length > 0) st[@"operationId"] = operationId;
-        if (intent.length > 0) st[@"intent"] = intent;
-        [self dispatchWebEvent:@"markitai:relay-state" payload:st];
+        [self.relayController emitRelayState:@"opened" code:nil url:nil closeReason:nil error:nil];
     }
-    [self.relayController openURL:url operationId:operationId intent:intent texts:texts];
+    [self.relayController loadPreparedURL:url];
     [self focusWindow];
 }
 
@@ -4595,7 +5021,20 @@ typedef enum {
     if (!self.relayPaneOpen) return;
     NSString *closingOpId = [self.relayController.currentOperationId copy] ?: @"";
     NSString *closingIntent = [self.relayController.currentIntent copy] ?: @"browse";
+    NSUInteger closingNavGen = self.relayController.navGen;
     NSString *closeReason = reason.length > 0 ? reason : @"programmatic";
+    /* Immediately invalidate in-flight extractions and pending loads before the 0.20s fade-out. */
+    self.relayController.navGen += 1;
+    self.relayController.extracting = NO;
+    self.relayController.loading = NO;
+    self.relayController.verificationPending = NO;
+    self.relayController.invalidURLDraft = nil;
+    self.relayController.keepingInvalidURL = NO;
+    self.relayController.currentOperationId = @"";
+    self.relayController.currentIntent = @"browse";
+    self.relayController.activeNavigation = nil;
+    [self.relayController.webView stopLoading];
+    [self.relayController clearBanner];
     NSUInteger animGen = ++self.relayAnimGen;
     self.relayPaneOpen = NO;
     BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
@@ -4655,15 +5094,11 @@ typedef enum {
         s.animatingRelaySplit = NO;
         [s.splitView adjustSubviews];
     }];
-    [self dispatchWebEvent:@"markitai:relay-pane" payload:@{
-        @"open": @NO,
-        @"closeReason": closeReason,
-        @"operationId": closingOpId,
-    }];
     NSMutableDictionary *st = [NSMutableDictionary dictionaryWithDictionary:@{
         @"phase": @"closed",
         @"closeReason": closeReason,
         @"intent": closingIntent,
+        @"navGen": @(closingNavGen),
     }];
     if (closingOpId.length > 0) st[@"operationId"] = closingOpId;
     [self dispatchWebEvent:@"markitai:relay-state" payload:st];

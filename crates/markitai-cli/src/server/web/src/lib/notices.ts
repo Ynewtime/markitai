@@ -4,8 +4,7 @@
 // grouped and titled by its stable code where the server sends one (contract
 // v1.26 `notices`); anything else is grouped by its template (names, numbers
 // and quoted values blanked out) and shown with its first wording.
-import type { ItemNotice } from "../api/types.ts";
-import { hasCodeTitle } from "../i18n/notice-codes.ts";
+import type { ItemNotice, RerunFailure } from "../api/types.ts";
 
 export type NoticeKind =
   | "no_model"
@@ -24,6 +23,7 @@ export type NoticeKind =
   | "hidden_sheet"
   | "first_conversion"
   | "first_ocr"
+  | "rerun_failed"
   /** v1.26: a warning titled by its stable code (`code:pdf.layout`). */
   | `code:${string}`
   | "other";
@@ -44,6 +44,7 @@ const CODE_KINDS: Record<string, NoticeKind> = {
   "pdf.images_after_text": "pdf_images_placed",
   "word.picture_records": "word_picture_metadata",
   "spreadsheet.hidden_sheet": "hidden_sheet",
+  "rerun.failed": "rerun_failed",
 };
 
 /** The `notices` of an item payload, kept only when they pair one to one with its warnings. */
@@ -58,11 +59,28 @@ interface NoticeSource {
   name: string;
   warnings: string[];
   noticeCodes?: { code: string; items: string[] }[];
+  rerunFailure?: RerunFailure | null;
 }
 
-/** An item's warnings as notice entries, each with its code when the server sent codes. */
-export function noticeEntries(item: NoticeSource): NoticeEntry[] {
-  return item.warnings.map((text, index) => ({ itemKey: item.key, itemName: item.name, text, code: item.noticeCodes?.[index]?.code }));
+/** An item's warnings as notice entries, each with its code when the server sent codes.
+ * When `includeRerun` is true (batch & overview summaries), a kept failed rerun emits its own
+ * `rerun.failed` notice entry so notice counts match `hasNotices` 1:1. */
+export function noticeEntries(item: NoticeSource, { includeRerun = false }: { includeRerun?: boolean } = {}): NoticeEntry[] {
+  const entries: NoticeEntry[] = item.warnings.map((text, index) => ({
+    itemKey: item.key,
+    itemName: item.name,
+    text,
+    code: item.noticeCodes?.[index]?.code,
+  }));
+  if (includeRerun && item.rerunFailure) {
+    entries.push({
+      itemKey: item.key,
+      itemName: item.name,
+      text: item.rerunFailure.error || item.rerunFailure.error_code || "rerun failed",
+      code: "rerun.failed",
+    });
+  }
+  return entries;
 }
 
 /** [`rowWarnings`] as entries: what a row marks, in the workbench's words, with codes. */
@@ -131,7 +149,7 @@ export function parsePages(list: string): number[] {
   return [...pages].sort((a, b) => a - b);
 }
 
-/** Page numbers as ranges: `1–12, 15, 20–31` (sorted, each once; an en dash between the ends). */
+/** Page numbers as ranges: `1-12, 15, 20-31` (sorted, each once; ASCII hyphen, no en-dash). */
 export function pageRanges(pages: Iterable<number>): string {
   const sorted = [...new Set(pages)].filter((page) => Number.isInteger(page)).sort((a, b) => a - b);
   const parts: string[] = [];
@@ -139,7 +157,7 @@ export function pageRanges(pages: Iterable<number>): string {
     const start = sorted[index] as number;
     let end = start;
     while (index + 1 < sorted.length && sorted[index + 1] === end + 1) end = sorted[++index] as number;
-    parts.push(end === start ? String(start) : end === start + 1 ? `${start}, ${end}` : `${start}–${end}`);
+    parts.push(end === start ? String(start) : end === start + 1 ? `${start}, ${end}` : `${start}-${end}`);
     index++;
   }
   return parts.join(", ");
@@ -256,7 +274,7 @@ export function groupNotices(entries: NoticeEntry[]): NoticeGroup[] {
     const blank = ocrBlankNotice(text);
     let kind: NoticeKind = blank ? "ocr_blank" : kindOf(text);
     const code = entry.code;
-    if (kind === "other" && code && code !== "other") kind = CODE_KINDS[code] ?? (hasCodeTitle(code) ? `code:${code}` : "other");
+    if (kind === "other" && code && code !== "other") kind = CODE_KINDS[code] ?? `code:${code}`;
     // A recognized kind is one group whatever its details; others group by template.
     const key = kind === "other" ? `other:${template(text)}` : kind;
     let group = groups.get(key);

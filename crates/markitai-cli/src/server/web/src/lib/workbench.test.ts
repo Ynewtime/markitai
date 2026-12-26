@@ -59,8 +59,9 @@ test("counts keep converted, failed, stopped and skipped apart; notices include 
     item("j", "e", { warnings: ["something"] }),
     item("j", "f", { rerun_failure: { operation: "enhance", error_code: "enhancement_failed", error: "no", failed_at: "2026-10-11T10:00:00Z" } }),
   ];
-  assert.deepEqual(counts(rows), { total: 6, done: 3, failed: 1, stopped: 1, skipped: 1, running: 0, queued: 0, notices: 3 });
+  assert.deepEqual(counts(rows), { total: 6, done: 3, failed: 1, stopped: 1, skipped: 1, running: 0, queued: 0, notices: 2 });
   assert.equal(hasNotices(rows[2] as SessionItem), false, "a stop is not a notice");
+  assert.equal(hasNotices(rows[3] as SessionItem), false, "a skipped item is not a notice");
 });
 
 test("a submission is called what it was submitted as, never by its job id", () => {

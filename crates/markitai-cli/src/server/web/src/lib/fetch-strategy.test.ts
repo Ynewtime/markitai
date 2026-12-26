@@ -1,8 +1,9 @@
 // Behavioral tests for URL fetch strategy resolution, localized attempt reasons,
-// ItemInspector + HelpTooltip timeline rendering, and ConfigSettings browser section polish.
+// ItemInspector + StrategyFact / inline StrategyStepsList rendering, and ConfigSettings browser cards.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { h, render } from "preact";
+import { withStubDom } from "../../tests/helpers/dom.ts";
 import { ItemInspector, type InspectorContext, type ItemActionsApi } from "../components/inspector.tsx";
 import { ConfigSettings } from "../components/settings-config.tsx";
 import { en } from "../i18n/en.ts";
@@ -121,12 +122,15 @@ test("formatAttemptReason maps backend reasons to crisp en/zh/ja labels with zer
     }
   }
 
-  // Fallback trims prefix/whitespace and caps cleanly at 80 chars with ellipsis.
+  // Fallback trims prefix/whitespace and caps cleanly at 80 chars in English;
+  // in zh/ja, raw untranslated English falls back to a localized label (zero raw English leak).
   assert.equal(formatAttemptReason("en", "Fetch failed:   Custom upstream   policy rejection  "), "Custom upstream policy rejection");
   const longReason = "Unexpected parser refusal " + "x".repeat(120);
-  const capped = formatAttemptReason("zh", longReason)!;
-  assert.equal(capped.length, 80);
-  assert.ok(capped.endsWith("…"));
+  const cappedEn = formatAttemptReason("en", longReason)!;
+  assert.equal(cappedEn.length, 80);
+  assert.ok(cappedEn.endsWith("…"));
+  assert.equal(formatAttemptReason("zh", longReason), "抓取失败");
+  assert.equal(formatAttemptReason("ja", longReason), "取得失敗");
 
   assert.equal(formatAttemptReason("en", null), null);
   assert.equal(formatAttemptReason("en", "   \n  "), null);
@@ -149,9 +153,9 @@ test("resolveItemStrategy handles explicit fetchAttempts, legacy fetchChain synt
     finalStrategy: "builtin_browser",
     chain: ["static", "playwright", "builtin_browser"],
     attempts: [
-      { strategy: "static", outcome: "failed", reason: "Page requires JavaScript rendering (empty shell)" },
-      { strategy: "playwright", outcome: "failed", reason: "HTTP 403 Forbidden: Cloudflare bot check" },
-      { strategy: "builtin_browser", outcome: "ok", reason: null },
+      { strategy: "static", outcome: "failed", code: null, reason: "Page requires JavaScript rendering (empty shell)" },
+      { strategy: "playwright", outcome: "failed", code: null, reason: "HTTP 403 Forbidden: Cloudflare bot check" },
+      { strategy: "builtin_browser", outcome: "ok", code: null, reason: null },
     ],
     hadFallback: true,
     failed: false,
@@ -163,7 +167,7 @@ test("resolveItemStrategy handles explicit fetchAttempts, legacy fetchChain synt
   assert.deepEqual(direct, {
     finalStrategy: "static",
     chain: ["static"],
-    attempts: [{ strategy: "static", outcome: "ok", reason: null }],
+    attempts: [{ strategy: "static", outcome: "ok", code: null, reason: null }],
     hadFallback: false,
     failed: false,
     fromFrontmatter: false,
@@ -177,8 +181,8 @@ test("resolveItemStrategy handles explicit fetchAttempts, legacy fetchChain synt
     finalStrategy: "playwright",
     chain: ["static", "playwright"],
     attempts: [
-      { strategy: "static", outcome: "failed", reason: null },
-      { strategy: "playwright", outcome: "ok", reason: null },
+      { strategy: "static", outcome: "failed", code: null, reason: null },
+      { strategy: "playwright", outcome: "ok", code: null, reason: null },
     ],
     hadFallback: true,
     failed: false,
@@ -207,7 +211,7 @@ test("resolveItemStrategy handles explicit fetchAttempts, legacy fetchChain synt
   assert.deepEqual(strategyOnly, {
     finalStrategy: "jina",
     chain: ["jina"],
-    attempts: [{ strategy: "jina", outcome: "ok", reason: null }],
+    attempts: [{ strategy: "jina", outcome: "ok", code: null, reason: null }],
     hadFallback: false,
     failed: false,
     fromFrontmatter: false,
@@ -227,8 +231,8 @@ test("resolveItemStrategy handles explicit fetchAttempts, legacy fetchChain synt
     finalStrategy: "playwright",
     chain: ["static", "playwright"],
     attempts: [
-      { strategy: "static", outcome: "failed", reason: null },
-      { strategy: "playwright", outcome: "failed", reason: "HTTP 403 Forbidden" },
+      { strategy: "static", outcome: "failed", code: null, reason: null },
+      { strategy: "playwright", outcome: "failed", code: null, reason: "HTTP 403 Forbidden" },
     ],
     hadFallback: true,
     failed: true,
@@ -240,7 +244,7 @@ test("resolveItemStrategy handles explicit fetchAttempts, legacy fetchChain synt
   assert.deepEqual(legacyFm, {
     finalStrategy: "playwright",
     chain: ["playwright"],
-    attempts: [{ strategy: "playwright", outcome: "ok", reason: null }],
+    attempts: [{ strategy: "playwright", outcome: "ok", code: null, reason: null }],
     hadFallback: false,
     failed: false,
     fromFrontmatter: true,
@@ -275,8 +279,8 @@ test("strategyDisplayName and strategyTooltipSummary emit minimal headers and pe
   const zhTip = strategyTooltipSummary(zh, "zh", fallback);
   assert.equal(zhTip.heading, "回退链");
   assert.deepEqual(zhTip.steps, [
-    { strategy: "static", outcome: "failed", reason: "需要 JS 渲染" },
-    { strategy: "playwright", outcome: "ok", reason: null },
+    { strategy: "static", outcome: "failed", code: null, tone: "failed", reason: "需要 JS 渲染" },
+    { strategy: "playwright", outcome: "ok", code: null, tone: "ok", reason: null },
   ]);
   assert.equal(zhTip.srText, "回退链: static (失败: 需要 JS 渲染) → playwright");
   assert.ok(!/最终策略|未触发回退|均未成功/.test(zhTip.srText));
@@ -284,15 +288,15 @@ test("strategyDisplayName and strategyTooltipSummary emit minimal headers and pe
   const enTip = strategyTooltipSummary(en, "en", fallback);
   assert.equal(enTip.heading, "Fallback chain");
   assert.deepEqual(enTip.steps, [
-    { strategy: "static", outcome: "failed", reason: "Requires JS" },
-    { strategy: "playwright", outcome: "ok", reason: null },
+    { strategy: "static", outcome: "failed", code: null, tone: "failed", reason: "Requires JS" },
+    { strategy: "playwright", outcome: "ok", code: null, tone: "ok", reason: null },
   ]);
   assert.equal(enTip.srText, "Fallback chain: static (failed: Requires JS) → playwright");
 
   const direct = resolveItemStrategy(makeUrlItem({ fetchStrategy: "static", fetchChain: ["static"] }))!;
   assert.equal(strategyTooltipSummary(en, "en", direct).heading, "Fetch strategy");
-  assert.equal(strategyTooltipSummary(zh, "zh", direct).heading, "转换策略");
-  assert.equal(strategyTooltipSummary(ja, "ja", direct).heading, "変換方式");
+  assert.equal(strategyTooltipSummary(zh, "zh", direct).heading, "抓取方式");
+  assert.equal(strategyTooltipSummary(ja, "ja", direct).heading, "取得方法");
 
   const failed = resolveItemStrategy(
     makeUrlItem({
@@ -305,253 +309,13 @@ test("strategyDisplayName and strategyTooltipSummary emit minimal headers and pe
     }),
   )!;
   const failedTip = strategyTooltipSummary(zh, "zh", failed);
-  assert.equal(failedTip.heading, "已尝试策略");
+  assert.equal(failedTip.heading, "已尝试方式");
   assert.deepEqual(failedTip.steps, [
-    { strategy: "static", outcome: "failed", reason: "Cloudflare 拦截 (403)" },
-    { strategy: "playwright", outcome: "failed", reason: "请求超时" },
+    { strategy: "static", outcome: "failed", code: null, tone: "failed", reason: "Cloudflare 拦截 (403)" },
+    { strategy: "playwright", outcome: "failed", code: null, tone: "failed", reason: "请求超时" },
   ]);
-  assert.equal(failedTip.srText, "已尝试策略: static (失败: Cloudflare 拦截 (403)) → playwright (失败: 请求超时)");
+  assert.equal(failedTip.srText, "已尝试方式: static (失败: Cloudflare 拦截 (403)) → playwright (失败: 请求超时)");
 });
-
-// Minimal DOM harness so Preact renders real ItemInspector + HelpTooltip + ConfigSettings + portals.
-class StubNode {
-  nodeType: number;
-  parentNode: StubElement | null = null;
-  childNodes: StubNode[] = [];
-  constructor(nodeType: number) {
-    this.nodeType = nodeType;
-  }
-  get firstChild(): StubNode | null {
-    return this.childNodes[0] ?? null;
-  }
-  get nextSibling(): StubNode | null {
-    if (!this.parentNode) return null;
-    const i = this.parentNode.childNodes.indexOf(this);
-    return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
-  }
-  get textContent(): string {
-    return this.childNodes.map((c) => c.textContent).join("");
-  }
-  set textContent(v: string) {
-    this.childNodes = [];
-    if (v) this.appendChild(new StubText(v));
-  }
-  appendChild(node: StubNode): StubNode {
-    if (node.parentNode) node.parentNode.removeChild(node);
-    node.parentNode = this as unknown as StubElement;
-    this.childNodes.push(node);
-    return node;
-  }
-  insertBefore(node: StubNode, ref: StubNode | null): StubNode {
-    if (!ref) return this.appendChild(node);
-    if (node.parentNode) node.parentNode.removeChild(node);
-    node.parentNode = this as unknown as StubElement;
-    const idx = this.childNodes.indexOf(ref);
-    if (idx < 0) this.childNodes.push(node);
-    else this.childNodes.splice(idx, 0, node);
-    return node;
-  }
-  removeChild(node: StubNode): StubNode {
-    const idx = this.childNodes.indexOf(node);
-    if (idx >= 0) this.childNodes.splice(idx, 1);
-    node.parentNode = null;
-    return node;
-  }
-  remove(): void {
-    this.parentNode?.removeChild(this);
-  }
-  contains(other: StubNode | null): boolean {
-    let cur: StubNode | null = other;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.parentNode;
-    }
-    return false;
-  }
-}
-
-class StubText extends StubNode {
-  data: string;
-  constructor(data: string) {
-    super(3);
-    this.data = data;
-  }
-  override get textContent(): string {
-    return this.data;
-  }
-  override set textContent(v: string) {
-    this.data = v;
-  }
-}
-
-class StubElement extends StubNode {
-  tagName: string;
-  attributes = new Map<string, string>();
-  listeners = new Map<string, Set<(ev: unknown) => void>>();
-  style: Record<string, string> = {};
-  constructor(tag: string) {
-    super(1);
-    this.tagName = tag.toUpperCase();
-  }
-  get className(): string {
-    return this.attributes.get("class") ?? "";
-  }
-  set className(v: string) {
-    this.attributes.set("class", v);
-  }
-  setAttribute(name: string, value: string): void {
-    this.attributes.set(name, String(value));
-  }
-  getAttribute(name: string): string | null {
-    return this.attributes.get(name) ?? null;
-  }
-  removeAttribute(name: string): void {
-    this.attributes.delete(name);
-  }
-  addEventListener(type: string, fn: (ev: unknown) => void): void {
-    let set = this.listeners.get(type);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(type, set);
-    }
-    set.add(fn);
-  }
-  removeEventListener(type: string, fn: (ev: unknown) => void): void {
-    this.listeners.get(type)?.delete(fn);
-  }
-  dispatch(type: string, ev: Record<string, unknown> = {}): void {
-    const event = { type, target: this, currentTarget: this, preventDefault() {}, stopPropagation() {}, ...ev };
-    for (const fn of [...(this.listeners.get(type) ?? [])]) fn.call(this, event);
-  }
-  matches(): boolean {
-    return false;
-  }
-  closest(selector: string): StubElement | null {
-    let cur: StubElement | null = this;
-    const wanted = selector.toUpperCase();
-    while (cur) {
-      if (cur.tagName === wanted) return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  }
-  getBoundingClientRect() {
-    return { top: 100, bottom: 124, left: 80, right: 200, width: 120, height: 24 };
-  }
-  queryAll(pred: (el: StubElement) => boolean, out: StubElement[] = []): StubElement[] {
-    for (const child of this.childNodes) {
-      if (child instanceof StubElement) {
-        if (pred(child)) out.push(child);
-        child.queryAll(pred, out);
-      }
-    }
-    return out;
-  }
-}
-
-function withStubDom<T>(
-  fn: (env: { host: StubElement; body: StubElement; dispatchWindow: (type: string, ev: Record<string, unknown>) => void }) => Promise<T> | T,
-): Promise<T> {
-  const origDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
-  const origWin = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const origNode = Object.getOwnPropertyDescriptor(globalThis, "Node");
-  const origCustomEvent = Object.getOwnPropertyDescriptor(globalThis, "CustomEvent");
-  const origRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
-  const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
-
-  const body = new StubElement("body");
-  const main = new StubElement("main");
-  const host = new StubElement("div");
-  main.appendChild(host);
-  body.appendChild(main);
-
-  const winListeners = new Map<string, Set<(ev: unknown) => void>>();
-  const stubWin = {
-    innerWidth: 1280,
-    innerHeight: 800,
-    addEventListener(type: string, fn: (ev: unknown) => void) {
-      let set = winListeners.get(type);
-      if (!set) {
-        set = new Set();
-        winListeners.set(type, set);
-      }
-      set.add(fn);
-    },
-    removeEventListener(type: string, fn: (ev: unknown) => void) {
-      winListeners.get(type)?.delete(fn);
-    },
-    dispatchEvent(ev: { type: string; [key: string]: unknown }) {
-      for (const fn of [...(winListeners.get(ev.type) ?? [])]) fn(ev);
-      return true;
-    },
-    setTimeout,
-    clearTimeout,
-  };
-  const stubDoc = {
-    body,
-    documentElement: { clientWidth: 1280, dataset: {} },
-    createElement: (tag: string) => new StubElement(tag),
-    createElementNS: (_ns: string, tag: string) => new StubElement(tag),
-    createTextNode: (text: string) => new StubText(text),
-    querySelector: () => null,
-  };
-  class StubCustomEvent {
-    type: string;
-    detail: unknown;
-    constructor(type: string, init?: { detail?: unknown }) {
-      this.type = type;
-      this.detail = init?.detail;
-    }
-  }
-
-  Object.defineProperty(globalThis, "document", { configurable: true, value: stubDoc });
-  Object.defineProperty(globalThis, "window", { configurable: true, value: stubWin });
-  Object.defineProperty(globalThis, "Node", { configurable: true, value: StubNode });
-  Object.defineProperty(globalThis, "CustomEvent", { configurable: true, value: StubCustomEvent });
-  Object.defineProperty(globalThis, "requestAnimationFrame", {
-    configurable: true,
-    value: (cb: () => void) => setTimeout(cb, 0),
-  });
-  Object.defineProperty(globalThis, "cancelAnimationFrame", {
-    configurable: true,
-    value: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
-  });
-
-  const restore = async () => {
-    try {
-      render(null, host as unknown as Element);
-      // Flush Preact's scheduled effect cleanups while stub window/document are still installed.
-      await new Promise<void>((resolve) => setTimeout(resolve, 60));
-    } finally {
-      if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
-      else delete (globalThis as { document?: unknown }).document;
-      if (origWin) Object.defineProperty(globalThis, "window", origWin);
-      else delete (globalThis as { window?: unknown }).window;
-      if (origNode) Object.defineProperty(globalThis, "Node", origNode);
-      else delete (globalThis as { Node?: unknown }).Node;
-      if (origCustomEvent) Object.defineProperty(globalThis, "CustomEvent", origCustomEvent);
-      else delete (globalThis as { CustomEvent?: unknown }).CustomEvent;
-      if (origRaf) Object.defineProperty(globalThis, "requestAnimationFrame", origRaf);
-      else delete (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
-      if (origCancelRaf) Object.defineProperty(globalThis, "cancelAnimationFrame", origCancelRaf);
-      else delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
-    }
-  };
-
-  return Promise.resolve()
-    .then(() =>
-      fn({
-        host,
-        body,
-        dispatchWindow(type, ev) {
-          stubWin.dispatchEvent({ type, preventDefault() {}, stopImmediatePropagation() {}, ...ev });
-        },
-      }),
-    )
-    .finally(restore);
-}
-
-const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 const dummyCtx: InspectorContext = {
   t: zh,
@@ -585,11 +349,25 @@ const dummyActions: ItemActionsApi = {
   openModels() {},
 };
 
-test("ItemInspector omits Output/Also rows, places Strategy last after Finished, renders per-step failure reasons without filler, and closes on Escape", async () => {
-  await withStubDom(async ({ host, body, dispatchWindow }) => {
-    // 1. URL item with 3-step fallback chain + per-step reasons
+test("ItemInspector renders plain direct strategy, fallback chip + bottom-start popover, inline failed ledger, and omits strategy for files", async () => {
+  await withStubDom(async ({ host, body, dispatchWindow, flush }) => {
+    // 1. Direct 1-step static URL: renders plain text (zero noisy chip/tooltip)
+    const directItem = makeUrlItem({
+      output: null,
+      fetchStrategy: "static",
+      fetchChain: ["static"],
+      fetchAttempts: [{ strategy: "static", outcome: "ok", reason: null }],
+    });
+    render(h(ItemInspector, { ctx: dummyCtx, item: directItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
+    await flush();
+    assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-chip")).length, 0);
+    const plain = host.queryAll((el) => el.className.includes("insp-strategy-plain"));
+    assert.equal(plain.length, 1);
+    assert.equal(plain[0]!.textContent, strategyDisplayName(zh, "static"));
+
+    // 2. URL item with 3-step fallback chain + per-step reasons
     const fallbackItem = makeUrlItem({
-      output: null, // avoid excerpt fetch in unit test (still verify row cleanup separately below)
+      output: null,
       models: ["openai/gpt-4o"],
       fetchStrategy: "builtin_browser",
       fetchChain: ["static", "playwright", "builtin_browser"],
@@ -602,57 +380,48 @@ test("ItemInspector omits Output/Also rows, places Strategy last after Finished,
     render(h(ItemInspector, { ctx: dummyCtx, item: fallbackItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
 
-    // Row ordering & cleanup: no Output / Also rows; Strategy is last, strictly after Finished.
+    // Row ordering & cleanup: Strategy is last, strictly after Finished.
     const rowLabels = host.queryAll((el) => el.tagName === "DT").map((dt) => dt.textContent);
     assert.deepEqual(rowLabels, [zh.factSource, zh.factModels, zh.factFinished, zh.factStrategy]);
-    assert.equal(rowLabels.includes(zh.factOutput), false);
-    assert.equal(rowLabels.includes(zh.factAlso), false);
 
     const chips = host.queryAll((el) => el.className.includes("insp-strategy-chip"));
     assert.equal(chips.length, 1);
     const chip = chips[0]!;
     assert.ok(chip.className.includes("has-fallback"));
-    assert.ok(chip.textContent.includes("builtin_browser"));
+    assert.ok(chip.textContent.includes(strategyDisplayName(zh, "builtin_browser")));
     assert.ok(chip.textContent.includes("3 步"));
     assert.ok(chip.getAttribute("aria-describedby")?.startsWith("help-"));
 
     // Hover the HelpTooltip anchor: portal bubble opens showing vertical stepped timeline + reasons, zero filler.
     const anchor = host.queryAll((el) => el.className === "help-anchor")[0]!;
     anchor.dispatch("mouseenter");
-    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    await flush(60);
 
     const bubbles = body.queryAll((el) => el.getAttribute("role") === "tooltip");
     assert.equal(bubbles.length, 1);
     const bubble = bubbles[0]!;
-    assert.equal(bubble.queryAll((el) => el.className.includes("strategy-tip-note")).length, 0);
     assert.ok(!/最终策略|未触发回退|均未成功/.test(bubble.textContent));
-    assert.equal(bubble.queryAll((el) => el.tagName === "OL" && el.className.includes("strategy-tip-steps")).length, 1);
+    assert.equal(bubble.queryAll((el) => el.tagName === "OL" && el.className.includes("strategy-steps-list")).length, 1);
 
-    const stepRows = bubble.queryAll((el) => el.className.includes("strategy-tip-row"));
+    const stepRows = bubble.queryAll((el) => el.className.includes("strategy-steps-row"));
     assert.equal(stepRows.length, 3);
     assert.ok(stepRows[0]!.className.includes("is-failed"));
-    assert.ok(stepRows[0]!.textContent.includes("static"));
+    assert.ok(stepRows[0]!.textContent.includes(strategyDisplayName(zh, "static")));
     assert.ok(stepRows[0]!.textContent.includes("需要 JS 渲染"));
     assert.ok(stepRows[1]!.className.includes("is-failed"));
-    assert.ok(stepRows[1]!.textContent.includes("playwright"));
+    assert.ok(stepRows[1]!.textContent.includes(strategyDisplayName(zh, "playwright")));
     assert.ok(stepRows[1]!.textContent.includes("Cloudflare 拦截 (403)"));
     assert.ok(stepRows[2]!.className.includes("is-ok"));
-    assert.ok(stepRows[2]!.textContent.includes("builtin_browser"));
-    assert.equal(stepRows[2]!.queryAll((el) => el.className.includes("strategy-tip-reason")).length, 0);
+    assert.ok(stepRows[2]!.textContent.includes(strategyDisplayName(zh, "builtin_browser")));
+    assert.equal(stepRows[2]!.queryAll((el) => el.className.includes("strategy-steps-reason")).length, 0);
 
-    // Escape closes the tooltip bubble cleanly without propagating
-    let stopped = false;
-    dispatchWindow("keydown", {
-      key: "Escape",
-      stopImmediatePropagation() {
-        stopped = true;
-      },
-    });
+    // Escape closes the tooltip bubble cleanly via LayerStack without propagating
+    const escRes = dispatchWindow("keydown", { key: "Escape" });
     await flush();
-    assert.equal(stopped, true);
+    assert.equal(escRes.stopped, true);
     assert.equal(body.queryAll((el) => el.getAttribute("role") === "tooltip").length, 0);
 
-    // 2. Failed URL item with per-step failure reasons renders failed chip and attempted steps
+    // 3. Failed URL item renders plain failed label in metadata row and INLINE attempt ledger inside .insp-diag
     const failedItem = makeUrlItem({
       status: "error",
       output: null,
@@ -667,22 +436,21 @@ test("ItemInspector omits Output/Also rows, places Strategy last after Finished,
     render(h(ItemInspector, { ctx: dummyCtx, item: failedItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
 
-    const failedChip = host.queryAll((el) => el.className.includes("insp-strategy-chip"))[0]!;
-    assert.ok(failedChip.className.includes("is-failed"));
-    assert.ok(failedChip.textContent.includes("playwright"));
-    assert.ok(failedChip.textContent.includes("失败"));
-    assert.ok(failedChip.textContent.includes("2 步"));
+    // No hover-trapped tooltip chip on failed URL items
+    assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-chip")).length, 0);
+    const failedPlain = host.queryAll((el) => el.className.includes("insp-strategy-plain"))[0]!;
+    assert.ok(failedPlain.className.includes("is-failed"));
+    assert.ok(failedPlain.textContent.includes(strategyDisplayName(zh, "playwright")));
+    assert.ok(failedPlain.textContent.includes("失败"));
 
-    host.queryAll((el) => el.className === "help-anchor")[0]!.dispatch("mouseenter");
-    await new Promise<void>((resolve) => setTimeout(resolve, 60));
-    const failedBubble = body.queryAll((el) => el.getAttribute("role") === "tooltip")[0]!;
-    assert.ok(failedBubble.textContent.includes("已尝试策略"));
-    assert.ok(failedBubble.textContent.includes("HTTP 403 拒绝访问"));
-    assert.ok(failedBubble.textContent.includes("请求超时"));
-    dispatchWindow("keydown", { key: "Escape", stopImmediatePropagation() {} });
-    await flush();
+    // Attempt ledger is rendered inline inside .insp-diag (immediately readable without hovering!)
+    const diag = host.queryAll((el) => el.className.includes("insp-diag") && el.className.includes("is-error"))[0]!;
+    const ledger = diag.queryAll((el) => el.className.includes("strategy-steps") && el.className.includes("is-ledger"))[0]!;
+    assert.ok(ledger.textContent.includes("已尝试方式"));
+    assert.ok(ledger.textContent.includes("HTTP 403 拒绝访问"));
+    assert.ok(ledger.textContent.includes("请求超时"));
 
-    // 3. Local file omits Output/Also rows AND omits Strategy row
+    // 4. Local file omits Strategy row
     const fileItem = makeUrlItem({
       kind: "file",
       name: "notes.pdf",
@@ -694,6 +462,7 @@ test("ItemInspector omits Output/Also rows, places Strategy last after Finished,
     render(h(ItemInspector, { ctx: dummyCtx, item: fileItem, job: undefined, actions: dummyActions, peek: true }), host as unknown as Element);
     await flush();
     assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-chip")).length, 0);
+    assert.equal(host.queryAll((el) => el.className.includes("insp-strategy-plain")).length, 0);
     assert.deepEqual(host.queryAll((el) => el.tagName === "DT").map((dt) => dt.textContent), [zh.factSource, zh.factFinished]);
   });
 });
@@ -751,8 +520,8 @@ test("ConfigSettings hides relay empty hint when 0 domains, hides attach diagnos
   });
 
   try {
-    await withStubDom(async ({ host }) => {
-      (document.documentElement as unknown as { dataset: Record<string, string> }).dataset.relay = "1";
+    await withStubDom(async ({ host, flush }) => {
+      document.documentElement.dataset.relay = "1";
       const stubLoc = {
         origin: "http://127.0.0.1:8787",
         href: "http://127.0.0.1:8787/settings/config",
@@ -778,7 +547,7 @@ test("ConfigSettings hides relay empty hint when 0 domains, hides attach diagnos
         const changes: boolean[] = [];
 
         // 1. Default config (attach="off") + 0 relay domains:
-        //    - auto-fallback toggle renders and dispatches changes
+        //    - auto-fallback Switch renders and dispatches changes
         //    - relay section renders NO empty-state hint and NO .config-relay-box
         //    - attach section renders NO status/diagnostic box even if live_browsers or permission blocks exist
         mockBrowserStatus = {
@@ -800,21 +569,20 @@ test("ConfigSettings hides relay empty hint when 0 domains, hides attach diagnos
           }),
           host as unknown as Element,
         );
-        await new Promise<void>((resolve) => setTimeout(resolve, 60));
+        await flush(60);
 
         assert.equal(host.queryAll((el) => el.className.includes("config-relay-empty")).length, 0);
         assert.equal(host.queryAll((el) => el.className.includes("config-relay-box")).length, 0);
         assert.equal(host.queryAll((el) => el.className.includes("config-browser-attach-status")).length, 0);
         assert.equal(host.queryAll((el) => el.className.includes("config-browser-auth")).length, 0);
 
-        // Verify auto-fallback toggle still works
-        const groups = host.queryAll((el) => el.getAttribute("aria-labelledby") === "config-relay-autofallback-label");
-        assert.equal(groups.length, 1);
-        const radios = groups[0]!.queryAll((el) => el.getAttribute("role") === "radio");
-        assert.equal(radios.length, 2);
-        assert.equal(radios[0]!.getAttribute("aria-checked"), "true");
-        assert.equal(radios[1]!.getAttribute("aria-checked"), "false");
-        radios[1]!.dispatch("click");
+        // Verify auto-fallback Switch works
+        const switches = host.queryAll(
+          (el) => el.getAttribute("role") === "switch" && el.getAttribute("aria-labelledby") === "config-relay-autofallback-label",
+        );
+        assert.equal(switches.length, 1);
+        assert.equal(switches[0]!.getAttribute("aria-checked"), "true");
+        switches[0]!.dispatch("click");
         assert.deepEqual(changes, [false]);
 
         // 2. attach="fallback" with no live browser + saved relay domain:
@@ -839,7 +607,7 @@ test("ConfigSettings hides relay empty hint when 0 domains, hides attach diagnos
           }),
           host as unknown as Element,
         );
-        await new Promise<void>((resolve) => setTimeout(resolve, 60));
+        await flush(60);
 
         const attachStatuses = host.queryAll((el) => el.className.includes("config-browser-attach-status"));
         assert.equal(attachStatuses.length, 1);
@@ -848,12 +616,11 @@ test("ConfigSettings hides relay empty hint when 0 domains, hides attach diagnos
         assert.equal(relayBoxes.length, 1);
         assert.ok(relayBoxes[0]!.textContent.includes("bilibili.com"));
 
-        const radiosAfter = host
-          .queryAll((el) => el.getAttribute("aria-labelledby") === "config-relay-autofallback-label")[0]!
-          .queryAll((el) => el.getAttribute("role") === "radio");
-        assert.equal(radiosAfter[0]!.getAttribute("aria-checked"), "false");
-        assert.equal(radiosAfter[1]!.getAttribute("aria-checked"), "true");
-        radiosAfter[0]!.dispatch("click");
+        const switchAfter = host.queryAll(
+          (el) => el.getAttribute("role") === "switch" && el.getAttribute("aria-labelledby") === "config-relay-autofallback-label",
+        )[0]!;
+        assert.equal(switchAfter.getAttribute("aria-checked"), "false");
+        switchAfter.dispatch("click");
         assert.deepEqual(changes, [false, true]);
 
         // 3. attach="always" with detected live browser renders detected status box

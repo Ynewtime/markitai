@@ -7,10 +7,12 @@
 // key that confirms the system's file or folder picker cannot start a job.
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { NARROW, useMedia } from "../hooks/use-media.ts";
+import { COMPACT, useMedia } from "../hooks/use-media.ts";
 import type { Dict } from "../i18n/index.ts";
 import { deliberate, relativePath, type StagedSubmission } from "../lib/files.ts";
 import { fmtBytes } from "../lib/format.ts";
+import { isImeKey } from "../lib/keys.ts";
+import { useLayer } from "../ui/use-layer.ts";
 import { MiddleName } from "./file-name.tsx";
 import { Icon } from "./icons.tsx";
 
@@ -102,7 +104,7 @@ export function UrlInput({
   const popWrap = useRef<HTMLDivElement>(null);
   const labelTrigger = useRef<HTMLButtonElement>(null);
   const labelInput = useRef<HTMLInputElement>(null);
-  const narrow = useMedia(NARROW);
+  const narrow = useMedia(COMPACT);
   // A staged batch is something to convert even with no URL typed.
   const empty = text.trim() === "" && staged === null;
   const rows = Math.min(6, Math.max(1, text.split("\n").length));
@@ -113,27 +115,20 @@ export function UrlInput({
     if (!showBatchLabel) setLabelOpen(false);
   }, [showBatchLabel]);
 
-  useEffect(() => {
-    if (!labelOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (target && popWrap.current?.contains(target)) return;
-      setLabelOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      setLabelOpen(false);
-      labelTrigger.current?.focus({ preventScroll: true });
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [labelOpen]);
+  const closeLabelPopover = (restoreFocus = true) => {
+    setLabelOpen(false);
+    if (restoreFocus) requestAnimationFrame(() => labelTrigger.current?.focus({ preventScroll: true }));
+  };
+
+  useLayer({
+    open: labelOpen,
+    kind: "popover",
+    modal: false,
+    getHost: () => popWrap.current,
+    onDismiss: () => closeLabelPopover(true),
+    onOutside: (target) => Boolean(popWrap.current?.contains(target)),
+    onOutsideDismiss: () => setLabelOpen(false),
+  });
 
   const toggleLabelPopover = () => {
     setLabelOpen((open) => {
@@ -146,10 +141,6 @@ export function UrlInput({
       }
       return next;
     });
-  };
-  const closeLabelPopover = () => {
-    setLabelOpen(false);
-    requestAnimationFrame(() => labelTrigger.current?.focus({ preventScroll: true }));
   };
 
   const submit = async () => {
@@ -177,7 +168,7 @@ export function UrlInput({
           aria-label={t.urlPlaceholder}
           onInput={(event) => onText(event.currentTarget.value)}
           onKeyDown={(event) => {
-            if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+            if (event.key !== "Enter" || event.shiftKey || isImeKey(event)) return;
             event.preventDefault();
             if (text.trim() !== "") void submit();
           }}
@@ -223,12 +214,12 @@ export function UrlInput({
                       aria-label={t.batchNameAria}
                       onInput={(event) => onBatchLabel(event.currentTarget.value)}
                       onKeyDown={(event) => {
-                        if (event.key !== "Enter" || event.isComposing) return;
+                        if (event.key !== "Enter" || isImeKey(event)) return;
                         event.preventDefault();
-                        closeLabelPopover();
+                        closeLabelPopover(true);
                       }}
                     />
-                    <button type="button" class="btn btn-primary batch-pop-done" onClick={closeLabelPopover}>
+                    <button type="button" class="btn btn-primary batch-pop-done" onClick={() => closeLabelPopover(true)}>
                       {t.confirm}
                     </button>
                   </div>

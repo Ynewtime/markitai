@@ -1,13 +1,14 @@
-// A help bubble for one control: shown on hover, focus or tap, positioned in
-// the viewport (above unless it does not fit), gone a few seconds after it
-// opens unless the pointer rests on it or keyboard focus stays on its control,
-// on Escape (which then does nothing else: the dialog or page under it stays),
-// on a click elsewhere, or when another help bubble opens. A row's bubble can also list its choices, or
-// be a short list of lines (the warnings of a conversion).
+// A collision-safe help bubble for one control (P1): opens `bottom-start` via
+// `placeBubble` avoiding all `[data-overlay-avoid]` regions and sibling metadata
+// rows above, supports hover + focus + click-to-pin (separate `open`/`pinned`
+// states so WebKit click-without-focus and focusin->click both toggle cleanly
+// and pinned bubbles never auto-hide), reacts to `content` changes & ResizeObserver,
+// and registers with `LayerStack` (`kind: "popover"`) for unified Escape dismissal.
 import type { ComponentChildren } from "preact";
 import { createPortal } from "preact/compat";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { topModalHost } from "../ui/layer-stack.ts";
+import { placeBubble, type Rect } from "../ui/floating-position.ts";
+import { pushLayer, topModalHost } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
 
 const AUTO_HIDE_MS = 4000;
@@ -16,7 +17,30 @@ const PER_ITEM_MS = 1500;
 let serial = 0;
 
 /** Keyboard focus is on the bubble's control: the bubble is its description and stays. */
-const keyboardOn = (anchor: HTMLElement | null): boolean => Boolean(anchor && (anchor.matches(":focus-visible") || anchor.querySelector(":focus-visible")));
+const keyboardOn = (anchor: HTMLElement | null): boolean =>
+  Boolean(anchor && (anchor.matches?.(":focus-visible") || anchor.querySelector?.(":focus-visible")));
+
+/** Collect `[data-overlay-avoid]` rects + sibling metadata rows strictly above `anchor`. */
+function collectAvoidRects(anchor: HTMLElement, anchorRect: Rect): Rect[] {
+  const avoid: Rect[] = [];
+  const scope = anchor.closest?.("[role='dialog'], main") ?? document.body;
+  if (!scope || typeof scope.querySelectorAll !== "function") return avoid;
+  for (const el of scope.querySelectorAll<HTMLElement>("[data-overlay-avoid]")) {
+    if (el.contains(anchor) || anchor.contains(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) avoid.push(r);
+  }
+  const parentRow = anchor.closest?.(".insp-row");
+  const rows = parentRow?.parentElement;
+  if (parentRow && rows && typeof rows.querySelectorAll === "function") {
+    for (const row of rows.querySelectorAll<HTMLElement>(".insp-row")) {
+      if (row === parentRow) break;
+      const r = row.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.bottom <= anchorRect.top + 4) avoid.push(r);
+    }
+  }
+  return avoid;
+}
 
 /** One choice of a row: what it does and, when it is unavailable, why. */
 export interface HelpItem {
@@ -33,6 +57,7 @@ export function HelpTooltip({
   items,
   lines,
   content,
+  placement = "bottom-start",
   disabled = false,
   children,
 }: {
@@ -42,6 +67,8 @@ export function HelpTooltip({
   lines?: string[];
   /** Optional custom declarative content for the visual bubble; `text` remains the accessible description. */
   content?: ComponentChildren;
+  /** Preferred side; defaults to `bottom-start` to prevent upward KPI/row occlusion. */
+  placement?: "bottom-start" | "top-start";
   /** A disabled control cannot take focus; the wrapper then takes it instead. */
   disabled?: boolean;
   /** Renders the control, given the id of its description. */
@@ -53,15 +80,25 @@ export function HelpTooltip({
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hovered = useRef(false);
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const pinnedRef = useRef(false);
+  pinnedRef.current = pinned;
   const cap = items?.length || content !== undefined ? 320 : 200;
+
   const cancelHide = () => {
     if (hideTimer.current) clearTimeout(hideTimer.current);
     hideTimer.current = null;
   };
+  const close = () => {
+    cancelHide();
+    setPinned(false);
+    setOpen(false);
+  };
   const hideSoon = () => {
     cancelHide();
+    if (pinnedRef.current) return;
     hideTimer.current = setTimeout(() => {
-      if (!keyboardOn(anchor.current)) setOpen(false);
+      if (!pinnedRef.current && !keyboardOn(anchor.current)) setOpen(false);
     }, 150);
   };
   const show = () => {
@@ -69,8 +106,31 @@ export function HelpTooltip({
     window.dispatchEvent(new CustomEvent("markitai:help", { detail: id }));
     setOpen(true);
   };
+  const togglePin = () => {
+    cancelHide();
+    if (pinnedRef.current) {
+      setPinned(false);
+      setOpen(false);
+    } else {
+      window.dispatchEvent(new CustomEvent("markitai:help", { detail: id }));
+      setPinned(true);
+      setOpen(true);
+    }
+  };
 
-  useBubble({ open, setOpen, id, anchor, bubble, hovered, cap, cancelHide, extraMs: (items?.length ?? 0) * PER_ITEM_MS, deps: [text, items, lines] });
+  useBubble({
+    open,
+    pinned,
+    close,
+    id,
+    anchor,
+    bubble,
+    hovered,
+    cap,
+    placement,
+    extraMs: (items?.length ?? 0) * PER_ITEM_MS,
+    deps: [text, items, lines, content],
+  });
 
   useEffect(() => cancelHide, []);
 
@@ -89,11 +149,12 @@ export function HelpTooltip({
         hideSoon();
       }}
       onFocusIn={show}
-      onFocusOut={() => {
-        cancelHide();
-        setOpen(false);
+      onFocusOut={(event) => {
+        const next = event.relatedTarget as Node | null;
+        if (next && (anchor.current?.contains(next) || bubble.current?.contains(next))) return;
+        if (!pinnedRef.current) close();
       }}
-      onClick={show}
+      onClick={togglePin}
     >
       {children(id)}
       <span id={id} class="sr-only">
@@ -103,7 +164,7 @@ export function HelpTooltip({
         createPortal(
           <div
             ref={bubble}
-            class={items?.length ? "help-bubble is-list" : "help-bubble"}
+            class={`${items?.length ? "help-bubble is-list" : "help-bubble"}${pinned ? " is-pinned" : ""}`}
             role="tooltip"
             onMouseEnter={() => {
               hovered.current = true;
@@ -113,6 +174,7 @@ export function HelpTooltip({
               hovered.current = false;
               hideSoon();
             }}
+            onClick={(event) => event.stopPropagation()}
           >
             {content !== undefined ? (
               content
@@ -141,8 +203,7 @@ export function HelpTooltip({
               </dl>
             ) : null}
           </div>,
-          // Inside the active modal host when open (Stage 1 top-layer readiness), else the page's main landmark.
-          topModalHost() ?? anchor.current?.closest("main") ?? document.body,
+          topModalHost() ?? anchor.current?.closest?.("main") ?? document.body,
         )}
     </span>
   );
@@ -151,9 +212,21 @@ export function HelpTooltip({
 /** A small (i) beside a label or heading whose bubble holds what the page no
  * longer spells out: a button (keyboard focus opens it, as hover and tap do),
  * described by the text for screen readers. */
-export function InfoTip({ label, text, class: className = "opt-help", size = 13 }: { label: string; text: string; class?: string; size?: number }) {
+export function InfoTip({
+  label,
+  text,
+  class: className = "opt-help",
+  size = 13,
+  placement = "bottom-start",
+}: {
+  label: string;
+  text: string;
+  class?: string;
+  size?: number;
+  placement?: "bottom-start" | "top-start";
+}) {
   return (
-    <HelpTooltip text={text}>
+    <HelpTooltip text={text} placement={placement}>
       {(describedBy) => (
         <button type="button" class={className} aria-label={label} aria-describedby={describedBy}>
           <Icon name="Info" size={size} />
@@ -163,101 +236,104 @@ export function InfoTip({ label, text, class: className = "opt-help", size = 13 
   );
 }
 
-/** Places an open bubble beside its anchor and closes it on Escape, a click
- * elsewhere, another bubble opening, or after a while unless the pointer rests on it
- * or keyboard focus is on its control. */
+/** Places an open bubble beside its anchor using `placeBubble` and registers it with LayerStack. */
 function useBubble({
   open,
-  setOpen,
+  pinned,
+  close,
   id,
   anchor,
   bubble,
   hovered,
   cap,
-  cancelHide,
+  placement,
   extraMs,
   deps,
 }: {
   open: boolean;
-  setOpen: (open: boolean) => void;
+  pinned: boolean;
+  close: () => void;
   id: string;
   anchor: { current: HTMLElement | null };
   bubble: { current: HTMLDivElement | null };
   hovered: { current: boolean };
   cap: number;
-  cancelHide: () => void;
+  placement: "bottom-start" | "top-start";
   extraMs: number;
   deps: unknown[];
 }) {
+  const closeRef = useRef(close);
+  closeRef.current = close;
+
   useLayoutEffect(() => {
     if (!open) return;
     const target = anchor.current;
     const card = bubble.current;
     if (!target || !card) return;
     const place = () => {
-      const margin = 12;
-      const gap = 8;
       const width = document.documentElement.clientWidth || window.innerWidth;
       const height = window.innerHeight;
-      const rect = target.getBoundingClientRect();
-      const above = Math.max(0, rect.top - gap - margin);
-      const below = Math.max(0, height - margin - rect.bottom - gap);
-      card.style.maxHeight = `${Math.max(0, Math.min(cap, height - margin * 2))}px`;
+      const anchorRect = target.getBoundingClientRect();
+      card.style.maxHeight = `${Math.max(0, Math.min(cap, height - 16))}px`;
       const natural = card.getBoundingClientRect();
-      const under = natural.height > above && (natural.height <= below || below > above);
-      card.style.maxHeight = `${Math.min(cap, under ? below : above)}px`;
-      const box = card.getBoundingClientRect();
-      const left = Math.max(margin, Math.min(rect.left + (rect.width - box.width) / 2, width - margin - box.width));
-      const wanted = under ? rect.bottom + gap : rect.top - gap - box.height;
-      const top = Math.max(margin, Math.min(wanted, height - margin - box.height));
-      card.style.left = `${left}px`;
-      card.style.top = `${top}px`;
+      const avoid = collectAvoidRects(target, anchorRect);
+      const placed = placeBubble({
+        anchor: anchorRect,
+        bubble: { width: natural.width, height: natural.height },
+        viewport: { width, height },
+        avoid,
+        preferred: placement,
+        gap: 10,
+        margin: 8,
+        cap,
+      });
+      card.style.maxHeight = `${placed.maxHeight}px`;
+      card.style.left = `${placed.left}px`;
+      card.style.top = `${placed.top}px`;
       card.style.visibility = "visible";
+      card.dataset.placement = placed.placement;
     };
     place();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(place) : null;
+    ro?.observe(target);
+    ro?.observe(card);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
+      ro?.disconnect();
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, cap, ...deps]);
+  }, [open, cap, placement, ...deps]);
 
   useEffect(() => {
     if (!open) return;
-    const dismiss = () => {
-      cancelHide();
-      setOpen(false);
-    };
-    // Escape closes the bubble only: caught first (window, capture) so the dialog, sheet or
-    // settings page under it never sees it.
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      dismiss();
-    };
+    const pop = pushLayer({
+      id: `tooltip-${id}`,
+      kind: "popover",
+      modal: false,
+      getHost: () => bubble.current,
+      dismiss: () => closeRef.current(),
+    });
     const other = (event: Event) => {
-      if ((event as CustomEvent<string>).detail !== id) dismiss();
+      if ((event as CustomEvent<string>).detail !== id) closeRef.current();
     };
     const away = (event: PointerEvent) => {
       if (event.target instanceof Node && (bubble.current?.contains(event.target) || anchor.current?.contains(event.target))) return;
-      dismiss();
+      closeRef.current();
     };
     window.addEventListener("markitai:help", other);
     window.addEventListener("pointerdown", away);
-    window.addEventListener("keydown", escape, true);
-    // A pointer resting on the anchor or the bubble keeps it, and so does keyboard focus on
-    // its control (the bubble is that control's description); leaving hides it.
-    const timer = setTimeout(() => {
-      if (!hovered.current && !keyboardOn(anchor.current)) dismiss();
-    }, AUTO_HIDE_MS + extraMs);
+    const timer = pinned
+      ? null
+      : setTimeout(() => {
+          if (!hovered.current && !keyboardOn(anchor.current)) closeRef.current();
+        }, AUTO_HIDE_MS + extraMs);
     return () => {
-      clearTimeout(timer);
+      pop();
+      if (timer !== null) clearTimeout(timer);
       window.removeEventListener("markitai:help", other);
       window.removeEventListener("pointerdown", away);
-      window.removeEventListener("keydown", escape, true);
     };
-  }, [open, id, extraMs]);
-
+  }, [open, pinned, id, extraMs]);
 }

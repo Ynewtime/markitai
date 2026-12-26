@@ -1296,6 +1296,224 @@ fn failed(
     let _ = job.events.send(("job", data.progress()));
 }
 
+/// Maximum JSON body accepted by `POST /api/jobs/{job_id}/items/{item_id}/attempts` (16 KiB).
+const MAX_ATTEMPT_BODY_BYTES: usize = 16 * 1024;
+
+fn invalid_attempt_body(detail: impl Into<String>) -> ApiError {
+    ApiError::new(422, "invalid_attempt_body", detail)
+}
+
+fn builtin_browser_attempt_spec(code: &str) -> Option<(&'static str, &'static str)> {
+    match code {
+        "verification_required" => Some((
+            "verification_required",
+            "Verification required in built-in browser",
+        )),
+        "navigation_failed" => Some((
+            "navigation_failed",
+            "Built-in browser could not load the page",
+        )),
+        "timeout" => Some(("timeout", "Built-in browser timed out")),
+        "cancelled" => Some(("cancelled", "Built-in browser capture cancelled")),
+        "empty" => Some(("empty", "Built-in browser returned no extractable content")),
+        "too_large" => Some(("too_large", "Page exceeded the 50 MiB capture limit")),
+        "probe_failed" => Some((
+            "probe_failed",
+            "Built-in browser could not inspect the page",
+        )),
+        "extract_failed" => Some((
+            "extract_failed",
+            "Built-in browser could not extract the page",
+        )),
+        _ => None,
+    }
+}
+
+struct AttemptBody {
+    code: &'static str,
+    reason: &'static str,
+    expected_finished_at: Option<String>,
+}
+
+impl AttemptBody {
+    fn parse(bytes: &[u8]) -> ApiResult<Self> {
+        let value: Value = serde_json::from_slice(bytes)
+            .map_err(|_| invalid_attempt_body("attempt body must be a JSON object"))?;
+        let Some(map) = value.as_object() else {
+            return Err(invalid_attempt_body("attempt body must be a JSON object"));
+        };
+        if let Some(unknown) = map.keys().find(|key| {
+            !["strategy", "outcome", "code", "expected_finished_at"].contains(&key.as_str())
+        }) {
+            let shown: String = unknown.chars().take(48).collect();
+            return Err(invalid_attempt_body(format!(
+                "unknown field '{shown}' in attempt body; supported fields: strategy, outcome, code, expected_finished_at"
+            )));
+        }
+        match map.get("strategy").and_then(Value::as_str) {
+            Some(BUILTIN_BROWSER_STRATEGY) => {}
+            _ => {
+                return Err(invalid_attempt_body("strategy must be 'builtin_browser'"));
+            }
+        }
+        match map.get("outcome").and_then(Value::as_str) {
+            Some("failed") => {}
+            _ => return Err(invalid_attempt_body("outcome must be 'failed'")),
+        }
+        let Some((code, reason)) = map
+            .get("code")
+            .and_then(Value::as_str)
+            .and_then(builtin_browser_attempt_spec)
+        else {
+            return Err(invalid_attempt_body(
+                "code must be one of: verification_required, navigation_failed, timeout, cancelled, empty, too_large, probe_failed, extract_failed",
+            ));
+        };
+        let expected_finished_at = match map.get("expected_finished_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => {
+                return Err(invalid_attempt_body(
+                    "expected_finished_at must be a string or null",
+                ));
+            }
+        };
+        Ok(Self {
+            code,
+            reason,
+            expected_finished_at,
+        })
+    }
+}
+
+/// `POST /api/jobs/{job_id}/items/{item_id}/attempts`: record a failed
+/// built-in browser attempt on a failed URL item without changing its status,
+/// error, or `finished_at`. Persists into `meta.json` (`FORMAT = 2`) and emits
+/// an `item` SSE update.
+pub(super) async fn record_attempt(
+    ExtractState(state): ExtractState<Arc<State>>,
+    Path((id, item_id)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<Json<Value>> {
+    if state.closing.load(Ordering::SeqCst) {
+        return Err(ApiError::new(
+            503,
+            "shutting_down",
+            "server is shutting down",
+        ));
+    }
+    let trusted = request.extensions().get::<Trusted>().is_some_and(|v| v.0);
+    if !trusted {
+        return Err(ApiError::new(
+            403,
+            "remote_url_forbidden",
+            "recording fetch attempts requires loopback or token authentication",
+        ));
+    }
+    let mut shutdown = state.shutdown.subscribe();
+    let bytes = http::read_body_bounded(
+        request.into_body(),
+        MAX_ATTEMPT_BODY_BYTES,
+        &mut shutdown,
+        "request_too_large",
+        "attempt body exceeds 16 KiB limit",
+    )
+    .await?;
+    let body = AttemptBody::parse(&bytes)?;
+    let job = http::registered(&state, &id).await?;
+    let task_state = state.clone();
+    let payload = crate::task::blocking(move || -> ApiResult<Value> {
+        let _access = job.access.lock().unwrap();
+        if task_state.closing.load(Ordering::SeqCst) {
+            return Err(ApiError::new(
+                503,
+                "shutting_down",
+                "server is shutting down",
+            ));
+        }
+        if !task_state
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|known| Arc::ptr_eq(known, &job))
+        {
+            return Err(ApiError::new(404, "job_not_found", "job not found"));
+        }
+        let mut data = job.data.lock().unwrap();
+        if data.persistence_error.is_some() {
+            return Err(ApiError::new(
+                409,
+                "persistence_failed",
+                "job persistence failed; restart to recover before recording fetch attempts",
+            ));
+        }
+        let index = data
+            .items
+            .iter()
+            .position(|i| i.item_id == item_id)
+            .ok_or_else(|| ApiError::new(404, "item_not_found", "item not found"))?;
+        let prior = &data.items[index];
+        if prior.kind != "url" {
+            return Err(invalid_attempt_body(
+                "fetch attempts can only be recorded for URL items",
+            ));
+        }
+        if prior.status != "error" || job.retry_pending.lock().unwrap().contains(&item_id) {
+            return Err(ApiError::new(
+                409,
+                "item_busy",
+                "fetch attempts can only be recorded for an idle failed URL item",
+            ));
+        }
+        if let Some(expected) = &body.expected_finished_at
+            && prior.finished_at.as_deref() != Some(expected.as_str())
+        {
+            return Err(ApiError::new(
+                409,
+                "stale_revision",
+                "item changed since this capture started",
+            ));
+        }
+        let next_attempts = captured_html_attempts(
+            prior,
+            FetchAttempt::failed_with_code(
+                BUILTIN_BROWSER_STRATEGY,
+                body.code,
+                Some(body.reason.to_owned()),
+            ),
+        );
+        let next_chain = markitai_core::fetch_chain_from_attempts(&next_attempts);
+        let mut persisted = data.clone();
+        persisted.items[index].fetch_attempts = next_attempts.clone();
+        persisted.items[index].fetch_chain = next_chain.clone();
+        match store::persist(&job.folder, &persisted) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                task_state.jobs.lock().unwrap().remove(&id);
+                return Err(ApiError::new(404, "job_not_found", "job not found"));
+            }
+            Err(error) => {
+                return Err(ApiError::new(
+                    500,
+                    "persistence_failed",
+                    format!("could not save job metadata: {error}"),
+                ));
+            }
+        }
+        data.items[index].fetch_attempts = next_attempts;
+        data.items[index].fetch_chain = next_chain;
+        let raw_item = json!(&data.items[index]);
+        let payload = data.with_item_options(raw_item.clone());
+        drop(data);
+        let _ = job.events.send(("item", raw_item));
+        Ok(payload)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    Ok(Json(payload))
+}
+
 pub(super) async fn delete(
     ExtractState(state): ExtractState<Arc<State>>,
     Path((id, item_id)): Path<(String, String)>,

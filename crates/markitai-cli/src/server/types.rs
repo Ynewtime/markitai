@@ -636,6 +636,13 @@ fn strategy_chain<'de, D: serde::Deserializer<'de>>(
         .unwrap_or_default())
 }
 const MAX_FETCH_ATTEMPT_REASON_CHARS: usize = 256;
+fn valid_attempt_code(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
 fn valid_attempt_reason(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -670,6 +677,11 @@ fn fetch_attempts<'de, D: serde::Deserializer<'de>>(
                         .get("outcome")
                         .and_then(Value::as_str)
                         .filter(|o| matches!(*o, "ok" | "failed"))?;
+                    let code = obj
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .filter(|c| valid_attempt_code(c))
+                        .map(str::to_owned);
                     let reason = if outcome == "ok" {
                         None
                     } else {
@@ -680,6 +692,7 @@ fn fetch_attempts<'de, D: serde::Deserializer<'de>>(
                     Some(FetchAttempt {
                         strategy: strategy.to_owned(),
                         outcome: outcome.to_owned(),
+                        code,
                         reason,
                     })
                 })

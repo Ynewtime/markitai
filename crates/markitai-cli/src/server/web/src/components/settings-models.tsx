@@ -7,7 +7,9 @@ import type { TargetedInputEvent } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { isRevisionConflict, modelsApi, type ModelsScope } from "../api/client.ts";
 import type { Deployment, DiscoveryResult, ModelCandidate, ModelShare, NewDeployment, ProviderCard, ReasoningEffort, SettingsView, SharedModel, UserModelsView } from "../api/types.ts";
-import { NARROW, useMedia } from "../hooks/use-media.ts";
+import { COMPACT, useMedia } from "../hooks/use-media.ts";
+import { isImeKey } from "../lib/keys.ts";
+import { hasOpenLayer } from "../ui/layer-stack.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
 import { serviceNote } from "../i18n/errors.ts";
 import { addingIsBlocked, listFailure, providerWords, regionBlocked, runtimeFailure, testFailure, type TestFailure } from "../lib/model-test.ts";
@@ -305,7 +307,7 @@ export function ModelsSettings({
   const user = scope === "user";
   const card = useRef<HTMLElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
-  const narrow = useMedia(NARROW);
+  const narrow = useMedia(COMPACT);
   const [settings, setSettings] = useState<SettingsView | UserModelsView | null>(null);
   const shared: SharedModel[] = settings !== null && "shared" in settings ? (settings.shared ?? []) : [];
   const [loadError, setLoadError] = useState<unknown>(null);
@@ -1257,13 +1259,7 @@ export function ModelsSettings({
 
   const picking = adding && provider !== null && (discovery !== null || manualOnly);
   const footer =
-    settings === null || !adding ? null : provider === null ? (
-      <div class="form-actions">
-        <button type="button" class="btn btn-ghost" onClick={resetAdd}>
-          {t.cancel}
-        </button>
-      </div>
-    ) : (
+    settings === null || !adding || provider === null ? null : (
       <div class="form-actions">
         {picking && (selected.size > 0 || dropped.size > 0) && (
           <p class="picker-count">
@@ -1464,7 +1460,7 @@ export function ModelsSettings({
       class="settings-page"
       aria-labelledby="settings-title"
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || event.defaultPrevented || document.querySelector(".confirm-card")) return;
+        if (event.key !== "Escape" || event.defaultPrevented || isImeKey(event) || hasOpenLayer()) return;
         if (stepBack()) event.preventDefault();
       }}
     >
@@ -1498,6 +1494,11 @@ export function ModelsSettings({
               </h1>
             )}
           </nav>
+          {adding && provider === null && (
+            <button type="button" class="btn btn-sm" onClick={resetAdd}>
+              {t.cancel}
+            </button>
+          )}
         </div>
         {/* A provider's page is a few sections: they take more room between them. */}
         <div class={adding && provider !== null ? "settings-body is-sections" : adding ? "settings-body" : "settings-body settings-sections"}>

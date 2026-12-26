@@ -131,11 +131,13 @@ test("every language has the update's words, Chinese with full-width punctuation
   }
 });
 
-test("E3 sits in the sidebar header and before the phone's links; the card is a flyout or a sheet", () => {
+test("desktop consolidates version + update state into .sidebar-version in .sidebar-foot; phone keeps top-bar entry and bottom sheet", () => {
   const shell = read("../components/shell.tsx");
   const head = shell.slice(shell.indexOf('<div class="sidebar-head">'), shell.indexOf("</div>", shell.indexOf('<div class="sidebar-head">')));
-  assert.ok(head.includes('class="rail-toggle"') && head.includes('updateEntry?.("sidebar")'), "both live in the sidebar header");
+  assert.ok(head.includes('class="rail-toggle"'), "sidebar toggle lives in sidebar header");
   assert.ok(head.indexOf('class="rail-toggle"') < head.indexOf('class="brand"'), "sidebar toggle stays pinned first so its coordinates never shift");
+  const foot = shell.slice(shell.indexOf('<div class="sidebar-foot">'));
+  assert.ok(foot.includes("sidebar-version") && foot.includes("data-upd-entry"), "desktop consolidates version + update badge in sidebar footer");
   const links = shell.slice(shell.indexOf('<span class="phone-links">'));
   assert.ok(links.indexOf('updateEntry?.("phone")') < links.indexOf("href={docsUrl}"), "first of the phone's links");
   const card = read("../components/update.tsx");
@@ -337,9 +339,10 @@ test("manual check placement, sizing, request guards and single detail UI stay i
   const icons = read("../components/icon-paths.ts");
   assert.match(icons, /ArrowClockwise: \["M240,56v48a8,8,0,0,1-8,8H184/);
   const shell = read("../components/shell.tsx");
-  const buildStart = shell.indexOf('<p class="build-line"');
-  const build = shell.slice(buildStart, shell.indexOf("</p>", buildStart));
-  assert.ok(build.indexOf("Build:") < build.indexOf("{updateCheck}"));
+  const popStart = shell.indexOf("function BuildInfoPopover(");
+  const popEnd = shell.indexOf("export function Shell(");
+  const pop = shell.slice(popStart, popEnd);
+  assert.ok(pop.includes("Build {version.parts.compactDate}") && pop.includes("{updateCheck}"), "BuildInfoPopover hosts compact build date and manual updateCheck");
   const settings = read("../components/settings-page.tsx");
   const footStart = settings.indexOf('<div class="index-foot">');
   const foot = settings.slice(footStart);
@@ -360,9 +363,8 @@ test("manual check placement, sizing, request guards and single detail UI stay i
   assert.match(line, /align-items: center;/);
   assert.match(line, /justify-content: center;/);
   assert.match(line, /white-space: nowrap;/);
-  // a 28 px target everywhere, without making the 11 px line taller; the status hides the line's text
   assert.match(css, /\.update-check \{[^}]*width: 28px;\s*height: 28px;\s*margin: -6px 0;/);
-  assert.match(css, /\.build-line:has\(\.update-check-status\) \.build-copy \{\s*display: none;/);
+  assert.match(css, /\.build-pop \{/);
   const hook = read("../hooks/use-update.ts");
   assert.match(hook, /if \(!enabled \|\| disabled \|\| checkBusy\.current \|\| serverCheckingRef\.current\) return;\s*checkBusy\.current = true;/);
   assert.match(hook, /checkEpoch\.current \+= 1/);

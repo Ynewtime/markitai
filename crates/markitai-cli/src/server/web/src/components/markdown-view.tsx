@@ -60,6 +60,7 @@ import { typeset } from "../lib/math.ts";
 import { groupNotices, noticeEntries } from "../lib/notices.ts";
 import { cachedExcerpt, resultKey } from "../lib/results.ts";
 import type { SessionItem } from "../lib/session.ts";
+import { hasOpenLayer } from "../ui/layer-stack.ts";
 import {
   capTables,
   repairTables,
@@ -187,6 +188,7 @@ export function MarkdownView({
   onError,
   onCopy,
   originals = false,
+  itemArchive = false,
   onDownloadAll = null,
 }: {
   t: Dict;
@@ -202,6 +204,8 @@ export function MarkdownView({
   rendered?: RefObject<RenderedState>;
   /** Files lists the item's original too (the server keeps originals). */
   originals?: boolean;
+  /** The server zips an item's files and its original (`features.item_archive`). */
+  itemArchive?: boolean;
   /** Files' Download all .zip; null hides it. */
   onDownloadAll?: (() => void) | null;
   /** Called with the rendered body once its content is in place (and with null when it goes). */
@@ -865,7 +869,7 @@ export function MarkdownView({
 
   useEffect(() => {
     const blockedByOverlay = () =>
-      Boolean(document.querySelector(".confirm-card, .pdf-card, .menu, .toc-sheet"));
+      hasOpenLayer((entry) => entry.kind !== "modal" && !entry.id.startsWith("find-bar-"));
     const onKey = (event: KeyboardEvent) => {
       const state = findActionsRef.current;
       if (!state.searchable || blockedByOverlay()) return;
@@ -1412,15 +1416,17 @@ export function MarkdownView({
                   </li>
                 ))}
               </ul>
-              <div class="files-foot">
-                <span class="files-total">{t.filesTotal(fileCount ?? 0, fmtBytes(result.artifacts.reduce((sum, artifact) => sum + artifact.size, kept?.size ?? 0)))}</span>
-                {onDownloadAll && (
-                  <button type="button" class="btn" onClick={onDownloadAll}>
-                    <Icon name="DownloadSimple" size={14} />
-                    {t.downloadAllZip}
-                  </button>
-                )}
-              </div>
+              {(fileCount ?? 0) > 1 && (
+                <div class="files-foot">
+                  <span class="files-total">{t.filesTotal(fileCount ?? 0, fmtBytes(result.artifacts.reduce((sum, artifact) => sum + artifact.size, kept?.size ?? 0)))}</span>
+                  {onDownloadAll && result.artifacts.length + (kept && itemArchive ? 1 : 0) > 1 && (
+                    <button type="button" class="btn" onClick={onDownloadAll}>
+                      <Icon name="DownloadSimple" size={14} />
+                      {t.downloadAllZip}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

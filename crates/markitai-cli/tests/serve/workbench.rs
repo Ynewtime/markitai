@@ -457,13 +457,18 @@ fn an_uploaded_pdf_is_described_drawn_and_read_by_line() {
         )
     );
     assert_eq!(
+        capabilities["access"],
+        json!({"role":"admin","auth_required":false})
+    );
+    assert_eq!(
         capabilities["features"],
         json!({"cancel":true,"download_tickets":true,"url_lists":true,"history_items":true,
             "original":true,"original_capture":true,"result_excerpt":true,"job_labels":true,"job_rename":true,"item_assets":true,
             "item_archive":true,"token_regenerate":false,"user_tokens":false,"user_models":false,"user_config":false,
             "config_edit":true,"batch_delete":true,"pdf_outline":true,"convert_defaults":true,
             "document_json":true,"text_only":true,"ocr_lang":true,"ocr_all_pages":true,
-            "page_markers":true,"browser_settings":true,"clip_inbox":true,"captured_html_retry":true})
+            "page_markers":true,"browser_settings":true,"clip_inbox":true,"captured_html_retry":true,
+            "fetch_attempt_report":true})
     );
     assert_eq!(capabilities["ocr_languages"][0], "en");
     assert_eq!(capabilities["ocr_lang"], "en");
@@ -1386,4 +1391,266 @@ fn a_hostile_kept_page_is_served_verbatim_under_a_script_less_same_origin_policy
     assert_eq!(body.replacen(inserted, "", 1), expected);
     assert!(body.starts_with(&format!("<!DOCTYPE html><html><head>{inserted}<title>")));
     server.stop();
+}
+
+#[test]
+fn recording_failed_builtin_browser_attempts_persists_across_restarts_and_replaces_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path());
+
+    // Submit a URL pointing at a closed local port so static fetch fails cleanly, plus a file item.
+    let dead_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let url = format!("http://127.0.0.1:{dead_port}/blocked");
+    let created = server.submit(
+        &[("notes.txt", b"hello")],
+        json!([url]),
+        json!({"preset": "minimal", "no_cache": true}),
+    );
+    let job_id = created["job_id"].as_str().unwrap().to_owned();
+    let settled = server.done(&job_id);
+    let file_item = settled["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "file")
+        .unwrap()
+        .clone();
+    let url_item = settled["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "url")
+        .unwrap()
+        .clone();
+    assert_eq!(url_item["status"], "error", "{settled}");
+    let url_item_id = url_item["item_id"].as_str().unwrap().to_owned();
+    let file_item_id = file_item["item_id"].as_str().unwrap().to_owned();
+    let finished_at = url_item["finished_at"].as_str().unwrap().to_owned();
+    let original_error = url_item["error"].clone();
+    let original_error_code = url_item["error_code"].clone();
+
+    let attempt_path = format!("/api/jobs/{job_id}/items/{url_item_id}/attempts");
+    let post_attempt = |srv: &Server, path: &str, headers: &[(&str, &str)], body: Value| {
+        let mut all_headers = vec![("Content-Type", "application/json")];
+        all_headers.extend_from_slice(headers);
+        srv.request("POST", path, &all_headers, body.to_string().as_bytes())
+    };
+
+    // 1. First report records timeout with server-owned canonical reason.
+    let first = post_attempt(
+        &server,
+        &attempt_path,
+        &[],
+        json!({
+            "strategy": "builtin_browser",
+            "outcome": "failed",
+            "code": "timeout",
+            "expected_finished_at": finished_at
+        }),
+    );
+    assert_eq!(first.status, 200, "{}", first.text());
+    let first_item = first.json();
+    assert_eq!(first_item["status"], "error");
+    assert_eq!(first_item["error"], original_error);
+    assert_eq!(first_item["error_code"], original_error_code);
+    assert_eq!(first_item["finished_at"], json!(finished_at));
+    assert_eq!(
+        first_item["fetch_attempts"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        &json!({
+            "strategy": "builtin_browser",
+            "outcome": "failed",
+            "code": "timeout",
+            "reason": "Built-in browser timed out"
+        })
+    );
+
+    // 2. Repeated report replaces trailing builtin_browser step idempotently.
+    let second = post_attempt(
+        &server,
+        &attempt_path,
+        &[],
+        json!({
+            "strategy": "builtin_browser",
+            "outcome": "failed",
+            "code": "verification_required",
+            "expected_finished_at": finished_at
+        }),
+    );
+    assert_eq!(second.status, 200, "{}", second.text());
+    let second_item = second.json();
+    let second_attempts = second_item["fetch_attempts"].as_array().unwrap();
+    assert_eq!(
+        second_attempts
+            .iter()
+            .filter(|entry| entry["strategy"] == "builtin_browser")
+            .count(),
+        1,
+        "{second_attempts:?}"
+    );
+    assert_eq!(
+        second_attempts.last().unwrap(),
+        &json!({
+            "strategy": "builtin_browser",
+            "outcome": "failed",
+            "code": "verification_required",
+            "reason": "Verification required in built-in browser"
+        })
+    );
+
+    // 3. Reject 403 / 404 / 409 / 422 without mutating the stored item.
+    let untrusted = post_attempt(
+        &server,
+        &attempt_path,
+        &[("X-Forwarded-For", "203.0.113.10")],
+        json!({"strategy":"builtin_browser","outcome":"failed","code":"cancelled"}),
+    );
+    assert_eq!(untrusted.status, 403, "{}", untrusted.text());
+    assert_eq!(untrusted.json()["reason"], "remote_url_forbidden");
+
+    let missing_job = post_attempt(
+        &server,
+        "/api/jobs/000000000000/items/i1/attempts",
+        &[],
+        json!({"strategy":"builtin_browser","outcome":"failed","code":"cancelled"}),
+    );
+    assert_eq!(missing_job.status, 404, "{}", missing_job.text());
+    assert_eq!(missing_job.json()["reason"], "job_not_found");
+
+    let missing_item = post_attempt(
+        &server,
+        &format!("/api/jobs/{job_id}/items/i99/attempts"),
+        &[],
+        json!({"strategy":"builtin_browser","outcome":"failed","code":"cancelled"}),
+    );
+    assert_eq!(missing_item.status, 404, "{}", missing_item.text());
+    assert_eq!(missing_item.json()["reason"], "item_not_found");
+
+    let stale = post_attempt(
+        &server,
+        &attempt_path,
+        &[],
+        json!({
+            "strategy": "builtin_browser",
+            "outcome": "failed",
+            "code": "cancelled",
+            "expected_finished_at": "2020-01-01T00:00:00.000Z"
+        }),
+    );
+    assert_eq!(stale.status, 409, "{}", stale.text());
+    assert_eq!(stale.json()["reason"], "stale_revision");
+
+    for (target_path, bad_body) in [
+        (
+            format!("/api/jobs/{job_id}/items/{file_item_id}/attempts"),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}),
+        ),
+        (
+            attempt_path.clone(),
+            json!({"strategy":"builtin_browser","outcome":"ok","code":"timeout"}),
+        ),
+        (
+            attempt_path.clone(),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"bogus"}),
+        ),
+        (
+            attempt_path.clone(),
+            json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout","reason":"free text"}),
+        ),
+    ] {
+        let reply = post_attempt(&server, &target_path, &[], bad_body);
+        assert_eq!(reply.status, 422, "{}", reply.text());
+        assert_eq!(reply.json()["reason"], "invalid_attempt_body");
+    }
+
+    let snapshot_before_restart = server.json(&format!("/api/jobs/{job_id}"));
+    let url_before = snapshot_before_restart["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["item_id"] == url_item_id)
+        .unwrap();
+    assert_eq!(url_before["fetch_attempts"], second_item["fetch_attempts"]);
+    let meta_path = server.jobdir(&job_id).join("meta.json");
+    server.stop();
+
+    // 4. Restart server on same MARKITAI_HOME: persisted FORMAT = 2 meta.json reloads intact.
+    let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["version"], 2);
+    let restarted = Server::start(temp.path());
+    let reloaded = restarted.json(&format!("/api/jobs/{job_id}"));
+    let url_reloaded = reloaded["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["item_id"] == url_item_id)
+        .unwrap();
+    assert_eq!(url_reloaded["status"], "error");
+    assert_eq!(
+        url_reloaded["fetch_attempts"],
+        second_item["fetch_attempts"]
+    );
+
+    // 5. Subsequent captured_html retry replaces trailing failed builtin_browser with ok.
+    let retry_reply = restarted.request(
+        "POST",
+        &format!("/api/jobs/{job_id}/items/{url_item_id}/retry"),
+        &[("Content-Type", "application/json")],
+        json!({
+            "operation": "retry",
+            "options": { "preset": "minimal", "no_cache": true },
+            "captured_html": "<!doctype html><html><body><article><h1>Recovered</h1><p>Captured text.</p></article></body></html>"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(retry_reply.status, 202, "{}", retry_reply.text());
+    let recovered = restarted.done(&job_id);
+    let url_done = recovered["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["item_id"] == url_item_id)
+        .unwrap();
+    assert_eq!(url_done["status"], "done", "{recovered}");
+    assert_eq!(url_done["fetch_strategy"], "builtin_browser");
+    let done_attempts = url_done["fetch_attempts"].as_array().unwrap();
+    assert_eq!(
+        done_attempts
+            .iter()
+            .filter(|entry| entry["strategy"] == "builtin_browser")
+            .count(),
+        1,
+        "{done_attempts:?}"
+    );
+    assert_eq!(
+        done_attempts.last().unwrap(),
+        &json!({"strategy": "builtin_browser", "outcome": "ok"})
+    );
+
+    // 6. Reporting on a now-done URL item returns 409 item_busy and leaves it unchanged.
+    let busy = post_attempt(
+        &restarted,
+        &attempt_path,
+        &[],
+        json!({"strategy":"builtin_browser","outcome":"failed","code":"timeout"}),
+    );
+    assert_eq!(busy.status, 409, "{}", busy.text());
+    assert_eq!(busy.json()["reason"], "item_busy");
+    let after_busy = restarted.json(&format!("/api/jobs/{job_id}"));
+    let url_after_busy = after_busy["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["item_id"] == url_item_id)
+        .unwrap();
+    assert_eq!(url_after_busy["fetch_attempts"], url_done["fetch_attempts"]);
+
+    restarted.stop();
 }

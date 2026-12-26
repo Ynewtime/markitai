@@ -1,44 +1,60 @@
 // The inspector (A3): what one conversion is, in plain words, as the Details
-// tab of the peek window. For an item: its state, facts (source, output,
-// models, cost, when), notices grouped by kind, and the start of the result.
-// For a submission: its progress, facts and the notices of all its items (A4).
-// The summary of everything listed is the Overview. The actions are an action
-// set the window's header draws: the one or two that matter, the rest in "⋯".
+// tab of the peek window. For an item: unified KpiStrip (Status -> Duration ->
+// Cost -> Kept until, omitting absent facts), concise facts (Source, Models,
+// Finished, Fetch strategy), inline failed attempt chain + capability-aware
+// recovery hint, and grouped notices. For a submission / Overview: 6-state
+// ProgressStrip (skipped distinct from done), unified KpiStrip, URL strategy
+// mix, cause-grouped failures (zero silent cap), and grouped notices (P1-P4).
 import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { fetchBlob, filePath, imagePath } from "../api/client.ts";
-import { hasToken } from "../api/token.ts";
-import type { ItemResult, JobOptions, JobSettings } from "../api/types.ts";
+import { useEffect, useMemo, useState } from "preact/hooks";
+import type { JobOptions, JobSettings } from "../api/types.ts";
 import type { Dict, Locale } from "../i18n/index.ts";
-import { isBrowserMissing, isSiteRefusal, itemErrorText, persistenceText } from "../i18n/errors.ts";
+import {
+  canRelayManually,
+  isBrowserMissing,
+  isSiteRefusal,
+  itemErrorText,
+  itemRecoveryHint,
+  persistenceText,
+} from "../i18n/errors.ts";
 import { isDesktopRelayAvailable } from "../lib/page-capture.ts";
 import { extractBaseDomain } from "../lib/relay-session.ts";
 import { counts, isFailed, isStopped, presetOf, submissionLabel, type ConvJob, type LabelWords } from "../lib/conversions.ts";
 import { costState, fmtUsd, itemCost, itemCostPhase, totalCost, totalCostPhase, type CostState } from "../lib/cost.ts";
 import { displayName, fmtBytes, fmtDateTime, fmtDay, localeTag, readable, timestampMs } from "../lib/format.ts";
-import { cardFacts, parseFrontMatter } from "../lib/frontmatter.ts";
-import { FrontCard } from "./front-matter.tsx";
-import { loadArtifactImages, renderMarkdown, splitFrontmatter, type ImageLoads } from "../lib/markdown.ts";
+import { parseFrontMatter } from "../lib/frontmatter.ts";
+import { splitFrontmatter } from "../lib/markdown.ts";
 import { docsPage } from "../lib/docs.ts";
-import { drawDiagrams } from "../lib/diagram.ts";
-import { typeset } from "../lib/math.ts";
 import { groupNotices, type NoticeGroup, noticeEntries } from "../lib/notices.ts";
 import { copyText } from "../lib/clipboard.ts";
 import type { PresetTable } from "../lib/options.ts";
-import { openPreviewAs, readRequestOpen, storeRequestOpen } from "../lib/peek-pref.ts";
+import { readRequestOpen, storeRequestOpen } from "../lib/peek-pref.ts";
 import { batchRequestView, ranApart, requestView, sharedRun, wrapUnits, type RequestView } from "../lib/request.ts";
-import { cachedExcerpt, loadExcerpt, resultKey, sourceStart } from "../lib/results.ts";
+import { cachedExcerpt, loadExcerpt, resultKey } from "../lib/results.ts";
+import {
+  groupFailures,
+  kpisForItem,
+  kpisForJob,
+  kpisForOverview,
+  strategyMix,
+  type FailureGroup,
+} from "../lib/run-summary.ts";
 import { canRetry, isPreviewable, type SessionItem } from "../lib/session.ts";
 import type { MenuDanger } from "./action-menu.tsx";
-import { HelpTooltip } from "./help-tooltip.tsx";
 import { Duration, type Glyph, glyphOf, StatusGlyph, statusWord, useElapsed } from "./item-bits.tsx";
 import type { IconName } from "./icon-paths.ts";
 import { Icon } from "./icons.tsx";
-import { resolveItemStrategy, strategyTooltipSummary } from "../lib/fetch-strategy.ts";
+import { KpiStrip, type KpiCell } from "./kpi-strip.tsx";
+import { resolveItemStrategy, strategyDisplayName, strategyTooltipSummary } from "../lib/fetch-strategy.ts";
+import { StrategyFact, StrategyStepsList } from "./strategy-steps.tsx";
 import type { DownloadEntry } from "./pick-menu.tsx";
-import { Skeleton } from "./skeleton.tsx";
 
 type Described = { text: string; detail: string };
+
+export interface ShowItemsOptions {
+  /** Explicitly filter the list to these items without auto-opening a single-item Peek. */
+  filterOnly?: boolean;
+}
 
 export interface ItemActionsApi {
   preview(item: SessionItem): void;
@@ -106,6 +122,8 @@ export interface InspectorContext {
   excerpts: boolean;
   /** v1.19: the server keeps each item's document JSON (`features.document_json`). */
   documentJson: boolean;
+  /** v1.11: the server zips an item's files and its original (`features.item_archive`). */
+  itemArchive?: boolean;
   compare: boolean;
   cancel: boolean;
   retentionDays: number | null;
@@ -113,6 +131,8 @@ export interface InspectorContext {
   admin: boolean;
   /** Admin session on a backend exposing `/api/settings/browser*` (`features.browser_settings`). */
   browserSettings?: boolean;
+  /** Admin session on a backend exposing `/api/clips/*` (`features.clip_inbox`). */
+  clipInbox?: boolean;
   docsUrl: string;
   busy: ReadonlySet<string>;
   labelWords: LabelWords;
@@ -122,7 +142,6 @@ export interface InspectorContext {
   /** The server's presets, for naming one in a conversion's command line. */
   presets?: PresetTable;
 }
-
 
 export function costText(t: Dict, state: CostState): string {
   switch (state.kind) {
@@ -344,159 +363,42 @@ function NoticeList({ t, groups, docsUrl, where, onShow, onOpen }: { t: Dict; gr
   );
 }
 
-/** Rendered or Source for the start of a result: Rendered unless chosen otherwise on this page. */
-type StartView = "rendered" | "source";
-let startView: StartView = "rendered";
-
-/** The first blocks of a result, with the item's own pictures as small figures, or (Source) its
- * first lines as written. Either card opens Preview in the same view, Rendered or Source. */
-function Excerpt({ ctx, item, headingId, onOpen }: { ctx: InspectorContext; item: SessionItem; headingId: string; onOpen: () => void }) {
-  const { t } = ctx;
-  const [view, setView] = useState<StartView>(startView);
-  const choose = (value: StartView) => {
-    startView = value;
-    setView(value);
-  };
-  // Only a Markdown text has a source to show; another output keeps the plain heading.
-  const markdown = /\.md$/i.test(item.output ?? "");
-  const key = resultKey(item);
-  const [result, setResult] = useState<ItemResult | null>(() => cachedExcerpt(key));
-  const [error, setError] = useState<unknown>(null);
-  const body = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const known = cachedExcerpt(key);
-    setResult(known);
-    setError(null);
-    if (known) return;
-    let stale = false;
-    loadExcerpt(item, ctx.excerpts).then(
-      (value) => !stale && setResult(value),
-      (reason: unknown) => !stale && setError(reason),
-    );
-    return () => {
-      stale = true;
-    };
-  }, [key]);
-  const split = useMemo(() => (result ? splitFrontmatter(result.markdown) : null), [result]);
-  const front = useMemo(() => cardFacts(parseFrontMatter(split?.frontmatter ?? null), split?.body ?? ""), [split]);
-  const source = useMemo(() => (result && markdown ? sourceStart(result) : null), [result, markdown]);
-  useEffect(() => {
-    const target = body.current;
-    if (!target || !split || !result) return;
-    let stale = false;
-    let loads: ImageLoads | null = null;
-    const placeholder = (alt: string) => t.imagePlaceholder(alt || t.imageUnavailable);
-    // About a screenful: cut at a blank line near 1,800 characters.
-    const text = split.body.trimStart();
-    const cut = text.length > 1800 ? text.slice(0, Math.max(text.lastIndexOf("\n\n", 1800), 600)) : text;
-    renderMarkdown(cut, {
-      documentPath: item.output ?? "",
-      artifacts: result.artifacts,
-      imageURL: (path) => (hasToken() ? null : imagePath(item.jobId, item.itemId, path)),
-      fileURL: (path) => filePath(item.jobId, path),
-      placeholder,
-      fallbackAlt: t.figureFrom(readable(item.name)),
-      tableLabel: t.tableAria,
-      codeLabel: t.codeAria,
-      taskCheckedLabel: t.taskChecked,
-      taskUncheckedLabel: t.taskUnchecked,
-      calloutTitle: t.calloutTitle,
-    }).then(
-      (fragment) => {
-        if (stale) return;
-        // Links inside an excerpt would compete with the excerpt's own action.
-        for (const link of [...fragment.querySelectorAll("a")]) link.replaceWith(...link.childNodes);
-        // The excerpt clips its own overflow: its few pictures load at once.
-        for (const image of fragment.querySelectorAll("img")) image.setAttribute("loading", "eager");
-        target.replaceChildren(fragment);
-        void typeset(target);
-        void drawDiagrams(target, t, { links: false });
-        loads = loadArtifactImages(
-          target,
-          (path) => fetchBlob(imagePath(item.jobId, item.itemId, path)).then((file) => file.blob),
-          (image) => {
-            const span = document.createElement("span");
-            span.className = "img-blocked";
-            span.textContent = placeholder(image.getAttribute("alt") ?? "");
-            image.replaceWith(span);
-          },
-          { limit: 2 },
-        );
-      },
-      () => undefined,
-    );
-    return () => {
-      stale = true;
-      loads?.dispose();
-    };
-  }, [split, result, item.jobId, item.output, item.name, t]);
-  const shownSource = markdown && view === "source";
-  const head = markdown ? (
-    <div class="start-head">
-      <h3 id={headingId} class="sr-only">
-        {t.resultStart}
-      </h3>
-      <span class="seg start-views" role="group" aria-label={t.startViews}>
-        {(["rendered", "source"] as const).map((value) => (
-          <button key={value} type="button" class={view === value ? "is-on" : undefined} aria-pressed={view === value} onClick={() => choose(value)}>
-            {value === "rendered" ? t.rendered : t.source}
-          </button>
-        ))}
-      </span>
-      {source && (source.total !== null || shownSource) && (
-        <span class="start-count">{shownSource ? t.startLines(source.lines.length, source.total) : t.startLines(source.total ?? 0, source.total)}</span>
-      )}
-    </div>
-  ) : (
-    <h3 id={headingId}>{t.resultStart}</h3>
-  );
-  if (error)
-    return (
-      <>
-        {head}
-        <p class="pane-note line-error">{ctx.describe(error).text}</p>
-      </>
-    );
-  if (!result || !split)
-    return (
-      <>
-        {head}
-        <Skeleton label={t.loading} kind="list" />
-      </>
-    );
+/** Cause-grouped failure triage list (P2): shows every failed item grouped by unified P4 cause,
+ * with up to 3 item names + `+N more`; clicking any group filters the list with explicit filter intent. */
+function FailureGroupList({
+  t,
+  groups,
+  onFilter,
+}: {
+  t: Dict;
+  groups: readonly FailureGroup[];
+  onFilter: (keys: string[]) => void;
+}) {
+  if (!groups.length) return null;
   return (
-    <>
-      {head}
-      <div class="excerpt is-link">
-        {/* The whole card opens Preview; its properties control stays above this button. */}
-        <button
-          type="button"
-          class="excerpt-open"
-          onClick={() => {
-            openPreviewAs(shownSource ? "source" : "rendered");
-            onOpen();
-          }}
-        >
-          <span class="sr-only">{t.openInPreview}</span>
-        </button>
-        {/* Rendered stays drawn while Source shows, so switching back is immediate. */}
-        <div hidden={shownSource}>
-          {front && <FrontCard t={t} front={front} compact />}
-          {/* A picture of the result's start: nothing in it is read or reached by the keyboard. */}
-          <div ref={body} class="doc-body excerpt-body" aria-hidden="true" inert />
-        </div>
-        {shownSource && source && (
-          <ol class="start-source" aria-hidden="true" inert>
-            {source.lines.map((line, index) => (
-              <li key={index} class={line.front ? "is-front" : undefined}>
-                <span class="start-no">{index + 1}</span>
-                <span class="start-text">{line.text}</span>
-              </li>
-            ))}
-          </ol>
-        )}
-      </div>
-    </>
+    <ul class="failures">
+      {groups.map((group) => {
+        const shownNames = group.names.slice(0, NAMES_SHOWN).map((name) => displayName(name));
+        const rest = group.names.length - shownNames.length;
+        const preview = rest > 0 ? `${shownNames.join(t.noticeNameSep)}${t.noticeNameSep}${t.noticeMore(rest)}` : shownNames.join(t.noticeNameSep);
+        return (
+          <li key={group.key}>
+            <button type="button" class="failure-link" onClick={() => onFilter(group.itemKeys)}>
+              <span class="failure-copy">
+                <span class="failure-head-line">
+                  <span class="failure-name">{group.label}</span>
+                  <span class="failure-count">{group.count}</span>
+                </span>
+                <span class="failure-why">{preview}</span>
+              </span>
+              <span class="failure-chevron" aria-hidden="true">
+                <Icon name="CaretRight" size={14} />
+              </span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -524,17 +426,25 @@ export interface ActSet {
   danger: MenuDanger | null;
 }
 
-/** An item's actions. Preview and Compare are the window's tabs, not actions. */
-export function itemActs(ctx: InspectorContext, item: SessionItem, actions: ItemActionsApi): ActSet {
+/** An item's actions. Preview and Compare are the window's tabs, not actions.
+ * `archiveFileCount`: when known (`number`), omits `.zip` unless downloadable archive count > 1 (P3);
+ * when `null | undefined` (not yet loaded), keeps the header entry until the result loads. */
+export function itemActs(
+  ctx: InspectorContext,
+  item: SessionItem,
+  actions: ItemActionsApi,
+  archiveFileCount?: number | null,
+): ActSet {
   const { t } = ctx;
   const busy = ctx.busy.has(item.key);
   const previewable = isPreviewable(item);
   const retryable = canRetry(item);
   const noModel = item.status === "error" && item.errorCode === "no_model_configured";
-  const noBrowser = item.status === "error" && isBrowserMissing({ error: item.error });
-  const siteRefusal = item.status === "error" && !noBrowser && isSiteRefusal({ error: item.error });
-  const canRelay =
-    siteRefusal &&
+  const noBrowser = item.status === "error" && isBrowserMissing({ error: item.error, error_code: item.errorCode });
+  const siteRefusal = item.status === "error" && !noBrowser && isSiteRefusal({ error: item.error, error_code: item.errorCode, kind: item.kind });
+  const relayEligible =
+    item.status === "error" &&
+    canRelayManually({ error: item.error, error_code: item.errorCode, kind: item.kind }) &&
     item.kind === "url" &&
     /^https?:\/\//i.test(item.name) &&
     !item.name.includes("REDACTED") &&
@@ -548,15 +458,19 @@ export function itemActs(ctx: InspectorContext, item: SessionItem, actions: Item
     const menu: DownloadEntry[] = [{ key: "dl-md", label: t.downloadMarkdown, ext: ".md", icon: "MarkdownLogo", run: () => actions.download(item, output) }];
     if (item.status === "done" && ctx.documentJson) menu.push({ key: "dl-json", label: t.downloadJson, ext: ".json", icon: "BracketsCurly", run: () => actions.downloadJson(item) });
     const zip = actions.archive(item);
-    if (zip) menu.push({ key: "dl-zip", label: t.downloadAllFiles, ext: ".zip", icon: "FileZip", run: zip });
+    const offerZip = zip !== null && (archiveFileCount == null || archiveFileCount > 1);
+    if (offerZip) menu.push({ key: "dl-zip", label: t.downloadAllFiles, ext: ".zip", icon: "FileZip", run: zip });
     shown.push({ key: "download", label: t.downloadShort, icon: "DownloadSimple", run: () => actions.download(item, output), menu });
-  }
-  else if (retryable && !noModel && !noBrowser && !canRelay && !imageOnly)
+  } else if (retryable && !noModel && !noBrowser && !relayEligible && !imageOnly) {
     shown.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", primary: true, disabled: busy, busy, run: () => actions.retry(item) });
-  if (canRelay && actions.openRelay) {
+  }
+  if (relayEligible && actions.openRelay) {
     shown.push({ key: "relay", label: t.openRelayAction, icon: "Globe", primary: true, run: () => actions.openRelay?.(item.name, item) });
     if (retryable) {
       more.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", disabled: busy, busy, run: () => actions.retry(item) });
+    }
+    if (noBrowser && ctx.browserSettings && actions.openConfig) {
+      more.push({ key: "browser", label: t.setupBrowserAction, icon: "Globe", run: actions.openConfig });
     }
     if (actions.openCookieImport) {
       more.push({
@@ -566,8 +480,7 @@ export function itemActs(ctx: InspectorContext, item: SessionItem, actions: Item
         run: () => actions.openCookieImport?.(extractBaseDomain(item.name) ?? undefined),
       });
     }
-  }
-  if (noBrowser && retryable && ctx.browserSettings && actions.openConfig) {
+  } else if (noBrowser && retryable && ctx.browserSettings && actions.openConfig) {
     shown.push({ key: "browser", label: t.setupBrowserAction, icon: "Globe", primary: true, run: actions.openConfig });
     more.push({ key: "retry", label: t.retryPlainVerb, icon: "ArrowCounterClockwise", disabled: busy, busy, run: () => actions.retry(item) });
   } else if (noBrowser && retryable) {
@@ -579,11 +492,15 @@ export function itemActs(ctx: InspectorContext, item: SessionItem, actions: Item
   if (noModel && retryable && ctx.admin) {
     shown.push({ key: "models", label: t.addModelAction, icon: "Cpu", primary: true, run: actions.openModels });
     more.push({ key: "plain", label: t.retryPlain, icon: "ArrowCounterClockwise", disabled: busy, run: () => actions.retryPlain(item) });
-  } else if (noModel && retryable) shown.push({ key: "plain", label: t.retryPlain, icon: "ArrowCounterClockwise", primary: true, disabled: busy, run: () => actions.retryPlain(item) });
-  if (imageOnly && retryable) shown.push({ key: "ocr", label: t.enableOcr, icon: "Scan", primary: true, disabled: busy, run: () => actions.retryWithOcr(item) });
-  // Enhance with LLM and Run again are Re-convert…, whose options start from this item's (LLM one switch there).
-  if (item.status !== "running" && item.status !== "queued")
+  } else if (noModel && retryable) {
+    shown.push({ key: "plain", label: t.retryPlain, icon: "ArrowCounterClockwise", primary: true, disabled: busy, run: () => actions.retryPlain(item) });
+  }
+  if (imageOnly && retryable) {
+    shown.push({ key: "ocr", label: t.enableOcr, icon: "Scan", primary: true, disabled: busy, run: () => actions.retryWithOcr(item) });
+  }
+  if (item.status !== "running" && item.status !== "queued") {
     more.push({ key: "reconvert", label: t.reconvert, title: t.reconvertItemTitle, icon: "Sliders", disabled: busy, run: () => actions.reconvert(item) });
+  }
   const danger: MenuDanger | null =
     item.status !== "running" && item.status !== "queued"
       ? {
@@ -611,7 +528,7 @@ export function ItemInspector({
   item: SessionItem;
   job: ConvJob | undefined;
   actions: ItemActionsApi;
-  /** In the peek window: its header carries the name and the actions. */
+  /** In the peek window: its header carries the name, actions, and modal-level ActionError. */
   peek?: boolean;
   headingId?: string;
 }) {
@@ -626,7 +543,7 @@ export function ItemInspector({
     !(item.fetchAttempts?.length);
   const result = needsFrontmatterStrategy ? cachedExcerpt(resultKey(item)) : null;
   const [, rerender] = useState(0);
-  // Legacy backends omit API strategy fields; load the excerpt once to read frontmatter fetch_strategy.
+  // Legacy backends omit API strategy fields; quietly load excerpt once to read frontmatter fetch_strategy.
   useEffect(() => {
     if (!needsFrontmatterStrategy || !isPreviewable(item) || result) return;
     let stale = false;
@@ -639,10 +556,23 @@ export function ItemInspector({
     };
   }, [resultKey(item), needsFrontmatterStrategy]);
   const failed = isFailed(item);
-  const problem = failed || item.rerunFailure ? itemErrorText(locale, { error: item.rerunFailure?.error ?? item.error, error_code: item.rerunFailure?.error_code ?? item.errorCode, kind: item.kind }) : null;
+  const errorPayload = {
+    error: item.rerunFailure?.error ?? item.error,
+    error_code: item.rerunFailure?.error_code ?? item.errorCode,
+    kind: item.kind,
+  };
+  const problem = failed || item.rerunFailure ? itemErrorText(locale, errorPayload) : null;
+  const recoveryHint =
+    problem && item.kind === "url"
+      ? itemRecoveryHint(locale, errorPayload, {
+          desktopRelay: isDesktopRelayAvailable(),
+          clipInbox: Boolean(ctx.clipInbox),
+          browserSettings: Boolean(ctx.browserSettings),
+        })
+      : null;
   const notices = useMemo(() => groupNotices(noticeEntries(item)), [item.warnings, item.key, item.name]);
-  const cost = itemCost(item);
   const kept = keptUntil(ctx, item.finishedAt);
+  const kpiPlan = kpisForItem(item, job, { elapsed, kept });
   const url = item.kind === "url" && /^https?:\/\//i.test(item.name) ? item.name : null;
   const frontmatterStrategy = useMemo(() => {
     if (!needsFrontmatterStrategy || !result) return null;
@@ -654,21 +584,69 @@ export function ItemInspector({
     [item.kind, item.status, item.error, item.fetchStrategy, item.fetchChain, item.fetchAttempts, frontmatterStrategy],
   );
   const strategyTip = useMemo(() => (strategy ? strategyTooltipSummary(t, locale, strategy) : null), [t, locale, strategy]);
-  const request = requestOf(ctx, { inputs: [item.name], options: item.options ?? job?.options, settings: item.settings ?? (item.options ? null : job?.settings), url: item.kind === "url", origin: job?.origin ?? "web" });
+  const request = requestOf(ctx, {
+    inputs: [item.name],
+    options: item.options ?? job?.options,
+    settings: item.settings ?? (item.options ? null : job?.settings),
+    url: item.kind === "url",
+    origin: job?.origin ?? "web",
+  });
   const [requestOpen, toggleRequest] = useRequestOpen();
   const statusLabel = itemStatusLabel(t, item, glyph);
   const stateHint = itemStateHint(t, item, glyph);
-  const costPhase = itemCostPhase(item);
-  const noModelConfigured = !ctx.llmReady && item.status === "done" && !item.llmEnhanced && !item.skipped;
-  const costUnknown = cost.kind === "unknown" && costPhase === "amount";
-  const costNumeric = costPhase === "amount" && (cost.kind === "complete" || cost.kind === "partial");
-  const costLabel = itemCostText(t, item);
   const legacyOptions = !request ? optionsText(t, { options: item.options ?? job?.options }) : "";
-  const durationMs = glyph === "running" ? elapsed : item.durationMs;
-  const noticeCount = notices.reduce((sum, group) => sum + group.count, 0);
+
+  const costUnknown = kpiPlan.cost.kind === "unknown" && kpiPlan.costPhase === "amount";
+  const costNumeric = kpiPlan.costPhase === "amount" && (kpiPlan.cost.kind === "complete" || kpiPlan.cost.kind === "partial");
+  const costLabel = itemCostText(t, item);
+
+  const kpiCells: KpiCell[] = [
+    {
+      key: "status",
+      label: t.kpiStatus,
+      tone: glyph,
+      title: statusLabel,
+      value: (
+        <>
+          <StatusGlyph glyph={glyph} />
+          <span class="insp-kpi-text">{statusLabel}</span>
+        </>
+      ),
+    },
+  ];
+  if (kpiPlan.durationMs !== null) {
+    kpiCells.push({
+      key: "duration",
+      label: t.kpiDuration,
+      numeric: true,
+      value: <Duration t={t} ms={kpiPlan.durationMs} />,
+    });
+  }
+  if (kpiPlan.showCost) {
+    kpiCells.push({
+      key: "cost",
+      label: t.factCost,
+      tone: costUnknown ? "unknown" : "default",
+      title: costLabel,
+      value: (
+        <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"}>
+          {costLabel}
+        </span>
+      ),
+    });
+  }
+  if (kpiPlan.kept) {
+    kpiCells.push({
+      key: "kept",
+      label: t.factKept,
+      numeric: true,
+      value: kpiPlan.kept,
+    });
+  }
+
   return (
     <section class={peek ? "insp is-peek" : "insp"} aria-labelledby={peek ? undefined : headingId}>
-      <ActionError t={t} failure={ctx.failure?.key === item.key ? ctx.failure : null} />
+      {!peek && <ActionError t={t} failure={ctx.failure?.key === item.key ? ctx.failure : null} />}
       {!peek && (
         <header class="insp-head">
           <h2 id={headingId} class="insp-title">
@@ -678,46 +656,7 @@ export function ItemInspector({
         </header>
       )}
       <div class="insp-stack">
-        <div class="insp-kpis">
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.kpiStatus}</div>
-            <div class={`insp-kpi-val is-${glyph}`} title={statusLabel}>
-              <StatusGlyph glyph={glyph} />
-              <span class="insp-kpi-text">{statusLabel}</span>
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.kpiDuration}</div>
-            <div class="insp-kpi-val insp-kpi-num">
-              {durationMs !== null ? <Duration t={t} ms={durationMs} /> : <span class="insp-kpi-muted">—</span>}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.kpiLlmCost}</div>
-            <div class={`insp-kpi-val${costUnknown && !noModelConfigured ? " is-unknown" : ""}`}>
-              {noModelConfigured ? (
-                <>
-                  <span class="insp-kpi-text">{t.kpiLlmNotSet}</span>
-                  {ctx.admin && (
-                    <button type="button" class="inline-action insp-kpi-action" onClick={actions.openModels}>
-                      {t.configureModels}
-                    </button>
-                  )}
-                </>
-              ) : (
-                <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"} title={costLabel}>
-                  {costLabel}
-                </span>
-              )}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.factKept}</div>
-            <div class="insp-kpi-val insp-kpi-num">
-              {kept && job?.status !== "running" ? kept : <span class="insp-kpi-muted">—</span>}
-            </div>
-          </div>
-        </div>
+        <KpiStrip cells={kpiCells} />
 
         {stateHint && <p class="insp-state-hint">{stateHint}</p>}
 
@@ -743,7 +682,7 @@ export function ItemInspector({
                 {item.sizeBytes !== null && <span class="fact-dim"> {fmtBytes(item.sizeBytes)}</span>}
               </dd>
             </div>
-            {(item.models.length > 0 || (item.llmEnhanced && cost.kind !== "none")) && (
+            {(item.models.length > 0 || (item.llmEnhanced && kpiPlan.cost.kind !== "none")) && (
               <div class="insp-row">
                 <dt>{t.factModels}</dt>
                 <dd class="mono">{item.models.length ? item.models.join(", ") : t.modelsNotReported}</dd>
@@ -761,51 +700,11 @@ export function ItemInspector({
                 <dd class="insp-val-num">{fmtWhen(item.finishedAt, locale)}</dd>
               </div>
             )}
-            {strategy && strategyTip && (
+            {strategy && (
               <div class="insp-row">
                 <dt>{t.factStrategy}</dt>
                 <dd class="insp-val-strategy">
-                  <HelpTooltip
-                    text={strategyTip.srText}
-                    content={
-                      <div class="strategy-tip">
-                        <div class="strategy-tip-head">{strategyTip.heading}</div>
-                        <ol class="strategy-tip-steps" aria-hidden="true">
-                          {strategyTip.steps.map((step, index) => (
-                            <li
-                              key={`${index}-${step.strategy}`}
-                              class={step.outcome === "ok" ? "strategy-tip-row is-ok" : "strategy-tip-row is-failed"}
-                            >
-                              <span class="strategy-tip-rail">
-                                <span class="strategy-tip-node">
-                                  <Icon name={step.outcome === "ok" ? "Check" : "X"} size={10} />
-                                </span>
-                              </span>
-                              <div class="strategy-tip-content">
-                                <code class="strategy-tip-name">{step.strategy}</code>
-                                {step.reason && <span class="strategy-tip-reason">{step.reason}</span>}
-                              </div>
-                            </li>
-                          ))}
-                        </ol>
-                      </div>
-                    }
-                  >
-                    {(describedBy) => (
-                      <button
-                        type="button"
-                        class={`insp-strategy-chip${strategy.hadFallback ? " has-fallback" : ""}${strategy.failed ? " is-failed" : ""}`}
-                        aria-describedby={describedBy}
-                      >
-                        <code class="insp-strategy-code">{strategy.finalStrategy}</code>
-                        {strategy.failed && <span class="insp-strategy-tag is-failed">{t.strategyAttemptFailed}</span>}
-                        {strategy.hadFallback && <span class="insp-strategy-meta">{t.strategySteps(strategy.chain.length)}</span>}
-                        <span class="insp-strategy-icon" aria-hidden="true">
-                          <Icon name="Info" size={12} />
-                        </span>
-                      </button>
-                    )}
-                  </HelpTooltip>
+                  <StrategyFact t={t} locale={locale} strategy={strategy} />
                 </dd>
               </div>
             )}
@@ -846,6 +745,10 @@ export function ItemInspector({
                 {item.rerunFailure && !failed ? t.rerunRetained(item.rerunFailure.operation) : t.failureReasonHeading}
               </p>
               <p class="insp-diag-text">{problem.text}</p>
+              {recoveryHint && <p class="insp-diag-hint">{recoveryHint}</p>}
+              {failed && strategy?.failed && strategyTip && (
+                <StrategyStepsList t={t} steps={strategyTip.steps} heading={strategyTip.heading} variant="ledger" />
+              )}
               {problem.formats && (
                 <details class="notice-details">
                   <summary>{t.supportedFormats}</summary>
@@ -871,17 +774,11 @@ export function ItemInspector({
                 </span>
                 <span>{t.noticesTitle}</span>
               </h3>
-              <span class="insp-diag-badge">{noticeCount}</span>
             </div>
             <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where={false} />
           </section>
         )}
       </div>
-      {isPreviewable(item) && (
-        <section class="insp-section" aria-labelledby={`${headingId}-start`}>
-          <Excerpt ctx={ctx} item={item} headingId={`${headingId}-start`} onOpen={() => actions.preview(item)} />
-        </section>
-      )}
     </section>
   );
 }
@@ -892,33 +789,72 @@ export function fmtWhen(value: string, locale: Locale): string {
   return new Intl.DateTimeFormat(localeTag(locale), { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(new Date(ms));
 }
 
-/** Done, failed, converting and waiting, inside one calm header-and-track card. */
-function ProgressStrip({ t, items, meta }: { t: Dict; items: SessionItem[]; meta?: ComponentChildren }) {
+type StripState = "done" | "failed" | "skipped" | "stopped" | "running" | "queued";
+
+function keysForStripState(items: readonly SessionItem[], kind: StripState): string[] {
+  return items
+    .filter((item) => {
+      if (kind === "running") return item.status === "running";
+      if (kind === "queued") return item.status === "queued";
+      if (kind === "stopped") return isStopped(item);
+      if (kind === "failed") return isFailed(item);
+      if (kind === "skipped") return item.status === "done" && item.skipped && !isStopped(item);
+      return item.status === "done" && !item.skipped;
+    })
+    .map((item) => item.key);
+}
+
+/** Strict 6-state progress strip (skipped strictly separated from done) with optional click-to-filter legend. */
+function ProgressStrip({
+  t,
+  items,
+  meta,
+  onPick,
+}: {
+  t: Dict;
+  items: SessionItem[];
+  meta?: ComponentChildren;
+  onPick?: (keys: string[]) => void;
+}) {
   const tally = counts(items);
-  const parts: [string, number, string][] = [
-    ["done", tally.done + tally.skipped, t.statusDone],
+  const parts: [StripState, number, string][] = [
+    ["done", tally.done, t.statusDone],
     ["failed", tally.failed, t.statusFailed],
+    ["skipped", tally.skipped, t.statusSkipped],
     ["stopped", tally.stopped, t.statusStopped],
     ["running", tally.running, t.statusRunning],
     ["queued", tally.queued, t.statusQueued],
   ];
+  const visible = parts.filter(([, n]) => n > 0);
   return (
     <div class="insp-progress-card">
       <div class="insp-progress-head">
         {meta && <div class="insp-progress-meta">{meta}</div>}
-        <p class="strip-legend" aria-hidden="true">
-          {parts
-            .filter(([, n]) => n > 0)
-            .map(([kind, n, word]) => (
+        <div class="strip-legend">
+          {visible.map(([kind, n, word]) =>
+            onPick ? (
+              <button
+                key={kind}
+                type="button"
+                class={`legend-${kind} legend-btn`}
+                onClick={() => onPick(keysForStripState(items, kind))}
+              >
+                <i aria-hidden="true" />
+                {n} {word}
+              </button>
+            ) : (
               <span key={kind} class={`legend-${kind}`}>
-                <i />
+                <i aria-hidden="true" />
                 {n} {word}
               </span>
-            ))}
-        </p>
+            ),
+          )}
+        </div>
       </div>
-      <div class="strip" role="img" aria-label={parts.filter(([, n]) => n > 0).map(([, n, word]) => `${n} ${word}`).join(", ")}>
-        {parts.map(([kind, n]) => (n > 0 ? <span key={kind} class={`strip-${kind}`} style={{ flexGrow: n }} /> : null))}
+      <div class="strip" role="img" aria-label={visible.map(([, n, word]) => `${n} ${word}`).join(", ")}>
+        {visible.map(([kind, n]) => (
+          <span key={kind} class={`strip-${kind}`} style={{ flexGrow: n }} />
+        ))}
       </div>
     </div>
   );
@@ -939,21 +875,23 @@ export function JobInspector({
   actions: JobActionsApi;
   peek?: boolean;
   headingId?: string;
-  onShowItems: (keys: string[]) => void;
+  onShowItems: (keys: string[], opts?: ShowItemsOptions) => void;
 }) {
   const { t, locale } = ctx;
-  const tally = counts(items);
   const label = submissionLabel(job, items, ctx.labelWords);
-  const notices = useMemo(() => groupNotices(items.flatMap((item) => noticeEntries(item))), [items]);
-  const cost = totalCost(items);
-  const costPhase = totalCostPhase(items);
-  const costNumeric = costPhase === "amount" && (cost.kind === "complete" || cost.kind === "partial");
-  const costUnknown = cost.kind === "unknown" && costPhase === "amount";
-  const costLabel = totalCostText(t, items, cost);
-  const running = job.status === "running";
+  const notices = useMemo(
+    () => groupNotices(items.flatMap((item) => noticeEntries(item, { includeRerun: true }))),
+    [items],
+  );
+  const failureGroups = useMemo(() => groupFailures(items, locale), [items, locale]);
+  const mix = useMemo(() => strategyMix(items), [items]);
   const kept = keptUntil(ctx, job.finishedAt);
-  // How the items last ran, which a retry changes for each, when they agree; else what was asked,
-  // with a sentence under it when some of them ran with other options since.
+  const plan = kpisForJob(job, items, { kept });
+  const { tally, running } = plan;
+  const costNumeric = plan.costPhase === "amount" && (plan.cost.kind === "complete" || plan.cost.kind === "partial");
+  const costUnknown = plan.cost.kind === "unknown" && plan.costPhase === "amount";
+  const costLabel = totalCostText(t, items, plan.cost);
+
   const ran = sharedRun(items) ?? { options: job.options, settings: job.settings };
   const apart = ranApart(items);
   const preset = presetOf(ran.options);
@@ -964,12 +902,56 @@ export function JobInspector({
         requestOf(ctx, { inputs: [], options: ran.options, settings: ran.settings, url: items.some((item) => item.kind === "url"), origin: job.origin });
   const requestNote = apart ? t.requestApart : undefined;
   const legacyOptions = !request ? optionsText(t, { options: ran.options }) : "";
-  const hasCardRows = Boolean(legacyOptions) || job.origin === "cli";
-  const noticeCount = notices.reduce((sum, group) => sum + group.count, 0);
+  const hasCardRows = Boolean(legacyOptions) || job.origin === "cli" || Boolean(job.finishedAt && !running) || mix !== null;
   const [requestOpen, toggleRequest] = useRequestOpen();
+
+  const kpiCells: KpiCell[] = [
+    {
+      key: "status",
+      label: t.kpiStatus,
+      numeric: true,
+      tone: running ? "running" : plan.allDone ? "done" : tally.failed > 0 ? "failed" : "default",
+      value: `${tally.done} / ${tally.total}`,
+    },
+  ];
+  if (plan.durationMs !== null) {
+    kpiCells.push({
+      key: "duration",
+      label: t.kpiDuration,
+      numeric: true,
+      value: <Duration t={t} ms={plan.durationMs} />,
+    });
+  }
+  if (plan.showCost) {
+    kpiCells.push({
+      key: "cost",
+      label: t.factCost,
+      tone: costUnknown ? "unknown" : "default",
+      title: costLabel,
+      value: (
+        <>
+          <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"}>
+            {costLabel}
+          </span>
+          {plan.cost.kind === "unknown" && plan.cost.unknownItems > 0 && (
+            <span class="fact-dim"> · {t.costUnknownItems(plan.cost.unknownItems)}</span>
+          )}
+        </>
+      ),
+    });
+  }
+  if (plan.kept) {
+    kpiCells.push({
+      key: "kept",
+      label: t.factKept,
+      numeric: true,
+      value: plan.kept,
+    });
+  }
+
   return (
     <section class={peek ? "insp is-peek" : "insp"} aria-labelledby={peek ? undefined : headingId}>
-      <ActionError t={t} failure={ctx.failure?.key === `job:${job.jobId}` ? ctx.failure : null} />
+      {!peek && <ActionError t={t} failure={ctx.failure?.key === `job:${job.jobId}` ? ctx.failure : null} />}
       {!peek && (
         <header class="insp-head">
           <h2 id={headingId} class="insp-title">
@@ -981,47 +963,19 @@ export function JobInspector({
         <ProgressStrip
           t={t}
           items={items}
+          onPick={(keys) => keys.length > 0 && onShowItems(keys, { filterOnly: true })}
           meta={
             <>
               <Icon name="Files" size={14} />
               <span>
                 {t.itemsCount(items.length)}
                 {preset && ` · ${t.presetName(preset)}`}
-                {job.createdAt && ` · ${fmtWhen(job.createdAt, locale)}`}
               </span>
             </>
           }
         />
 
-        <div class="insp-kpis">
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.factCost}</div>
-            <div class={`insp-kpi-val${costUnknown ? " is-unknown" : ""}`}>
-              <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"} title={costLabel}>
-                {costLabel}
-              </span>
-              {cost.kind === "unknown" && cost.unknownItems > 0 && <span class="fact-dim"> · {t.costUnknownItems(cost.unknownItems)}</span>}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.factTook}</div>
-            <div class="insp-kpi-val insp-kpi-num">
-              {!running && job.durationMs !== null ? <Duration t={t} ms={job.durationMs} /> : <span class="insp-kpi-muted">—</span>}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.factFinished}</div>
-            <div class="insp-kpi-val insp-kpi-num">
-              {job.finishedAt && !running ? fmtWhen(job.finishedAt, locale) : <span class="insp-kpi-muted">—</span>}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.factKept}</div>
-            <div class="insp-kpi-val insp-kpi-num">
-              {kept && !running ? kept : <span class="insp-kpi-muted">—</span>}
-            </div>
-          </div>
-        </div>
+        <KpiStrip cells={kpiCells} />
 
         {(hasCardRows || request) && (
           <div class="insp-card">
@@ -1037,6 +991,30 @@ export function JobInspector({
                   <div class="insp-row">
                     <dt>{t.factOrigin}</dt>
                     <dd>{t.originCliLong}</dd>
+                  </div>
+                )}
+                {job.finishedAt && !running && (
+                  <div class="insp-row">
+                    <dt>{t.factFinished}</dt>
+                    <dd class="insp-val-num">{fmtWhen(job.finishedAt, locale)}</dd>
+                  </div>
+                )}
+                {mix && (
+                  <div class="insp-row">
+                    <dt>{t.factStrategy}</dt>
+                    <dd class="insp-strategy-mix">
+                      {mix.entries.map((entry) => (
+                        <span key={entry.strategy} class="insp-mix-pill">
+                          {strategyDisplayName(t, entry.strategy)} ×{entry.count}
+                        </span>
+                      ))}
+                      {mix.fallbackCount > 0 && (
+                        <span class="insp-mix-pill is-fallback">{t.strategyMixFallback(mix.fallbackCount)}</span>
+                      )}
+                      {mix.failedCount > 0 && (
+                        <span class="insp-mix-pill is-failed">{t.strategyMixFailed(mix.failedCount)}</span>
+                      )}
+                    </dd>
                   </div>
                 )}
               </dl>
@@ -1071,30 +1049,19 @@ export function JobInspector({
           </div>
         )}
 
-        {tally.failed > 0 && (
+        {failureGroups.length > 0 && (
           <section class="insp-diag is-error" aria-labelledby={`${headingId}-failed`}>
             <div class="insp-diag-head">
               <h3 id={`${headingId}-failed`} class="insp-diag-heading">
                 <StatusGlyph glyph="failed" />
                 <span>{t.failedHeading(tally.failed)}</span>
               </h3>
-              <span class="insp-diag-badge">{tally.failed}</span>
             </div>
-            <ul class="failures">
-              {items.filter(isFailed).slice(0, 8).map((item) => (
-                <li key={item.key}>
-                  <button type="button" class="failure-link" onClick={() => actions.select(item.key)}>
-                    <span class="failure-copy">
-                      <span class="failure-name">{readable(item.name)}</span>
-                      <span class="failure-why">{itemErrorText(locale, { error: item.error, error_code: item.errorCode, kind: item.kind }).text}</span>
-                    </span>
-                    <span class="failure-chevron" aria-hidden="true">
-                      <Icon name="CaretRight" size={14} />
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <FailureGroupList
+              t={t}
+              groups={failureGroups}
+              onFilter={(keys) => onShowItems(keys, { filterOnly: true })}
+            />
           </section>
         )}
 
@@ -1107,9 +1074,15 @@ export function JobInspector({
                 </span>
                 <span>{t.noticeKinds(notices.length)}</span>
               </h3>
-              <span class="insp-diag-badge">{noticeCount}</span>
             </div>
-            <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where onShow={(group) => onShowItems(group.items)} onOpen={(key) => onShowItems([key])} />
+            <NoticeList
+              t={t}
+              groups={notices}
+              docsUrl={ctx.docsUrl}
+              where
+              onShow={(group) => onShowItems(group.items, { filterOnly: true })}
+              onOpen={(key) => actions.select(key)}
+            />
           </section>
         )}
 
@@ -1155,19 +1128,82 @@ export function jobActs(ctx: InspectorContext, job: ConvJob, items: SessionItem[
 }
 
 /** Nothing selected: what the whole list adds up to, and what needs a look (A4). */
-export function Overview({ ctx, items, peek = false, onShowItems }: { ctx: InspectorContext; items: SessionItem[]; peek?: boolean; onShowItems: (keys: string[]) => void }) {
-  const { t } = ctx;
-  const tally = counts(items);
-  const notices = useMemo(() => groupNotices(items.flatMap((item) => noticeEntries(item))), [items]);
-  const cost = totalCost(items);
-  const costPhase = totalCostPhase(items);
-  const costNumeric = costPhase === "amount" && (cost.kind === "complete" || cost.kind === "partial");
-  const costUnknown = cost.kind === "unknown" && costPhase === "amount";
-  const costLabel = totalCostText(t, items, cost);
-  const noticeCount = notices.reduce((sum, group) => sum + group.count, 0);
+export function Overview({
+  ctx,
+  items,
+  peek = false,
+  onShowItems,
+}: {
+  ctx: InspectorContext;
+  items: SessionItem[];
+  peek?: boolean;
+  onShowItems: (keys: string[], opts?: ShowItemsOptions) => void;
+}) {
+  const { t, locale } = ctx;
+  const notices = useMemo(
+    () => groupNotices(items.flatMap((item) => noticeEntries(item, { includeRerun: true }))),
+    [items],
+  );
+  const failureGroups = useMemo(() => groupFailures(items, locale), [items, locale]);
+  const plan = kpisForOverview(items);
+  const { tally } = plan;
+  const costNumeric = plan.costPhase === "amount" && (plan.cost.kind === "complete" || plan.cost.kind === "partial");
+  const costUnknown = plan.cost.kind === "unknown" && plan.costPhase === "amount";
+  const costLabel = totalCostText(t, items, plan.cost);
+
   if (!items.length) return <div class="insp is-empty"><p>{t.overviewEmpty}</p></div>;
-  const doneCount = tally.done + tally.skipped;
-  const allDone = tally.failed === 0 && tally.running === 0 && tally.queued === 0 && tally.stopped === 0;
+
+  const kpiCells: KpiCell[] = [
+    {
+      key: "done",
+      label: t.statusDone,
+      numeric: true,
+      tone: plan.allDone ? "done" : "default",
+      value: `${tally.done} / ${tally.total}`,
+    },
+    {
+      key: "failed",
+      label: t.statusFailed,
+      numeric: true,
+      tone: tally.failed > 0 ? "failed" : "default",
+      value: tally.failed > 0 ? tally.failed : <span class="insp-kpi-muted">0</span>,
+    },
+    {
+      key: "notices",
+      label: t.filterNotices,
+      numeric: true,
+      tone: tally.notices > 0 ? "unknown" : "default",
+      value: tally.notices > 0 ? tally.notices : <span class="insp-kpi-muted">0</span>,
+    },
+  ];
+  if (tally.skipped > 0) {
+    kpiCells.push({
+      key: "skipped",
+      label: t.statusSkipped,
+      numeric: true,
+      tone: "skipped",
+      value: tally.skipped,
+    });
+  }
+  if (plan.showCost) {
+    kpiCells.push({
+      key: "cost",
+      label: t.factCost,
+      tone: costUnknown ? "unknown" : "default",
+      title: costLabel,
+      value: (
+        <>
+          <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"}>
+            {costLabel}
+          </span>
+          {plan.cost.kind === "unknown" && plan.cost.unknownItems > 0 && (
+            <span class="fact-dim"> · {t.costUnknownItems(plan.cost.unknownItems)}</span>
+          )}
+        </>
+      ),
+    });
+  }
+
   return (
     <section class={peek ? "insp is-overview is-peek" : "insp is-overview"} aria-labelledby={peek ? undefined : "overview-title"}>
       {!peek && (
@@ -1178,48 +1214,29 @@ export function Overview({ ctx, items, peek = false, onShowItems }: { ctx: Inspe
         </header>
       )}
       <div class="insp-stack">
-        <ProgressStrip t={t} items={items} meta={<span>{t.selectHint}</span>} />
+        <ProgressStrip
+          t={t}
+          items={items}
+          meta={<span>{t.itemsCount(items.length)}</span>}
+          onPick={(keys) => keys.length > 0 && onShowItems(keys, { filterOnly: true })}
+        />
 
-        <div class="insp-kpis">
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.statusDone}</div>
-            <div class={`insp-kpi-val insp-kpi-num${allDone ? " is-done" : ""}`}>
-              {doneCount} / {tally.total}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.statusFailed}</div>
-            <div class={`insp-kpi-val insp-kpi-num${tally.failed > 0 ? " is-failed" : ""}`}>
-              {tally.failed > 0 ? tally.failed : <span class="insp-kpi-muted">0</span>}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.filterNotices}</div>
-            <div class={`insp-kpi-val insp-kpi-num${tally.notices > 0 ? " is-unknown" : ""}`}>
-              {tally.notices > 0 ? tally.notices : <span class="insp-kpi-muted">0</span>}
-            </div>
-          </div>
-          <div class="insp-kpi">
-            <div class="insp-kpi-label">{t.factCost}</div>
-            <div class={`insp-kpi-val${costUnknown ? " is-unknown" : ""}`}>
-              <span class={costNumeric ? "mono insp-kpi-cost" : costUnknown ? "insp-kpi-cost" : "insp-kpi-cost is-desc"} title={costLabel}>
-                {costLabel}
-              </span>
-              {cost.kind === "unknown" && cost.unknownItems > 0 && <span class="fact-dim"> · {t.costUnknownItems(cost.unknownItems)}</span>}
-            </div>
-          </div>
-        </div>
+        <KpiStrip cells={kpiCells} />
 
-        {tally.failed > 0 && (
-          <button
-            type="button"
-            class="insp-diag is-error is-banner is-action"
-            onClick={() => onShowItems(items.filter(isFailed).map((item) => item.key))}
-          >
-            <StatusGlyph glyph="failed" />
-            <span class="insp-banner-label">{t.failedHeading(tally.failed)}</span>
-            <Icon name="CaretRight" size={14} />
-          </button>
+        {failureGroups.length > 0 && (
+          <section class="insp-diag is-error" aria-labelledby="overview-failed">
+            <div class="insp-diag-head">
+              <h3 id="overview-failed" class="insp-diag-heading">
+                <StatusGlyph glyph="failed" />
+                <span>{t.failedHeading(tally.failed)}</span>
+              </h3>
+            </div>
+            <FailureGroupList
+              t={t}
+              groups={failureGroups}
+              onFilter={(keys) => onShowItems(keys, { filterOnly: true })}
+            />
+          </section>
         )}
 
         {notices.length > 0 && (
@@ -1231,9 +1248,15 @@ export function Overview({ ctx, items, peek = false, onShowItems }: { ctx: Inspe
                 </span>
                 <span>{t.noticeKinds(notices.length)}</span>
               </h3>
-              <span class="insp-diag-badge">{noticeCount}</span>
             </div>
-            <NoticeList t={t} groups={notices} docsUrl={ctx.docsUrl} where onShow={(group) => onShowItems(group.items)} onOpen={(key) => onShowItems([key])} />
+            <NoticeList
+              t={t}
+              groups={notices}
+              docsUrl={ctx.docsUrl}
+              where
+              onShow={(group) => onShowItems(group.items, { filterOnly: true })}
+              onOpen={(key) => onShowItems([key])}
+            />
           </section>
         )}
       </div>

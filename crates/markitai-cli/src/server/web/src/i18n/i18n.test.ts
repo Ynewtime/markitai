@@ -223,7 +223,7 @@ test("item errors are localized by code or shape, keeping the original wording",
     assert.equal(result.detail, item.error, String(item.error));
   }
   assert.equal(itemErrorText("en", { error: "cancelled (stopped by request)" }).hint, true);
-  assert.deepEqual(itemErrorText("en", { error: "something entirely new" }), { text: "something entirely new", detail: "", hint: false, formats: "" });
+  assert.deepEqual(itemErrorText("en", { error: "something entirely new" }), { text: "something entirely new", detail: "", hint: false, formats: "", cause: null });
   const unsupported = itemErrorText("en", { error: "Unsupported file format: '.xyz'. Supported extensions: .csv .docx.", error_code: "unsupported" });
   assert.equal(unsupported.text, "This file type is not supported: '.xyz'.");
   assert.equal(unsupported.formats, ".csv .docx");
@@ -257,7 +257,7 @@ test("site verification, login, Cloudflare, and anti-bot fetch refusals show act
     ],
     [
       "Medium refuses automated clients behind a Cloudflare bot check; open the page in your browser and save it (File > Save Page As…, 'Webpage, HTML Only'), then convert the saved file; the remote services tried failed (HTTP 502)",
-      "errPageAntiBot",
+      "errPageCloudflareNoStatus",
     ],
     [
       "HTTP 403 for https://example.com/private: the site refused access; it may block automated clients or need a login",
@@ -595,26 +595,24 @@ test("sidebar Config item uses concise labels distinct from the Settings heading
   }
 });
 
-test("sidebar Access item uses concise labels while keeping the Access page H1 explicit", () => {
-  assert.equal(en.navAccess, "Access");
-  assert.equal(zh.navAccess, "访问");
-  assert.equal(ja.navAccess, "アクセス");
+test("sidebar Access and Appearance items match page H1 labels across en, zh, and ja", () => {
   assert.equal(en.accessTitle, "Access token");
   assert.equal(zh.accessTitle, "访问令牌");
   assert.equal(ja.accessTitle, "アクセストークン");
-  const settingsPage = read("../components/settings-page.tsx", new URL(import.meta.url));
-  assert.match(settingsPage, /<h1 id="access-title">\{t\.accessTitle\}<\/h1>/);
-  const shell = read("../components/shell.tsx", new URL(import.meta.url));
-  assert.match(shell, /access: t\.navAccess/);
+  assert.equal(en.navAppearance, "Appearance");
+  assert.equal(zh.navAppearance, "外观");
+  assert.equal(ja.navAppearance, "外観");
+  assert.equal(zh.settingsTitle, "设置");
 });
 
-test("conversion strategy and built-in browser auto-fallback copy is localized in en, zh, and ja", () => {
-  assert.equal(en.factStrategy, "Strategy");
-  assert.equal(zh.factStrategy, "转换策略");
-  assert.equal(ja.factStrategy, "変換方式");
+test("fetch strategy and built-in browser auto-fallback copy is localized in en, zh, and ja", () => {
+  assert.equal(en.factStrategy, "Fetch strategy");
+  assert.equal(zh.factStrategy, "抓取方式");
+  assert.equal(ja.factStrategy, "取得方法");
   assert.equal(en.strategyChainHeading, "Fetch strategy");
-  assert.equal(zh.strategyChainHeading, "转换策略");
-  assert.equal(zh.strategyChainFailedHeading, "已尝试策略");
+  assert.equal(zh.strategyChainHeading, "抓取方式");
+  assert.equal(ja.strategyChainHeading, "取得方法");
+  assert.equal(zh.strategyChainFailedHeading, "已尝试方式");
   assert.equal(en.strategyChainFailedHeading, "Attempted strategies");
   assert.equal(en.configRelayAutoFallbackTitle, "Built-in browser auto-fallback");
   assert.equal(zh.configRelayAutoFallbackTitle, "内置浏览器自动回退");

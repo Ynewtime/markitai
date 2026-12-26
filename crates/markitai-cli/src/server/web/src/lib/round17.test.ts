@@ -78,13 +78,13 @@ test("the version line is the version, the commit and the build time, without th
 });
 
 test("page lists read as ranges", () => {
-  assert.equal(pageRanges([3, 1, 2, 5, 7, 8, 9, 9]), "1–3, 5, 7–9");
+  assert.equal(pageRanges([3, 1, 2, 5, 7, 8, 9, 9]), "1-3, 5, 7-9");
   assert.equal(pageRanges([4, 5]), "4, 5");
   assert.equal(pageRanges([]), "");
   assert.deepEqual(parsePages("1–3, 5, 8-9"), [1, 2, 3, 5, 8, 9]);
   const all = Array.from({ length: 491 }, (_, index) => index + 1).join(", ");
-  assert.equal(compressPageLists(`491 pages look scanned (pages ${all}); consider re-running`), "491 pages look scanned (pages 1–491); consider re-running");
-  assert.equal(compressPageLists("pages 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 20, 21, 22"), "pages 1–12, 15, 20–22");
+  assert.equal(compressPageLists(`491 pages look scanned (pages ${all}); consider re-running`), "491 pages look scanned (pages 1-491); consider re-running");
+  assert.equal(compressPageLists("pages 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 20, 21, 22"), "pages 1-12, 15, 20-22");
   assert.equal(compressPageLists("page 4 and 7 items"), "page 4 and 7 items");
 });
 
@@ -108,26 +108,26 @@ test("a scanned PDF is said plainly, with the one action, from either backend's 
   // Without the document's page count, an unbroken run from page 1 reads as a scan too (Python 1.3.0's wording)…
   const [old] = groupNotices([item(python)]);
   assert.equal(old?.kind, "pdf_scanned");
-  assert.ok(old!.samples.every((sample) => !sample.includes("1, 2, 3") && sample.includes("pages 1–491")));
+  assert.ok(old!.samples.every((sample) => !sample.includes("1, 2, 3") && sample.includes("pages 1-491")));
   // …but a short run, or one with gaps, names its pages, as ranges, with the same action.
   const [gaps] = groupNotices([item("[PDF] atlas.pdf: 4 pages look scanned/garbled (pages 1, 2, 3, 7); consider re-running with --ocr")]);
   assert.equal(gaps?.kind, "pdf_ocr_pages");
-  assert.equal(en.noticeTitle(gaps!.kind, gaps!.count, gaps!.models, gaps!.sample, gaps!.pages), "Pages 1–3, 7 have no readable text: turn on OCR and convert again to read them");
+  assert.equal(en.noticeTitle(gaps!.kind, gaps!.count, gaps!.models, gaps!.sample, gaps!.pages), "Pages 1-3, 7 have no readable text: turn on OCR and convert again to read them");
 });
 
 test("some pages without text are named as ranges, also from one warning per page", () => {
   const rust = "PDF pages 3–5, 9 (4 of 120): native text was not recovered (scanned); OCR is required for these pages.";
   const [group] = groupNotices([item(rust)]);
   assert.equal(group?.kind, "pdf_ocr_pages");
-  assert.deepEqual(group?.pages, { ranges: "3–5, 9", count: 4, total: 120 });
-  assert.equal(en.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), "Pages 3–5, 9 (4 of 120) have no readable text: turn on OCR and convert again to read them");
-  assert.match(zh.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), /^第 3–5, 9 页（共 120 页中的 4 页）没有可读文字/);
+  assert.deepEqual(group?.pages, { ranges: "3-5, 9", count: 4, total: 120 });
+  assert.equal(en.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), "Pages 3-5, 9 (4 of 120) have no readable text: turn on OCR and convert again to read them");
+  assert.match(zh.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), /^第 3-5, 9 页（共 120 页中的 4 页）没有可读文字/);
   // Older Rust: a line per page.
   const older = [1, 2, 3, 7].map((page) => item(`PDF page ${page}: native text was not recovered (scanned); OCR is required for this page.`));
   const [joined] = groupNotices(older);
   assert.equal(joined?.kind, "pdf_ocr_pages");
-  assert.equal(joined?.pages?.ranges, "1–3, 7");
-  assert.deepEqual(joined?.samples, ["PDF pages 1–3, 7: native text was not recovered (scanned); OCR is required for these pages."]);
+  assert.equal(joined?.pages?.ranges, "1-3, 7");
+  assert.deepEqual(joined?.samples, ["PDF pages 1-3, 7: native text was not recovered (scanned); OCR is required for these pages."]);
   // Two documents: counted, not merged.
   const two = groupNotices([item(rust), item("PDF page 2 (1 of 9): native text was not recovered (garbled); OCR is required for this page.", "j/b", "b.pdf")]);
   assert.equal(two[0]?.count, 2);
@@ -136,8 +136,8 @@ test("some pages without text are named as ranges, also from one warning per pag
   // Any other warning repeated page by page reads as one, with its pages.
   const charts = groupNotices([4, 5, 6].map((page) => item(`PDF page ${page}: chart placement could not be verified; original text is retained.`)));
   assert.equal(charts.length, 1);
-  assert.equal(charts[0]?.sample, "PDF pages 4–6: chart placement could not be verified; original text is retained.");
-  assert.deepEqual(charts[0]?.pages, { ranges: "4–6", count: 3, total: null });
+  assert.equal(charts[0]?.sample, "PDF pages 4-6: chart placement could not be verified; original text is retained.");
+  assert.deepEqual(charts[0]?.pages, { ranges: "4-6", count: 3, total: null });
 });
 
 test("a model answer a guard refused is explained in plain words", () => {

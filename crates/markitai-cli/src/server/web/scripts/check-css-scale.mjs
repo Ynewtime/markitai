@@ -3,9 +3,11 @@
 // Values come from the token block itself; a new value needs a token first.
 //
 //   bun scripts/check-css-scale.mjs [path/to/app.css]
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const webDir = fileURLToPath(new URL("..", import.meta.url));
 const file = process.argv[2] ?? fileURLToPath(new URL("../src/styles/app.css", import.meta.url));
 const source = readFileSync(file, "utf8");
 const css = source.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, " "));
@@ -73,6 +75,116 @@ for (const [pattern, label] of [
   [/\[hidden\]\s*\{[^}]*display:\s*none/, "[hidden]"],
 ]) {
   if (!pattern.test(css)) problems.push(`${file}: the reset is missing ${label}`);
+}
+
+// Guard 1 (P8/P9): Viewport width `@media` breakpoints must stay locked to 760px / 761px ONLY.
+for (const m of css.matchAll(/@media\s+([^{]+)\{/g)) {
+  const prelude = m[1];
+  for (const w of prelude.matchAll(/(?:min|max)-width\s*:\s*(\d+)px/g)) {
+    const px = Number(w[1]);
+    if (px !== 760 && px !== 761) {
+      problems.push(`${file}:${lineOf(m.index ?? 0)}: viewport @media breakpoint ${px}px is outside the single 760px/761px shell tier`);
+    }
+  }
+}
+
+// Guard 2 (P8/P9): Forbid `container-type` / `container:` on scrolling panes (WebKit scroll reset bug).
+const FORBIDDEN_CONTAINER_SEL = /(?:\.main-col|#main|\.pane|\.peek-details)(?=[\s,{:.#[]|$)/;
+for (const m of css.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+  const selector = m[1].trim();
+  const body = m[2];
+  if (!/\bcontainer(?:-type)?\s*:/.test(body)) continue;
+  if (FORBIDDEN_CONTAINER_SEL.test(selector)) {
+    problems.push(`${file}:${lineOf(m.index ?? 0)}: container-type is forbidden on scrolling pane selector "${selector}"`);
+  }
+}
+
+// Guard 3 (P6/P9): Dead CSS class detector against production web sources (`src/`, `public/`).
+if (process.argv[2] === undefined) {
+  function walkProd(dir, out = []) {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name);
+      if (statSync(full).isDirectory()) {
+        walkProd(full, out);
+        continue;
+      }
+      if (name.endsWith(".test.ts") || name.endsWith(".css")) continue;
+      if (/\.(ts|tsx|js|mjs|html)$/.test(name)) out.push(full);
+    }
+    return out;
+  }
+  const prodCorpus = [
+    ...walkProd(join(webDir, "src")),
+    ...walkProd(join(webDir, "public")),
+  ]
+    .map((f) => readFileSync(f, "utf8"))
+    .join("\n");
+
+  const DYNAMIC_CLASS_PREFIXES = [
+    "is-",
+    "has-",
+    "legend-",
+    "strip-",
+    "json-",
+    "tok-",
+    "katex",
+    "pele",
+    "hljs",
+    "mermaid",
+    "callout",
+    "language-",
+    "task-list",
+    "footnote",
+    "math-",
+    "pdfv-",
+    "status-",
+    "tone-",
+    "md-",
+  ];
+  const ALLOWED_RUNTIME_CLASSES = new Set([
+    "sr-only",
+    "print-host",
+    "print-page",
+    "print-head",
+    "print-foot",
+    "print-body",
+    "print-title",
+    "print-source",
+    "table-wrap",
+    "table-scroll",
+    "code-block",
+    "code-wrap",
+    "code-head",
+    "code-lang",
+    "code-copy",
+    "diagram",
+    "diagram-svg",
+    "diagram-note",
+    "diagram-err",
+    "diagram-code",
+    "anchor",
+    "mark-hit",
+    "find-mark",
+    "find-mark-active",
+    "skip-link",
+  ]);
+
+  const seenDead = new Set();
+  for (const m of css.matchAll(/([^{}@]+)\{/g)) {
+    const sel = m[1].trim();
+    if (!sel || sel.startsWith("@")) continue;
+    for (const cm of sel.matchAll(/\.([a-z][a-z0-9_-]*)/g)) {
+      const cls = cm[1];
+      if (seenDead.has(cls)) continue;
+      if (ALLOWED_RUNTIME_CLASSES.has(cls)) continue;
+      if (DYNAMIC_CLASS_PREFIXES.some((p) => cls.startsWith(p))) continue;
+      const re = new RegExp(`(?<![\\w-])${cls.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`);
+      if (!re.test(prodCorpus)) {
+        seenDead.add(cls);
+        problems.push(`${file}:${lineOf(m.index ?? 0)}: unused CSS class ".${cls}" (not referenced in src/ or public/)`);
+      }
+    }
+  }
 }
 
 if (problems.length) {

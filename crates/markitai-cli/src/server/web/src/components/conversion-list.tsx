@@ -20,6 +20,7 @@ import { normalizeJobLabel } from "../api/client.ts";
 import type { Dict } from "../i18n/index.ts";
 import { checkState, counts, deletable, isGroup, jobKey, navigationOrder, presetOf, submissionDurationMs, submissionLabel, type CheckState, type ConvJob, type Submission } from "../lib/conversions.ts";
 import { fmtDateTime, timestampMs } from "../lib/format.ts";
+import { isImeKey } from "../lib/keys.ts";
 import { groupNotices, rowWarnings, rowEntries } from "../lib/notices.ts";
 import type { SessionItem } from "../lib/session.ts";
 import { NameText } from "./file-name.tsx";
@@ -531,11 +532,12 @@ export function ConversionList({
                           }}
                           onBlur={() => void commitRename(job.jobId, job.label, false)}
                           onKeyDown={(event) => {
+                            if (isImeKey(event)) return;
                             if (event.key === "Escape") {
                               event.preventDefault();
                               event.stopPropagation();
                               cancelRename(job.jobId);
-                            } else if (event.key === "Enter" && !event.isComposing) {
+                            } else if (event.key === "Enter") {
                               event.preventDefault();
                               event.stopPropagation();
                               void commitRename(job.jobId, job.label, true);

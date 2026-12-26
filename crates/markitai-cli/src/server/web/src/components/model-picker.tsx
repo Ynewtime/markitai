@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { DefaultSource, Deployment, ModelCandidate, ReasoningEffort } from "../api/types.ts";
 import type { Dict } from "../i18n/index.ts";
+import { isImeKey } from "../lib/keys.ts";
 import { manualModelId, parseWeight, pickerRows, stepWeight, WEIGHT_MAX, WEIGHT_PLACEHOLDER } from "../lib/models.ts";
 import { REASONING_EFFORTS } from "../lib/provider-catalog.ts";
 import { InfoTip } from "./help-tooltip.tsx";
@@ -216,7 +217,7 @@ export function ModelPicker({
                 placeholder={provider === "azure" ? t.azureDeploymentPh : t.manualModelPh}
                 onInput={(event) => setManual(event.currentTarget.value)}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter") {
+                  if (event.key === "Enter" && !isImeKey(event)) {
                     event.preventDefault();
                     addManual();
                   }

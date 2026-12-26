@@ -69,7 +69,16 @@ export function ActionMenu({
   const items = () => [...(root.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)') ?? [])];
   useEffect(() => {
     if (!open) return;
-    const pop = pushLayer({ id: `action-menu-${layerId}`, kind: "menu", modal: false, getHost: () => root.current, dismiss: () => setOpen(false) });
+    const pop = pushLayer({
+      id: `action-menu-${layerId}`,
+      kind: "menu",
+      modal: false,
+      getHost: () => root.current,
+      dismiss: () => {
+        setOpen(false);
+        trigger.current?.focus();
+      },
+    });
     requestAnimationFrame(() => items()[0]?.focus());
     const away = (event: PointerEvent) => {
       const target = event.target as Element | null;

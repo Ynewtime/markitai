@@ -6,6 +6,7 @@
 // the field open, leaving it reverts; ArrowUp/ArrowDown step within 0–100.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Dict } from "../i18n/index.ts";
+import { isImeKey } from "../lib/keys.ts";
 import { parseWeight, stepWeight, WEIGHT_PLACEHOLDER } from "../lib/models.ts";
 
 
@@ -132,6 +133,7 @@ export function WeightPill({
           setInvalid(false);
         }}
         onKeyDown={(event) => {
+          if (isImeKey(event)) return;
           if (event.key === "Enter") {
             event.preventDefault();
             void commit(true);

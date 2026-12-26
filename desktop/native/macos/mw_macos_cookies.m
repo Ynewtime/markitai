@@ -496,6 +496,7 @@ NSDictionary *mw_chrome_list_sites_in(NSString *appSupportDir, NSString *profile
         @"ok": @YES,
         @"profileId": profileId ?: @"",
         @"sites": sites,
+        @"maxDomains": @(MW_MAX_IMPORT_DOMAINS),
     };
 }
 
@@ -650,13 +651,25 @@ void mw_chrome_import_cookies_in(NSString *appSupportDir,
         if (d.length > 0 && ![seenDomains containsObject:d]) {
             [seenDomains addObject:d];
             [cleanDomains addObject:d];
-            if (cleanDomains.count >= MW_MAX_IMPORT_DOMAINS) break;
         }
     }
 
     if (cleanDomains.count == 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             completion(@{ @"ok": @NO, @"errorCode": @"no_domains", @"importedCount": @0, @"domains": @[] });
+        });
+        return;
+    }
+
+    if (cleanDomains.count > MW_MAX_IMPORT_DOMAINS) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(@{
+                @"ok": @NO,
+                @"errorCode": @"too_many_domains",
+                @"maxDomains": @(MW_MAX_IMPORT_DOMAINS),
+                @"importedCount": @0,
+                @"domains": @[],
+            });
         });
         return;
     }

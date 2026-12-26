@@ -10,6 +10,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef } from "preact/h
 import type { Dict } from "../i18n/index.ts";
 import { isTopLayer, pushLayer } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
+import { Switch } from "./switch.tsx";
 
 export const PDF_FURNITURE_KEY = "markitai.pdf.custom-header-footer";
 
@@ -106,15 +107,7 @@ export function PdfExportCard({
       close(false);
     };
     const keys = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        if (!isTopLayer(layerId)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        close();
-        return;
-      }
-      // Focus stays in the card while it is open.
+      // Escape is owned by LayerStack; keep Tab trapped inside the card while it is topmost.
       if (event.key !== "Tab" || !isTopLayer(layerId) || !card.current) return;
       const nodes = [...card.current.querySelectorAll<HTMLElement>("button:not(:disabled)")];
       const first = nodes[0];
@@ -149,15 +142,7 @@ export function PdfExportCard({
       <div class="pdf-card-option">
         <label class="pdf-card-row" for="pdf-card-furniture">
           <span>{t.pdfCustomHeaderFooter}</span>
-          <button
-            id="pdf-card-furniture"
-            type="button"
-            role="switch"
-            aria-checked={furniture}
-            aria-describedby="pdf-card-hint"
-            class={furniture ? "switch is-on" : "switch"}
-            onClick={onToggle}
-          />
+          <Switch id="pdf-card-furniture" checked={furniture} ariaDescribedBy="pdf-card-hint" onChange={() => onToggle()} />
         </label>
         <p id="pdf-card-hint" class="pdf-card-hint">
           {/* The words carry their own space between sentences (none in Chinese or Japanese). */}

@@ -10,7 +10,6 @@ import type { Dict, Locale } from "../i18n/index.ts";
 import { checkable, checkState, counts, deletable, FILTERS, isFailed, isGroup, isJobKey, isStopped, itemOrder, sortSubmissions, submissionLabel, submissions, toggleAll, type ConvJob, type Filter, type LabelWords, type SortDir, type SortKey } from "../lib/conversions.ts";
 import { planBatchDelete, remainingChecked } from "../lib/delete-batch.ts";
 import { readable } from "../lib/format.ts";
-import { groupNotices, noticeEntries } from "../lib/notices.ts";
 import { isDesktopRelayAvailable } from "../lib/page-capture.ts";
 import { extractBaseDomain } from "../lib/relay-session.ts";
 import { listEntry, SUMMARY_ENTRY, type PaneMode } from "../lib/route.ts";
@@ -21,7 +20,7 @@ import { ContextMenu } from "./context-menu.tsx";
 import { ConfirmDialog } from "../ui/confirm-dialog.tsx";
 import { ConversionList, rowId, SelectAll } from "./conversion-list.tsx";
 import { Icon, SelectModeIcon } from "./icons.tsx";
-import { ItemInspector, itemActs, JobInspector, jobActs, Overview, stopAct, type ActSet, type InspectorContext, type ItemActionsApi, type JobActionsApi } from "./inspector.tsx";
+import { ItemInspector, itemActs, JobInspector, jobActs, Overview, stopAct, type ActSet, type InspectorContext, type ItemActionsApi, type JobActionsApi, type ShowItemsOptions } from "./inspector.tsx";
 import type { IconName } from "./icon-paths.ts";
 import { Peek, type PeekTab } from "./peek.tsx";
 import { StateBlock, type StateAction } from "./state-block.tsx";
@@ -72,7 +71,7 @@ export interface ConversionsPageProps {
   onToggleAllGroups: (jobIds: string[], open: boolean) => void;
   /** Rename an existing batch submission (`PATCH /api/jobs/{id}`), or undefined when unsupported. */
   onRenameGroup?: (jobId: string, label: string | null) => Promise<boolean>;
-  onShowItems: (keys: string[]) => void;
+  onShowItems: (keys: string[], opts?: ShowItemsOptions) => void;
   /** The list shows only these items (a notice's "Show items"), or all when null. */
   only: string[] | null;
   onOnly: (keys: string[] | null) => void;
@@ -125,11 +124,39 @@ export function ConversionsPage(props: ConversionsPageProps) {
     setCtxMenu({ key, x: event.clientX, y: event.clientY });
   }, []);
   const groupIds = useMemo(() => list.filter(isGroup).map((submission) => submission.job.jobId), [list]);
-  const collapsed = useMemo(() => new Set(groupIds.filter((id) => !expanded.has(id))), [groupIds, expanded]);
-  const allGroupsExpanded = groupIds.length > 0 && groupIds.every((id) => expanded.has(id));
+  const [subsetCollapsed, setSubsetCollapsed] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    setSubsetCollapsed(new Set());
+  }, [props.only]);
+  const collapsed = useMemo(
+    () =>
+      onlySet !== null
+        ? new Set(groupIds.filter((id) => subsetCollapsed.has(id)))
+        : new Set(groupIds.filter((id) => !expanded.has(id))),
+    [groupIds, expanded, onlySet, subsetCollapsed],
+  );
+  const allGroupsExpanded = groupIds.length > 0 && groupIds.every((id) => !collapsed.has(id));
+  const toggleGroup = (jobId: string) => {
+    if (onlySet !== null) {
+      setSubsetCollapsed((prev) => {
+        const next = new Set(prev);
+        if (next.has(jobId)) next.delete(jobId);
+        else next.add(jobId);
+        return next;
+      });
+      return;
+    }
+    props.onToggleGroup(jobId);
+  };
+  const toggleAllGroups = (ids: string[], expand: boolean) => {
+    if (onlySet !== null) {
+      setSubsetCollapsed(expand ? new Set() : new Set(ids));
+      return;
+    }
+    props.onToggleAllGroups(ids, expand);
+  };
   const order = useMemo(() => itemOrder(list), [list]);
   const tally = useMemo(() => counts(items), [items]);
-  const kinds = useMemo(() => groupNotices(items.flatMap((item) => noticeEntries(item))).length, [items]);
   const selectedItem = selected !== null && !isJobKey(selected) ? (items.find((item) => item.key === selected) ?? null) : null;
   const selectedJobId = selected !== null && isJobKey(selected) ? selected.slice(4) : null;
   const selectedJob = selectedJobId !== null ? (jobs[selectedJobId] ?? null) : null;
@@ -148,10 +175,10 @@ export function ConversionsPage(props: ConversionsPageProps) {
     return () => window.removeEventListener("popstate", follow);
   }, []);
 
-  /** Several items are the list narrowed to them (a history entry over the window's), so the window closes. */
-  const showItems = (keys: string[]) => {
-    if (keys.length > 1) setOverview(false);
-    props.onShowItems(keys);
+  /** Several items (or explicit filterOnly intent) narrow the list (a history entry over the window's), so the window closes. */
+  const showItems = (keys: string[], opts?: ShowItemsOptions) => {
+    if (opts?.filterOnly || keys.length > 1) setOverview(false);
+    props.onShowItems(keys, opts);
   };
 
   /** Close the window and give the keyboard back to the row it was opened from. */
@@ -237,6 +264,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
       originalCapture={props.originalCapture}
       supervised={props.supervised}
       originals={props.compareAvailable}
+      itemArchive={ctx.itemArchive === true}
       excerpts={ctx.excerpts}
       onDownloadAll={selectedItem ? props.downloadAll(selectedItem) : null}
       acts={acts()}
@@ -480,14 +508,14 @@ export function ConversionsPage(props: ConversionsPageProps) {
   const hasCols = items.length > 0 && list.length > 0;
   return (
     <div class="page conversions">
-      <div class={`conv-sticky${items.length > 0 ? " has-items" : ""}${hasCols ? " has-cols" : ""}`}>
+      <div class={`conv-sticky${items.length > 0 ? " has-items" : ""}${hasCols ? " has-cols" : ""}`} data-overlay-avoid="">
         <header class="page-head conv-head">
           <div class="conv-title">
             <h1>{t.conversions}</h1>
             {!unloaded && !empty && (
               <div class="conv-summary">
                 <span aria-live="polite">{summaryText(t, items)}</span>
-                {(kinds > 0 || tally.failed > 0) && (
+                {items.length > 0 && (
                   <button type="button" class="text-link" onClick={() => (props.onSelect(null), history.pushState({ wb: SUMMARY_ENTRY, only: props.only ?? undefined }, "", location.href), setOverview(true))}>
                     {t.overviewLink}
                   </button>
@@ -502,23 +530,25 @@ export function ConversionsPage(props: ConversionsPageProps) {
               {t.stopRemaining}
             </button>
           )}
-          <div class="head-actions">
-            <button type="button" class="btn btn-primary" onClick={props.onNewConversion}>
-              <Icon name="Plus" size={14} />
-              {t.newConversion}
-            </button>
-            {items.length > 0 && (
-              <ActionMenu
-                label={t.moreActions}
-                actions={[
-                  { key: "zip", label: t.downloadAllZip, icon: "DownloadSimple" as const, run: props.head.onZip, disabled: !props.head.canZip },
-                  ...(props.head.retryable > 0
-                    ? [{ key: "retry", label: t.retryFailedN(props.head.retryable), icon: "ArrowCounterClockwise" as const, run: props.head.onRetry, disabled: props.head.retrying }]
-                    : []),
-                ]}
-              />
-            )}
-          </div>
+          {!empty && (
+            <div class="head-actions">
+              <button type="button" class="btn btn-primary" onClick={props.onNewConversion}>
+                <Icon name="Plus" size={14} />
+                {t.newConversion}
+              </button>
+              {items.length > 0 && (
+                <ActionMenu
+                  label={t.moreActions}
+                  actions={[
+                    { key: "zip", label: t.downloadAllZip, icon: "DownloadSimple" as const, run: props.head.onZip, disabled: !props.head.canZip },
+                    ...(props.head.retryable > 0
+                      ? [{ key: "retry", label: t.retryFailedN(props.head.retryable), icon: "ArrowCounterClockwise" as const, run: props.head.onRetry, disabled: props.head.retrying }]
+                      : []),
+                  ]}
+                />
+              )}
+            </div>
+          )}
         </header>
         {items.length > 0 && (
           <div class="toolbar">
@@ -540,7 +570,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
                 class="icon-btn toolbar-toggle-groups"
                 title={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
                 aria-label={allGroupsExpanded ? t.collapseAllGroups : t.expandAllGroups}
-                onClick={() => props.onToggleAllGroups(groupIds, !allGroupsExpanded)}
+                onClick={() => toggleAllGroups(groupIds, !allGroupsExpanded)}
               >
                 <Icon name={allGroupsExpanded ? "ArrowsInSimple" : "ArrowsOutSimple"} size={15} />
               </button>
@@ -635,7 +665,7 @@ export function ConversionsPage(props: ConversionsPageProps) {
               contextKey={ctxMenu?.key ?? ctxDelete?.key ?? null}
               labelWords={props.labelWords}
               onSelect={(key, from) => props.onSelect(key, from)}
-              onToggle={props.onToggleGroup}
+              onToggle={toggleGroup}
               onOpen={(key) => {
                 const item = items.find((candidate) => candidate.key === key);
                 if (item) props.itemActions.preview(item);

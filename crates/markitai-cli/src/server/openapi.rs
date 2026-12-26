@@ -308,9 +308,13 @@ mod tests {
             "batch_delete",
             "user_models",
             "user_config",
+            "fetch_attempt_report",
         ] {
             assert!(properties.contains(feature), "{feature}");
         }
+        let access = &document["components"]["schemas"]["Capabilities"]["properties"]["access"];
+        assert_eq!(access["required"], serde_json::json!(["role"]));
+        assert_eq!(access["properties"]["auth_required"]["type"], "boolean");
     }
 
     #[tokio::test]
@@ -362,6 +366,10 @@ mod tests {
         assert_eq!(
             attempt["properties"]["outcome"]["enum"],
             serde_json::json!(["ok", "failed"])
+        );
+        assert_eq!(
+            attempt["properties"]["code"]["type"],
+            serde_json::json!(["string", "null"])
         );
         assert_eq!(
             attempt["properties"]["reason"]["type"],

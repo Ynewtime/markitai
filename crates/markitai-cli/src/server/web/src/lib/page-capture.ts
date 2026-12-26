@@ -166,20 +166,22 @@ export function postDesktopMessage(method: string, args: unknown[]): boolean {
 }
 
 /** Ask the native Desktop shell to open the embedded right-side browser pane (optionally at `rawUrl`
- * bound to an explicit `operationId` and `intent`). */
+ * bound to an explicit `operationId`, `intent`, and optional `reason` such as `"verification_required"`). */
 export function openDesktopRelay(
   rawUrl?: string,
   operationId = "",
   intent: "browse" | "retry" | "stage" = "browse",
+  reason?: "verification_required",
 ): boolean {
   if (!isDesktopRelayAvailable()) return false;
+  const args = (target: string): unknown[] => (reason ? [target, operationId, intent, reason] : [target, operationId, intent]);
   if (!rawUrl || !rawUrl.trim()) {
-    return postDesktopMessage("OpenRelay", ["", operationId, intent]);
+    return postDesktopMessage("OpenRelay", args(""));
   }
   if (rawUrl.includes("REDACTED")) return false;
   const url = sanitizeCaptureUrl(rawUrl);
   if (!url) return false;
-  return postDesktopMessage("OpenRelay", [url, operationId, intent]);
+  return postDesktopMessage("OpenRelay", args(url));
 }
 
 /** Close the embedded right-side browser pane in the native Desktop shell. */

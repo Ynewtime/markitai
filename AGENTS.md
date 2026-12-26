@@ -98,6 +98,16 @@ sh docs/validation/drivers/windows-check-round38/check-windows.sh clippy -- -D w
 - WebKit/Preact traps: never imperatively split or replace Preact-owned text nodes,
   avoid unused `container-type` on scrolling panes (WebKit resets scroll on tab
   switch), and arbitrate modal focus traps, shortcuts and `Escape` via `LayerStack`.
+- Workbench UI invariants & Distill pass:
+  - **Distill & off-states:** name deletions before additions; suppress dependent
+    diagnostics and empty prose when off, omit absent KPIs, keep `skipped ≠ done`,
+    return `null` from closed popovers, and use `<Switch>` for booleans / `Off`-left `<Choice>`.
+  - **Disclosure, causes & progress:** plain text for direct 1-step `static`, non-occluding
+    popovers (`[data-overlay-avoid]` over KPIs/rows), single-source failure causes inline
+    (no hover-trapped errors), and one updating progress slot for background fallbacks.
+  - **Shell & close gate:** single `760px` breakpoint, IME `isComposing || keyCode === 229`,
+    `check-copy.mjs`/`check-css-scale.mjs`/`check-contrast.mjs`/`check-test-style.mjs`,
+    and live dark/light screenshot inspection before closing any UI change.
 - Correlate native browser/capture flows by explicit `operationId`, `intent` and
   navigation generation, never by domain, queue order or fixed delays. Pure browse
   never overwrites tasks; batch retries authorize before side effects and check

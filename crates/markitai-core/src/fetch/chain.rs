@@ -45,6 +45,7 @@ pub(super) struct Attempts<'a> {
 }
 
 const JS_SHELL_ATTEMPT_REASON: &str = "Page requires JavaScript rendering (empty shell)";
+const NO_BROWSER_ATTEMPT_REASON: &str = "No local browser available";
 
 const NO_BROWSER_FOR_ROUTE: &str = "No local browser (Chrome or Chromium) was found for a strategy order that needs one; install one or set MARKITAI_BROWSER_EXECUTABLE (see 'markitai doctor')";
 pub(super) const NO_BROWSER_FOR_REFUSAL: &str = "no local headless browser was available to retry this page (install one with 'markitai doctor --fix')";
@@ -174,6 +175,11 @@ pub(super) fn run_traced(
                 }
                 if !(attempts.browser_ready)() {
                     browser_missing = true;
+                    trace.record_failed_code(
+                        attempts.browser_strategy,
+                        "browser_unavailable",
+                        NO_BROWSER_ATTEMPT_REASON,
+                    );
                     continue;
                 }
                 let before = trace.len();
@@ -258,11 +264,11 @@ pub(super) fn run_traced(
     }
     if let Some(mut outcome) = kept {
         // Record falling back to the kept static shell when later steps ran and failed;
-        // if no later step ran at all, promote the single static attempt to ok.
+        // if no later step ran at all, promote the single static attempt to ok (partial_text).
         if shell_trace_len.is_some_and(|len| trace.len() > len) {
-            trace.record_ok("static");
+            trace.record_ok_code("static", "partial_text");
         } else {
-            trace.promote_last_to_ok("static");
+            trace.promote_last_to_ok_code("static", "partial_text");
         }
         let warnings = outcome.content.warnings_mut();
         if let Some(reason) = browser_failed {
@@ -895,7 +901,7 @@ mod tests {
             ]
         );
 
-        // JS shell kept after playwright fails records static(failed) -> playwright(failed) -> static(ok).
+        // JS shell kept after playwright fails records static(failed) -> playwright(failed) -> static(ok, partial_text).
         let run = Run::new(Ok(shell()))
             .browser(Err(Error::Fetch("Browser navigation timed out".into())))
             .ready(|_| Readiness::SkipAll(None));
@@ -906,7 +912,7 @@ mod tests {
             [
                 FetchAttempt::failed("static", Some(JS_SHELL_ATTEMPT_REASON.into())),
                 FetchAttempt::failed("playwright", Some("Browser navigation timed out".into())),
-                FetchAttempt::ok("static"),
+                FetchAttempt::ok_with_code("static", "partial_text"),
             ]
         );
         assert_eq!(
@@ -914,14 +920,104 @@ mod tests {
             ["static", "playwright", "static"]
         );
 
-        // JS shell kept when browser is missing and remotes skipped promotes single static to ok.
+        // 1. JS shell kept when browser is missing and remotes skipped records browser_unavailable and static(ok, partial_text).
         let run = Run::new(Ok(shell())).ready(|_| Readiness::SkipAll(None));
         let (res, attempts) = traced(&run, &DEFAULT);
         assert_eq!(text(&res.unwrap()), "# Shell");
-        assert_eq!(attempts, [FetchAttempt::ok("static")]);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some(JS_SHELL_ATTEMPT_REASON.into())),
+                FetchAttempt::failed_with_code(
+                    "playwright",
+                    "browser_unavailable",
+                    Some(NO_BROWSER_ATTEMPT_REASON.into()),
+                ),
+                FetchAttempt::ok_with_code("static", "partial_text"),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["static", "playwright", "static"]
+        );
+
+        // 2. JS_REQUIRED + no browser + remotes skipped records browser_unavailable and preserves NO_BROWSER_FOR_JAVASCRIPT error.
+        let run =
+            Run::new(Err(Error::Fetch(JS_REQUIRED.into()))).ready(|_| Readiness::SkipAll(None));
+        let (res, attempts) = traced(&run, &DEFAULT);
+        assert_eq!(res.err().unwrap().to_string(), NO_BROWSER_FOR_JAVASCRIPT);
+        assert_eq!(
+            attempts,
+            [
+                FetchAttempt::failed("static", Some(JS_REQUIRED.into())),
+                FetchAttempt::failed_with_code(
+                    "playwright",
+                    "browser_unavailable",
+                    Some(NO_BROWSER_ATTEMPT_REASON.into()),
+                ),
+            ]
+        );
+        assert_eq!(
+            fetch_chain_from_attempts(&attempts),
+            ["static", "playwright"]
+        );
+
+        // 3. JS shell kept under static-only order promotes single static to ok(partial_text).
+        let run = Run::new(Ok(shell())).ready(|_| Readiness::SkipAll(None));
+        let (res, attempts) = traced(&run, &[Step::Static]);
+        assert_eq!(text(&res.unwrap()), "# Shell");
+        assert_eq!(
+            attempts,
+            [FetchAttempt::ok_with_code("static", "partial_text")]
+        );
         assert_eq!(fetch_chain_from_attempts(&attempts), ["static"]);
 
-        // JS shell kept after playwright and remotes fail records every failure reason and ends static(ok).
+        // 4. Static HTTP 403 refusal sets local_over so Step::Browser is never recorded as browser_unavailable.
+        let run = Run::new(Err(refused())).ready(|_| Readiness::SkipAll(None));
+        let (res, attempts) = traced(&run, &DEFAULT);
+        assert_eq!(res.err().unwrap().to_string(), refused().to_string());
+        assert_eq!(
+            attempts,
+            [FetchAttempt::failed(
+                "static",
+                Some("HTTP 403: the site refused access".into())
+            )]
+        );
+        assert_eq!(fetch_chain_from_attempts(&attempts), ["static"]);
+
+        // Missing browser uses attempts.browser_strategy (covering "attach" as well as "playwright").
+        let trace = super::super::Trace::default();
+        let mut static_once = Some(Err(Error::Fetch(JS_REQUIRED.into())));
+        let attach_res = run_traced(
+            &DEFAULT,
+            Attempts {
+                static_fetch: &mut || static_once.take().expect("one static request"),
+                browser_ready: &|| false,
+                browser_strategy: "attach",
+                render: &mut |_| unreachable!("browser not ready"),
+                remote_ready: &mut |_| Readiness::SkipAll(None),
+                remote: &mut |_| unreachable!("remotes skipped"),
+                what_works: String::new(),
+            },
+            &trace,
+        );
+        assert_eq!(
+            attach_res.err().unwrap().to_string(),
+            NO_BROWSER_FOR_JAVASCRIPT
+        );
+        assert_eq!(
+            trace.into_attempts(),
+            [
+                FetchAttempt::failed("static", Some(JS_REQUIRED.into())),
+                FetchAttempt::failed_with_code(
+                    "attach",
+                    "browser_unavailable",
+                    Some(NO_BROWSER_ATTEMPT_REASON.into()),
+                ),
+            ]
+        );
+
+        // JS shell kept after playwright and remotes fail records every failure reason and ends static(ok, partial_text).
         let run = Run::new(Ok(shell()))
             .browser(Err(Error::Fetch("Browser navigation timed out".into())))
             .ready(|service| match service {
@@ -939,7 +1035,7 @@ mod tests {
                     "defuddle",
                     Some("HTTP 503 from the defuddle service".into())
                 ),
-                FetchAttempt::ok("static"),
+                FetchAttempt::ok_with_code("static", "partial_text"),
             ]
         );
         assert_eq!(

@@ -76,14 +76,7 @@ export function TocSheet({ t, entries, active, onPick, onClose }: { t: Dict; ent
     });
     (card.current?.querySelector<HTMLElement>(".toc-link.is-on") ?? card.current)?.focus();
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        if (!isTopLayer(layerId)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        closeRef.current();
-        return;
-      }
+      // Escape is owned by LayerStack; keep Tab trapped inside the sheet while it is topmost.
       if (event.key !== "Tab" || !isTopLayer(layerId) || !card.current) return;
       const nodes = [...card.current.querySelectorAll<HTMLElement>("button")];
       const first = nodes[0];

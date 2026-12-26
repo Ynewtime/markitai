@@ -129,7 +129,7 @@ test("R23: Compare sync uses vertical scroll icon, ContextMenu details opens ins
   assert.match(page, /position=\{selectedItem && position >= 0 \? \{ index: position, total: order\.length \} : null\}/);
   assert.match(ctxMenu, /returnFocusTo\?:\s*\(\) => HTMLElement \| null;/);
   assert.match(list, /origin\?\.closest\?\.\("\.warn-wrap, \.group-rename-sizer, button, a, input, select, textarea"\)/);
-  assert.match(shell, /version\.parts\.commit && !version\.parts\.dirty \? version\.parts\.commit : "dev"/);
+  assert.match(shell, /const commit = commitLabel\(version\);/);
 });
 
 test("R24: transient toasts auto-dismiss on action click, batch context menu offers reconvert, and WKWebView emits real Safari UA suffix", () => {
@@ -139,7 +139,7 @@ test("R24: transient toasts auto-dismiss on action click, batch context menu off
   const inspector = read("../components/inspector.tsx");
   const macApp = read("../../../../../../../desktop/native/macos/mw_macos_app.m");
 
-  assert.match(notes, /const autoDismissAction = !note\.busy && !note\.sticky \? leave : undefined;/);
+  assert.match(notes, /const autoDismissAction = !isBusy && !note\.sticky \? leave : undefined;/);
   assert.match(notes, /onInvoked=\{\s*autoDismissAction\s*\}/);
   assert.match(app, /const preserveUnsaved = routeRef\.current\.view === "settings" && hasUnsaved\(\);/);
   assert.match(app, /dismiss\("relay-staged"\);/);
@@ -227,8 +227,8 @@ test("R26: macOS WKWebView handles file/folder pickers, sidebar Docs/GitHub resp
   const cfgSrc = read("../components/settings-config.tsx");
   const css = read("../styles/app.css");
   const zhSrc = read("../i18n/zh.ts");
-  assert.match(cfgSrc, /class="config-section config-reset-section"[\s\S]*?<div class="config-card">[\s\S]*?<div class="setting">[\s\S]*?<\/button>\s*<\/div>\s*<ConfirmPopover/);
-  assert.ok(!css.includes(".config-reset-row"), "reset section uses standard .config-card > .setting instead of custom .config-reset-row");
+  assert.match(cfgSrc, /class="page-head config-head"[\s\S]*?class="config-head-actions"[\s\S]*?<\/button>\s*<ConfirmPopover/);
+  assert.ok(!css.includes(".config-reset-row"), "reset action sits in page header without legacy .config-reset-row");
   assert.match(css, /\.config-browser-status \{\n  display: flex;\n  align-items: center;/);
   assert.match(css, /\.config-browser-status > svg \{\n  flex: none;\n  margin-top: 0;\n\}/);
   assert.match(zhSrc, /configOpenWebPageInApp: "内置浏览器"/);

@@ -19,7 +19,8 @@ export function settingsSections(caps: Pick<Capabilities, "access" | "features" 
   if (caps === null && !refused) return ["appearance"];
   const features = caps?.features;
   if ((caps?.access?.role ?? "admin") === "admin") {
-    return ["appearance", "models", ...(caps?.supervised === true ? [] : (["access"] as const)), ...(features?.config_edit === true ? (["config"] as const) : [])];
+    const showAccess = caps?.supervised !== true && (refused || caps?.access?.auth_required !== false);
+    return ["appearance", "models", ...(showAccess ? (["access"] as const) : []), ...(features?.config_edit === true ? (["config"] as const) : [])];
   }
   if (features?.user_models === true) return ["appearance", "models", ...(features.user_config === true ? (["config"] as const) : [])];
   return ["appearance"];

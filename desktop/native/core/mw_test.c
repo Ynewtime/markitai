@@ -845,6 +845,23 @@ TEST(update_sums_and_version_validation) {
         assert(t->relay_reload && t->relay_reload[0]);
         assert(t->relay_more && t->relay_more[0]);
         assert(t->relay_open_external && t->relay_open_external[0]);
+        assert(t->relay_verify_hint && t->relay_verify_hint[0]);
+        assert(t->relay_invalid_url && t->relay_invalid_url[0]);
+        assert(t->relay_extract_failed && t->relay_extract_failed[0]);
+        assert(t->relay_extract_empty && t->relay_extract_empty[0]);
+        assert(t->relay_extract_too_large && t->relay_extract_too_large[0]);
+        /* No en-dash (U+2013) or em-dash (U+2014) in localized relay banner strings. */
+        const char *banner_texts[5] = {
+            t->relay_verify_hint,
+            t->relay_invalid_url,
+            t->relay_extract_failed,
+            t->relay_extract_empty,
+            t->relay_extract_too_large,
+        };
+        for (int b = 0; b < 5; b++) {
+            assert(strstr(banner_texts[b], "\xE2\x80\x93") == NULL);
+            assert(strstr(banner_texts[b], "\xE2\x80\x94") == NULL);
+        }
     }
 }
 

@@ -34,6 +34,7 @@ export async function settleCurrentJobSnapshot(
 export interface FetchAttempt {
   strategy: string;
   outcome: "ok" | "failed";
+  code?: string | null;
   reason: string | null;
 }
 
@@ -46,11 +47,12 @@ function normalizeFetchAttempts(raw: ItemPayload["fetch_attempts"]): FetchAttemp
     if (!strategy) continue;
     const outcome = entry.outcome === "failed" ? "failed" : entry.outcome === "ok" ? "ok" : null;
     if (!outcome) continue;
+    const code = typeof entry.code === "string" && entry.code.trim() ? entry.code.trim() : null;
     const reason =
       outcome === "failed" && typeof entry.reason === "string" && entry.reason.trim()
         ? entry.reason.trim()
         : null;
-    attempts.push({ strategy, outcome, reason });
+    attempts.push(code ? { strategy, outcome, code, reason } : { strategy, outcome, reason });
   }
   return attempts;
 }

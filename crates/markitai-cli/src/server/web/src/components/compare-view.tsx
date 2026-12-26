@@ -477,6 +477,7 @@ export function CompareView({
   createdAt,
   describe,
   phone,
+  stacked = phone,
   originalCapture = false,
   onCopy,
   onOpenSourcePage,
@@ -488,6 +489,8 @@ export function CompareView({
   createdAt: string | null;
   describe: (error: unknown) => { text: string; detail: string };
   phone: boolean;
+  /** Whether Compare stacks Original above Markdown (driven by Peek pane width, independent of phone sheet). */
+  stacked?: boolean;
   originalCapture?: boolean;
   onCopy?: () => Promise<boolean>;
   onOpenSourcePage?: (url: string, event?: MouseEvent) => void;
@@ -1021,14 +1024,14 @@ export function CompareView({
   return (
     <div
       ref={compareRef}
-      class={phone ? "compare is-stacked" : resizing ? "compare is-resizing" : "compare"}
-      style={!phone ? ({ "--compare-split": `${split}%` } as Record<string, string>) : undefined}
+      class={stacked ? "compare is-stacked" : resizing ? "compare is-resizing" : "compare"}
+      style={!stacked ? ({ "--compare-split": `${split}%` } as Record<string, string>) : undefined}
       onPointerDown={(event) => (touched.current = event.pointerType === "touch")}
       onPointerMove={(event) => event.pointerType === "mouse" && (touched.current = false)}
       onMouseLeave={() => !touched.current && setHover(null)}
     >
       {original}
-      {!phone && (
+      {!stacked && (
         <div
           class="compare-splitter"
           role="separator"
@@ -1165,7 +1168,7 @@ function OriginalHeader({
         : t.originalPageNote
     : null;
   return (
-    <div class={children ? "orig-head has-tools" : "orig-head"}>
+    <div class={children ? "orig-head has-tools" : "orig-head"} data-overlay-avoid="">
       <span class="orig-label">{t.original}</span>
       {infoText && <InfoTip label={t.originalPageInfo} text={infoText} class="icon-btn info-tip" size={15} />}
       {views && (

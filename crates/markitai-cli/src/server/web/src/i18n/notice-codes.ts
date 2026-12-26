@@ -8,11 +8,6 @@ type Title = (count: number) => string;
 const n = (count: number, one: string, many: string): string => (count === 1 ? one : many.replace("{n}", String(count)));
 
 const TITLES: Record<string, Record<Locale, Title>> = {
-  "pdf.page": {
-    en: (c) => n(c, "A note about how a PDF page's text was read", "{n} notes about how PDF pages' text was read"),
-    zh: () => "关于 PDF 页面文字读取方式的说明",
-    ja: () => "PDF ページの文字の読み取りについての注意",
-  },
   "pdf.page_without_text": {
     en: (c) => n(c, "PDF pages without readable text: turn on OCR and convert again", "{n} notes about PDF pages without readable text: turn on OCR and convert again"),
     zh: () => "PDF 有页面没有可读文字：打开 OCR 后重新转换",
@@ -103,11 +98,6 @@ const TITLES: Record<string, Record<Locale, Title>> = {
     zh: () => "Office 页面截图和 OCR 需要 LibreOffice；已转换文档自身的文字",
     ja: () => "Office ページのスクリーンショットと OCR には LibreOffice が必要です。文書の文字は変換しました",
   },
-  "office.page": {
-    en: (c) => n(c, "A note about an Office page's rendering", "{n} notes about Office pages' rendering"),
-    zh: () => "关于 Office 页面渲染的说明",
-    ja: () => "Office ページの描画についての注意",
-  },
   "office.screenshot_format": {
     en: () => "Office screenshots use lossless WebP",
     zh: () => "Office 截图使用无损 WebP",
@@ -122,21 +112,6 @@ const TITLES: Record<string, Record<Locale, Title>> = {
     en: (c) => n(c, "A hidden add-in cache sheet was skipped", "{n} hidden add-in cache sheets were skipped"),
     zh: () => "已跳过隐藏的加载项缓存工作表",
     ja: () => "非表示のアドインキャッシュシートをスキップしました",
-  },
-  "spreadsheet.screenshot_scope": {
-    en: () => "A note about what workbook screenshots cover",
-    zh: () => "关于工作簿截图范围的说明",
-    ja: () => "ブックのスクリーンショットの範囲についての注意",
-  },
-  "spreadsheet.font_color": {
-    en: () => "A note about workbook fonts without a declared color",
-    zh: () => "关于未声明颜色的工作簿字体的说明",
-    ja: () => "色の指定がないブックのフォントについての注意",
-  },
-  "spreadsheet.rendering": {
-    en: () => "A note about how a workbook's sheets were laid out",
-    zh: () => "关于工作簿排版的说明",
-    ja: () => "ブックのシートのレイアウトについての注意",
   },
   "spreadsheet.numbers_formatting": {
     en: () => "Numbers display formats are simplified",
@@ -182,16 +157,6 @@ const TITLES: Record<string, Record<Locale, Title>> = {
     en: (c) => n(c, "Cloudflare was not used for a file: OCR and screenshots need the local reader", "Cloudflare was not used for {n} files: OCR and screenshots need the local reader"),
     zh: () => "有文件未使用 Cloudflare：OCR 和截图需要本地读取",
     ja: () => "OCR とスクリーンショットにはローカルの読み取りが必要なため、Cloudflare を使わなかったファイルがあります",
-  },
-  "mail.eml": {
-    en: () => "A note about the email message",
-    zh: () => "关于邮件的说明",
-    ja: () => "メールについての注意",
-  },
-  "mail.msg": {
-    en: () => "A note about the Outlook message",
-    zh: () => "关于 Outlook 邮件的说明",
-    ja: () => "Outlook メールについての注意",
   },
 };
 

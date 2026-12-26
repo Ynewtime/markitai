@@ -23,10 +23,25 @@ import { Icon } from "./icons.tsx";
 import type { IconName } from "./icon-paths.ts";
 
 /** A radio group of buttons: arrows move and choose, as a native radio group does. */
-function Choice<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { value: T; label: string; icon?: IconName; lang?: string }[]; onChange: (value: T) => void }) {
+export function Choice<T extends string>({
+  label,
+  labelledBy,
+  value,
+  options,
+  disabled = false,
+  onChange,
+}: {
+  label?: string;
+  labelledBy?: string;
+  value: T | null;
+  options: readonly { value: T; label: string; icon?: IconName; lang?: string }[];
+  disabled?: boolean;
+  onChange: (value: T) => void;
+}) {
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
-  const index = options.findIndex((option) => option.value === value);
+  const index = Math.max(0, options.findIndex((option) => option.value === value));
   const onKeyDown = (event: KeyboardEvent) => {
+    if (disabled) return;
     const moves: Record<string, number> = {
       ArrowRight: (index + 1) % options.length,
       ArrowDown: (index + 1) % options.length,
@@ -44,25 +59,30 @@ function Choice<T extends string>({ label, value, options, onChange }: { label: 
     buttons.current[next]?.focus();
   };
   return (
-    <div class="choice" role="radiogroup" aria-label={label} onKeyDown={onKeyDown}>
-      {options.map((option, position) => (
-        <button
-          key={option.value}
-          ref={(node) => {
-            buttons.current[position] = node;
-          }}
-          type="button"
-          role="radio"
-          lang={option.lang}
-          aria-checked={option.value === value}
-          tabIndex={option.value === value ? 0 : -1}
-          class={option.value === value ? "is-on" : undefined}
-          onClick={() => onChange(option.value)}
-        >
-          {option.icon && <Icon name={option.icon} size={15} />}
-          {option.label}
-        </button>
-      ))}
+    <div class="choice" role="radiogroup" aria-label={labelledBy ? undefined : label} aria-labelledby={labelledBy} onKeyDown={onKeyDown}>
+      {options.map((option, position) => {
+        const selected = option.value === value;
+        const focusable = selected || (value === null && position === 0);
+        return (
+          <button
+            key={option.value}
+            ref={(node) => {
+              buttons.current[position] = node;
+            }}
+            type="button"
+            role="radio"
+            lang={option.lang}
+            aria-checked={selected}
+            tabIndex={focusable ? 0 : -1}
+            class={selected ? "is-on" : undefined}
+            disabled={disabled}
+            onClick={() => !disabled && onChange(option.value)}
+          >
+            {option.icon && <Icon name={option.icon} size={15} />}
+            {option.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -92,24 +112,19 @@ export function AppearanceSettings({
         <h1 id="appearance-title">{t.navAppearance}</h1>
       </div>
       <div class="settings-body settings-sections">
-        <section class="settings-section" aria-labelledby="appearance-display-title">
-          <h2 id="appearance-display-title" class="group-title">
-            {t.appearanceDisplaySection}
-          </h2>
+        <section class="settings-section" aria-label={t.navAppearance}>
           <div class="settings-card">
             <div class="setting">
               <div class="setting-copy">
-                <h3 id="language-label">{t.langAria}</h3>
-                <p>{t.appearanceLanguageDesc}</p>
+                <h2 id="language-label">{t.langAria}</h2>
               </div>
-              <Choice label={t.langAria} value={locale} options={LOCALES.map((value) => ({ value, label: LANGUAGE_NAMES[value], lang: LANGUAGE_TAGS[value] }))} onChange={onLocale} />
+              <Choice labelledBy="language-label" value={locale} options={LOCALES.map((value) => ({ value, label: LANGUAGE_NAMES[value], lang: LANGUAGE_TAGS[value] }))} onChange={onLocale} />
             </div>
             <div class="setting">
               <div class="setting-copy">
-                <h3>{t.themeAria}</h3>
-                <p>{t.appearanceThemeDesc}</p>
+                <h2 id="theme-label">{t.themeAria}</h2>
               </div>
-              <Choice label={t.themeAria} value={theme} options={THEMES.map((value) => ({ value, label: names[value], icon: icons[value] }))} onChange={setTheme} />
+              <Choice labelledBy="theme-label" value={theme} options={THEMES.map((value) => ({ value, label: names[value], icon: icons[value] }))} onChange={setTheme} />
             </div>
           </div>
         </section>
@@ -284,6 +299,7 @@ export function AccessSettings({
   t,
   locale,
   unauthorized,
+  authDisabled = false,
   authThrottled = null,
   canRegenerate,
   userTokens,
@@ -293,6 +309,8 @@ export function AccessSettings({
   t: Dict;
   locale: Locale;
   unauthorized: boolean;
+  /** The server was started with `--no-auth` (`capabilities.access.auth_required === false`). */
+  authDisabled?: boolean;
   /** Seconds remaining when `429 auth_rate_limited` is active. */
   authThrottled?: number | null;
   /** The server can replace its token (`features.token_regenerate`). */
@@ -310,6 +328,25 @@ export function AccessSettings({
   const [fresh, setFresh] = useState<RegeneratedToken | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const regenerate = useRef<HTMLButtonElement>(null);
+  if (authDisabled && !unauthorized) {
+    return (
+      <section class="settings-page" aria-labelledby="access-title">
+        <div class="page-head">
+          <h1 id="access-title">{t.accessTitle}</h1>
+        </div>
+        <div class="settings-body settings-sections access">
+          <div class="settings-card">
+            <div class="setting access-status-row">
+              <p class="access-state" role="status">
+                <Icon name="Info" size={15} />
+                <span>{t.accessAuthDisabled}</span>
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    );
+  }
   // One status line: what this tab holds, with Sign out beside it; then making a
   // new token for the server; then one field with Save for using another token.
   const throttled = authThrottled !== null;
@@ -552,9 +589,9 @@ export function SettingsIndex({
   const [showBuild, setShowBuild] = useState(false);
 
   const entries: Record<Section, { icon: IconName; label: string; desc: string }> = {
-    appearance: { icon: "Palette", label: t.navAppearanceShort, desc: t.indexAppearanceDesc },
+    appearance: { icon: "Palette", label: t.navAppearance, desc: t.indexAppearanceDesc },
     models: { icon: "Cpu", label: t.navModels, desc: t.indexModelsDesc },
-    access: { icon: "Key", label: t.navAccess, desc: t.indexAccessDesc },
+    access: { icon: "Key", label: t.accessTitle, desc: t.indexAccessDesc },
     config: { icon: "FileCode", label: user ? t.navConfigUser : t.navConfig, desc: user ? t.indexConfigUserDesc : t.indexConfigDesc },
   };
 

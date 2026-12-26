@@ -7,6 +7,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { CloudflareCapability, ConversionBackend, ConvertDefaults, FetchStrategy, OutputProfile, Preset } from "../api/types.ts";
 import type { DefaultsControl } from "../hooks/use-convert-defaults.ts";
+import { COMPACT } from "../hooks/use-media.ts";
 import { useModal } from "../hooks/use-modal.ts";
 import type { Dict } from "../i18n/index.ts";
 import { cloudflareReason } from "../lib/cloudflare.ts";
@@ -39,13 +40,12 @@ import { markMore } from "../lib/scroll-cells.ts";
 import { HelpTooltip } from "./help-tooltip.tsx";
 import { Icon } from "./icons.tsx";
 import { languageName, languageTag } from "./pick-menu.tsx";
+import { Switch } from "./switch.tsx";
 
 const BACKENDS: ConversionBackend[] = ["native", "cloudflare"];
 const PROFILES: (OutputProfile | null)[] = [null, "rag", "obsidian", "okf"];
 /** How far the sheet is pulled down by its handle before letting go closes it. */
 const SWIPE_CLOSE = 80;
-/** The stylesheet's phone tier, where the dialog is a sheet from the bottom edge. */
-const SHEET = "(max-width: 760px)";
 
 type Page = OptionGroup | "ocrLang";
 
@@ -85,15 +85,12 @@ function SwitchRow({
           </span>
         )}
       </span>
-      <button
-        type="button"
-        role="switch"
-        class={on ? "switch is-on" : "switch"}
-        aria-checked={on}
-        aria-labelledby={`${id}-name`}
-        aria-describedby={sub ? `${id}-sub` : undefined}
+      <Switch
+        checked={on}
         disabled={disabled}
-        onClick={() => onToggle(!on)}
+        ariaLabelledBy={`${id}-name`}
+        ariaDescribedBy={sub ? `${id}-sub` : undefined}
+        onChange={onToggle}
       />
     </div>
   );
@@ -243,6 +240,7 @@ export function OptionsDialog({
   const [pull, setPull] = useState(0);
   const drag = useRef<number | null>(null);
   const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
+  const [cliOpen, setCliOpen] = useState(false);
   const cli = useRef<HTMLElement>(null);
   useModal(dialog, onClose);
   // Sync draft when "Use server defaults" completes on the server.
@@ -263,6 +261,7 @@ export function OptionsDialog({
   // The command stays on one line and scrolls sideways in its box; its right edge fades while
   // there is more (measured again when the box resizes, the web font arrives or the command changes).
   useLayoutEffect(() => {
+    if (!cliOpen) return;
     const line = cli.current;
     if (!line) return;
     const fit = () => markMore(line);
@@ -271,7 +270,7 @@ export function OptionsDialog({
     const resized = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
     resized?.observe(line);
     return () => resized?.disconnect();
-  }, [liveCommand]);
+  }, [liveCommand, cliOpen]);
   // A group opened: focus its Back; back again: the row it was opened from.
   useEffect(() => {
     body.current?.scrollTo(0, 0);
@@ -608,7 +607,7 @@ export function OptionsDialog({
   // The handle (and the head around it) pulls the phone sheet down; far enough closes it.
   const grab = {
     onPointerDown: (event: PointerEvent) => {
-      if ((event.target as Element).closest("button") || event.button !== 0 || !window.matchMedia(SHEET).matches) return;
+      if ((event.target as Element).closest("button") || event.button !== 0 || !window.matchMedia(COMPACT).matches) return;
       drag.current = event.clientY;
       (event.currentTarget as Element).setPointerCapture(event.pointerId);
     },
@@ -664,32 +663,58 @@ export function OptionsDialog({
           {content}
         </div>
         <div class="sheet-foot">
-          <div class="sheet-cli">
-            <code ref={cli} class="cli-text" role="group" tabIndex={0} aria-label={t.cliAria} title={liveCommand} onScroll={(event) => markMore(event.currentTarget)}>
-              <span class="cli-prompt" aria-hidden="true">
-                ${" "}
-              </span>
-              {liveCommand}
-            </code>
-            {pathsNote && (
-              <HelpTooltip text={t.cliPathsNote}>
-                {(describedBy) => (
-                  <button type="button" class="icon-btn cli-info" aria-label={t.cliPathsInfo} aria-describedby={describedBy}>
-                    <Icon name="Info" size={15} />
-                  </button>
-                )}
-              </HelpTooltip>
-            )}
+          <div class="sheet-cli-bar">
             <button
               type="button"
-              class="icon-btn sheet-copy"
-              aria-label={copied === "copied" ? t.copied : copied === "failed" ? t.copyFailed : t.copyCommand}
-              title={t.copyCommand}
-              onClick={copy}
+              class={cliOpen ? "text-link sheet-cli-toggle is-open" : "text-link sheet-cli-toggle"}
+              aria-expanded={cliOpen}
+              aria-controls="opts-cli-box"
+              onClick={() => setCliOpen((open) => !open)}
             >
-              <Icon name={copied === "copied" ? "Check" : "Copy"} size={15} />
+              <Icon name="Terminal" size={14} />
+              <span>{t.cliCommandToggle}</span>
+              <Icon name="CaretDown" size={12} />
             </button>
+            {!cliOpen && (
+              <button
+                type="button"
+                class="icon-btn sheet-copy"
+                aria-label={copied === "copied" ? t.copied : copied === "failed" ? t.copyFailed : t.copyCommand}
+                title={t.copyCommand}
+                onClick={copy}
+              >
+                <Icon name={copied === "copied" ? "Check" : "Copy"} size={14} />
+              </button>
+            )}
           </div>
+          {cliOpen && (
+            <div id="opts-cli-box" class="sheet-cli">
+              <code ref={cli} class="cli-text" role="group" tabIndex={0} aria-label={t.cliAria} title={liveCommand} onScroll={(event) => markMore(event.currentTarget)}>
+                <span class="cli-prompt" aria-hidden="true">
+                  ${" "}
+                </span>
+                {liveCommand}
+              </code>
+              {pathsNote && (
+                <HelpTooltip text={t.cliPathsNote}>
+                  {(describedBy) => (
+                    <button type="button" class="icon-btn cli-info" aria-label={t.cliPathsInfo} aria-describedby={describedBy}>
+                      <Icon name="Info" size={15} />
+                    </button>
+                  )}
+                </HelpTooltip>
+              )}
+              <button
+                type="button"
+                class="icon-btn sheet-copy"
+                aria-label={copied === "copied" ? t.copied : copied === "failed" ? t.copyFailed : t.copyCommand}
+                title={t.copyCommand}
+                onClick={copy}
+              >
+                <Icon name={copied === "copied" ? "Check" : "Copy"} size={15} />
+              </button>
+            </div>
+          )}
           <DefaultsBar
             t={t}
             state={draft}

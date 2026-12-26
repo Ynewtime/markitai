@@ -39,7 +39,11 @@ export function ContextMenu({ x, y, label, actions, danger, onClose, returnFocus
       kind: "menu",
       modal: false,
       getHost: () => root.current,
-      dismiss: onClose,
+      dismiss: () => {
+        const back = returnFocusTo?.() ?? null;
+        onClose();
+        if (back) requestAnimationFrame(() => back.focus({ preventScroll: true }));
+      },
     });
     requestAnimationFrame(() => items()[0]?.focus({ preventScroll: true }));
     const onPointerDown = (event: PointerEvent) => {

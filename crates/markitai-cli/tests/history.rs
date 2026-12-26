@@ -531,6 +531,9 @@ fn read_job(path: &Path) -> Value {
                 );
                 let outcome = obj.get("outcome").and_then(Value::as_str).unwrap();
                 assert!(matches!(outcome, "ok" | "failed"), "{item}");
+                if let Some(code) = obj.get("code") {
+                    assert!(code.as_str().is_some_and(|s| !s.is_empty()), "{item}");
+                }
                 if outcome == "ok" {
                     assert!(obj.get("reason").is_none(), "{item}");
                 } else if let Some(reason) = obj.get("reason") {

@@ -16,6 +16,16 @@ import { extractBaseDomain } from "./relay-session.ts";
 export type RelayIntent = "browse" | "retry" | "stage";
 export type RelayCloseReason = "user" | "extracted" | "replaced" | "programmatic";
 export type RelayStatePhase = "opened" | "navigating" | "loaded" | "failed" | "extracting" | "closed";
+export type RelayErrorCode =
+  | "invalid_url"
+  | "extract_failed"
+  | "empty"
+  | "too_large"
+  | "navigation_failed"
+  | "timeout"
+  | "cancelled"
+  | "probe_failed"
+  | "verification_required";
 
 export interface RelayPendingOp {
   operationId: string;
@@ -46,6 +56,8 @@ export interface RelayStateDetail {
   url?: string;
   closeReason?: RelayCloseReason;
   error?: string;
+  code?: RelayErrorCode | string;
+  navGen?: number;
 }
 
 export interface InPlaceRetryTracker {
@@ -107,7 +119,7 @@ export interface RelayOperationCoordinator {
   enqueueForItem(item: SessionItem, options: JobOptions): { op: RelayPendingOp; openNow: boolean };
   openBrowse(url: string): { operationId: string; url: string; intent: "browse" };
   resolveCapture(
-    detail: { operationId?: string; intent?: RelayIntent; url: string },
+    detail: { operationId?: string; intent?: RelayIntent; url: string; navGen?: number },
     findLiveItem: (key: string) => SessionItem | undefined,
   ): CaptureResolution;
   handleStateEvent(detail: RelayStateDetail): void;
@@ -118,6 +130,7 @@ export interface RelayOperationCoordinator {
 
 /** Pure coordinator managing identity-bound interactive browser relay operations.
  * Guarantees that extracting page B can NEVER overwrite task A even on the same domain,
+ * that stale `navGen` captures from an earlier navigation or closed pane are ignored,
  * and that closing the pane programmatically or replacing operations never drops queued items. */
 export function createRelayOperationCoordinator(
   nextId: () => string = (() => {
@@ -128,6 +141,9 @@ export function createRelayOperationCoordinator(
   let queue: RelayPendingOp[] = [];
   let activeOpId: string | null = null;
   let activeBrowseId: string | null = null;
+  const opNavGen = new Map<string, number>();
+  const closedNavGen = new Map<string, number>();
+  let lastStateSig = "";
 
   const makeOp = (item: SessionItem, options: JobOptions): RelayPendingOp => ({
     operationId: nextId(),
@@ -174,7 +190,7 @@ export function createRelayOperationCoordinator(
   };
 
   const resolveCapture = (
-    detail: { operationId?: string; intent?: RelayIntent; url: string },
+    detail: { operationId?: string; intent?: RelayIntent; url: string; navGen?: number },
     findLiveItem: (key: string) => SessionItem | undefined,
   ): CaptureResolution => {
     if (detail.intent === "browse" || detail.intent === "stage") {
@@ -187,6 +203,13 @@ export function createRelayOperationCoordinator(
     }
     if (activeBrowseId && opId === activeBrowseId) {
       return { action: "stage" };
+    }
+    if (typeof detail.navGen === "number") {
+      const closedAt = closedNavGen.get(opId);
+      const latestAt = opNavGen.get(opId);
+      if ((closedAt !== undefined && detail.navGen <= closedAt) || (latestAt !== undefined && detail.navGen < latestAt)) {
+        return { action: "stage" };
+      }
     }
     const idx = queue.findIndex((entry) => entry.operationId === opId);
     if (idx < 0) {
@@ -212,16 +235,34 @@ export function createRelayOperationCoordinator(
   };
 
   const handleStateEvent = (detail: RelayStateDetail): void => {
+    const sig = `${detail.phase}|${detail.operationId ?? ""}|${detail.closeReason ?? ""}|${detail.navGen ?? ""}|${detail.code ?? ""}`;
+    if (sig === lastStateSig && detail.phase === "closed") return;
+    lastStateSig = sig;
+
+    const opId = typeof detail.operationId === "string" && detail.operationId.trim() ? detail.operationId.trim() : "";
+    if (opId && typeof detail.navGen === "number") {
+      const prev = opNavGen.get(opId);
+      if (prev === undefined || detail.navGen >= prev) opNavGen.set(opId, detail.navGen);
+    }
+
     if (detail.phase === "closed") {
+      if (opId && typeof detail.navGen === "number" && detail.closeReason !== "extracted") {
+        closedNavGen.set(opId, Math.max(closedNavGen.get(opId) ?? -1, detail.navGen));
+      }
       if (detail.closeReason === "user") {
         // Explicit user dismissal cancels all remaining interactive retry prompts.
         queue = [];
         activeOpId = null;
         activeBrowseId = null;
-      } else if (detail.closeReason === "programmatic" && detail.operationId && detail.operationId === activeBrowseId) {
+      } else if (detail.closeReason === "replaced" && opId && activeOpId === opId) {
+        // User navigated to a manually typed URL in the address bar: detach this retry op
+        // so browsing page B can never overwrite task A.
+        queue = queue.filter((entry) => entry.operationId !== opId);
+        activeOpId = queue[0]?.operationId ?? null;
+      } else if (detail.closeReason === "programmatic" && opId && opId === activeBrowseId) {
         activeBrowseId = null;
       }
-      // On `extracted` or `replaced`, preserve queued follow-up operations without any grace timer.
+      // On `extracted`, preserve queued follow-up operations without any grace timer.
     }
   };
 
@@ -237,6 +278,9 @@ export function createRelayOperationCoordinator(
       queue = [];
       activeOpId = null;
       activeBrowseId = null;
+      opNavGen.clear();
+      closedNavGen.clear();
+      lastStateSig = "";
     },
   };
 }

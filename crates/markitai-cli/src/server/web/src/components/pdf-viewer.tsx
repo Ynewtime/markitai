@@ -15,6 +15,8 @@ import type { ResultDocument } from "../hooks/use-result-document.ts";
 import type { Dict } from "../i18n/index.ts";
 import { locate, norm, type Box, type Located, type PageLines, type Target } from "../lib/compare.ts";
 import type { ScrollAnchor, ScrollPeer } from "../lib/compare-sync.ts";
+import { isImeKey } from "../lib/keys.ts";
+import { useLayer } from "../ui/use-layer.ts";
 import {
   ancestors,
   entryAt,
@@ -802,6 +804,7 @@ function PdfTools({
             }}
             onInput={(event) => setDraft(event.currentTarget.value)}
             onKeyDown={(event) => {
+              if (isImeKey(event)) return;
               if (event.key === "Enter") {
                 event.preventDefault();
                 const page = typedPage(draft ?? "", count);
@@ -861,19 +864,23 @@ function ZoomMenu({ t, zoom, percent, zoomLabel, onZoom }: { t: Dict; zoom: Zoom
   const wrap = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const items = () => [...(wrap.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])];
-  useEffect(() => {
-    if (!open) return;
-    requestAnimationFrame(() => (items().find((entry) => entry.getAttribute("aria-checked") === "true") ?? items()[0])?.focus());
-    const away = (event: PointerEvent) => {
-      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", away, true);
-    return () => document.removeEventListener("pointerdown", away, true);
-  }, [open]);
   const close = () => {
     setOpen(false);
     trigger.current?.focus();
   };
+  useLayer({
+    open,
+    kind: "menu",
+    modal: false,
+    getHost: () => wrap.current,
+    onDismiss: close,
+    onOutside: (target) => Boolean(wrap.current?.contains(target)),
+    onOutsideDismiss: () => setOpen(false),
+  });
+  useEffect(() => {
+    if (!open) return;
+    requestAnimationFrame(() => (items().find((entry) => entry.getAttribute("aria-checked") === "true") ?? items()[0])?.focus());
+  }, [open]);
   const onKeyDown = (event: KeyboardEvent) => {
     if (!open) return;
     const list = items();
@@ -983,17 +990,13 @@ function OutlinePanel({
   }, [overlay, source]);
   const close = useRef(onClose);
   close.current = onClose;
-  useEffect(() => {
-    if (!overlay) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || document.querySelector(".menu, .confirm-card, .pdf-card")) return;
-      event.preventDefault();
-      event.stopPropagation();
-      close.current();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [overlay]);
+  useLayer({
+    open: overlay,
+    kind: sheet ? "sheet" : "popover",
+    modal: sheet,
+    getHost: () => panel.current,
+    onDismiss: () => close.current(),
+  });
   // Up and Down walk the entries (or thumbnails), Home and End jump: the window's own arrows (next item) stay out.
   const onKeyDown = (event: KeyboardEvent) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;

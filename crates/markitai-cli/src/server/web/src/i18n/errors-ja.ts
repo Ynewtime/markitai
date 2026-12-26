@@ -144,16 +144,15 @@ export const ja: Record<MessageKey, string> = {
   errTooLarge: "入力がサポートされている上限（{limit}）を超えています。",
   errPageNotFound: "ページが見つかりませんでした（HTTP {status}）。",
   errPageDenied: "ウェブサイトがアクセスを拒否しました（HTTP {status}）。",
-  errPageVerification:
-    "ウェブサイトが本文ではなく認証ページまたは CAPTCHA を返しました。ブラウザーでページを HTML として保存し、ローカルファイルを変換してください。",
-  errPageLogin:
-    "このページの閲覧にはログインが必要です。ブラウザーでページを HTML として保存して変換するか、ローカルブラウザーにログイン済み Cookie を設定してください。",
-  errPageCloudflare:
-    "ウェブサイトの Cloudflare ボット確認によりブロックされました（HTTP {status}）。ブラウザーでページを HTML として保存し、ローカルファイルを変換してください。",
-  errPageAntiBotHttp:
-    "ウェブサイトが自動アクセスをブロックしました（HTTP {status}）。ブラウザーでページを HTML として保存して変換するか、ローカルブラウザーに Cookie を設定してください。",
-  errPageAntiBot:
-    "ウェブサイトが自動アクセスをブロックしました。ブラウザーでページを HTML として保存して変換するか、ローカルブラウザーに Cookie を設定してください。",
+  errPageVerification: "ウェブサイトが本文ではなく認証ページまたは CAPTCHA を返しました。",
+  errPageLogin: "このページの閲覧にはログインが必要です。",
+  errPageCloudflare: "ウェブサイトの Cloudflare ボット確認によりブロックされました（HTTP {status}）。",
+  errPageCloudflareNoStatus: "ウェブサイトの Cloudflare ボット確認によりブロックされました。",
+  errPageAntiBotHttp: "ウェブサイトが自動アクセスをブロックしました（HTTP {status}）。",
+  errPageAntiBot: "ウェブサイトが自動アクセスをブロックしました。",
+  errPageJsRequired: "このページの表示には JavaScript の実行が必要です。",
+  errPageReaderRefused: "リモート取得サービスがこのページを読み取れませんでした。",
+  errPageReaderRefusedHttp: "リモート取得サービスがこのページを読み取れませんでした（HTTP {status}）。",
   errPageRate: "ウェブサイトがリクエストを制限しています（HTTP {status}）。しばらくしてから、もう一度お試しください。",
   errPageServer: "ウェブサイトでサーバーエラーが発生しました（HTTP {status}）。",
   errPageHttp: "ウェブサイトが HTTP {status} を返しました。",

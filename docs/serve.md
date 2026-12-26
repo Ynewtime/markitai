@@ -52,7 +52,7 @@ flowchart LR
 ```
 
 - **Persisted by default:** The generated 8-character access code (`XXXX-XXXX`) is saved with owner-only permissions in `~/.markitai/serve/admin-token` and reused across restarts, so signed-in local and LAN browsers keep working without re-copying the URL. Repeated wrong credentials against a generated short code are rate-limited (`429` with `Retry-After`). Set **`MARKITAI_SERVE_TOKEN`** in the environment (not `.env`) to override it with a custom value.
-- **`--no-auth`** drops the token: this machine gets everything; other devices may upload, download and use history, but submit no URL and reach no settings.
+- **`--no-auth`** drops the token: this machine gets everything and hides **Settings → Access token** (a direct visit notes that authentication is disabled); other devices may upload, download and use history, but submit no URL and reach no settings.
 - **Settings → Access token** regenerates (and persists) a new admin token, signs out, and creates **user tokens** for other people: they convert files and public URLs, see only their own conversions and can bring their own models.
 
 Downloads use single-use links that expire after a minute, so the token never lands in the browser history. Details: [access tokens](./serve-reference.md#access-tokens) and [user tokens](./serve-reference.md#user-tokens).
@@ -76,10 +76,10 @@ The token URL is a credential. Whoever holds it can run conversions with your LL
 | Place | What it does |
 |-------|--------------|
 | **Convert** | Paste URLs (one per line), drop files or a folder, or **Upload**. Nothing is sent before **Convert**. A `.urls` file is a list of URLs, as on the command line |
-| **Options** | A dialog (a sheet from the bottom on a phone): Preset, Enhance (LLM, OCR and its language), Images, Output (profile, [document JSON](./cli.md#format)), Advanced (URL, Files, Pages, Other), and the equivalent command line to copy. A dot on **Options** means the choices differ from the defaults; **Save as default** stores them |
-| **Conversions** | Every item, grouped by submission, live. Filter by name, Failed or Notices; check rows to **Re-convert…** or delete several; **Stop remaining** stops what has not started; "⋯" has **Download all .zip** and **Retry failed** |
-| **Conversion window** | Click an item: **Preview** (Rendered with tables, math and diagrams, Source, Diff, and one-click **Copy Markdown**), **Compare** (the original beside the Markdown, with matching parts outlined and **Copy**), **Files** (every output file and the kept original), **Details** (status, source size, models, cost, URL conversion strategy and per-step fallback timeline, the request options as a command line, notices, the result's start) |
-| **Settings** | Appearance and language, Models, Access token, Config |
+| **Options** | A dialog (a sheet from the bottom on a phone): Preset, **LLM & OCR**, **Images & screenshots**, **Output format** (profile, [document JSON](./cli.md#format)), **Fetch strategy**, **Document engine**, **Page handling**, **Raw output & cache**, and a collapsible **CLI command** disclosure to copy. A dot on **Options** means the choices differ from the defaults; **Save as default** stores them |
+| **Conversions** | Every item, grouped by submission, live. Filter by name, Failed, Skipped (`skipped` stays distinct from `done`), or Notices; open **All conversions** / batch inspection for cause-grouped failure summaries; check rows to **Re-convert…** or delete several; **Stop remaining** stops what has not started; "⋯" has **Download all .zip** and **Retry failed** |
+| **Conversion window** | Click an item: **Preview** (Rendered with tables, math and diagrams, Source, Diff, and one-click **Copy Markdown**), **Compare** (the original beside the Markdown, with matching parts outlined and **Copy**), **Files** (every output file and the kept original; `.zip` appears only when more than one downloadable file exists), **Details** (outcome KPIs omitting Cost unless LLM was requested or ran, source size, models, URL **Fetch strategy**—plain text for direct 1-step `static`, a non-occluding fallback popover on multi-step recoveries, and an inline failed chain with diagnostics—compact height for 1-tab failed items, request options as a command line, and notices) |
+| **Settings** | Appearance, Models, Access token (hidden under `--no-auth` or desktop app), Config (purpose-grouped **Web fetching**, **Built-in browser** on macOS Desktop, and **Web clipper** cards, plus safe **Reset to defaults**) |
 
 In the window, ↑/↓ moves between items, **⌘F** / **Ctrl+F** searches the document (Preview and Compare), **C** opens Compare, **F** fills the browser and Escape closes it. On a phone the places move to a bottom bar and the window fills the screen.
 
@@ -132,7 +132,7 @@ stateDiagram-v2
 
 ## Updating
 
-The startup lines name a newer release; the ↻ at the end of the workbench's Build line (on a phone, the version line in Settings) checks now. `markitai update` updates the program and offers to restart the server: it lets running and queued conversions finish, then comes back on the same address with the same token. If the new version does not start, the old one is put back.
+The startup lines name a newer release; click the **Markitai v…** button in the sidebar footer (on a phone, the version line in Settings) and press ↻ to check now. `markitai update` updates the program and offers to restart the server: it lets running and queued conversions finish, then comes back on the same address with the same token. If the new version does not start, the old one is put back.
 
 ## API
 

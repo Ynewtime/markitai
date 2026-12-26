@@ -34,7 +34,6 @@ export function CookieImportDialog({
   onImported,
 }: CookieImportDialogProps) {
   const dialog = useRef<HTMLDivElement>(null);
-  useModal(dialog, onClose);
 
   const preferredDomain = useMemo(() => (initialDomain ? extractBaseDomain(initialDomain) : null), [initialDomain]);
 
@@ -45,6 +44,7 @@ export function CookieImportDialog({
 
   const [loadingSites, setLoadingSites] = useState(false);
   const [sites, setSites] = useState<ChromeSiteEntry[]>([]);
+  const [maxDomains, setMaxDomains] = useState(64);
   const [siteQuery, setSiteQuery] = useState("");
   const [selectedDomains, setSelectedDomains] = useState<Set<string>>(() => new Set());
   const [autoReuse, setAutoReuse] = useState(true);
@@ -52,13 +52,18 @@ export function CookieImportDialog({
   const [importing, setImporting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [openingDiskAuth, setOpeningDiskAuth] = useState(false);
+  const importingRef = useRef(false);
+  importingRef.current = importing;
+
+  useModal(dialog, onClose, { isBusy: () => importingRef.current });
 
   const siteLoadEpoch = useRef(0);
 
-  const errorForCode = (code?: string): string => {
+  const errorForCode = (code?: string, limit?: number): string => {
     if (code === "keychain_denied") return t.cookieImportErrKeychainDenied;
     if (code === "keychain_not_found") return t.cookieImportErrKeychainMissing;
     if (code === "permission_denied") return t.cookieImportErrPermission;
+    if (code === "too_many_domains") return t.cookieImportErrTooMany(limit ?? maxDomains);
     return t.cookieImportErrGeneric;
   };
 
@@ -103,6 +108,7 @@ export function CookieImportDialog({
         return;
       }
       setSites(res.sites);
+      if (typeof res.maxDomains === "number" && res.maxDomains > 0) setMaxDomains(res.maxDomains);
       if (preferredDomain && res.sites.some((s) => s.domain === preferredDomain)) {
         setSelectedDomains(new Set([preferredDomain]));
       } else {
@@ -134,22 +140,26 @@ export function CookieImportDialog({
     return total;
   }, [sites, selectedDomains]);
 
+  const atLimit = selectedDomains.size >= maxDomains;
+
   const toggleDomain = (domain: string) => {
     setSelectedDomains((prev) => {
       const next = new Set(prev);
       if (next.has(domain)) next.delete(domain);
-      else next.add(domain);
+      else if (next.size < maxDomains) next.add(domain);
       return next;
     });
   };
 
-  const visibleDomains = useMemo(() => orderedSites.slice(0, 64).map((s) => s.domain), [orderedSites]);
+  const visibleDomains = useMemo(() => orderedSites.map((s) => s.domain), [orderedSites]);
   const visibleSelectedCount = useMemo(
     () => visibleDomains.filter((d) => selectedDomains.has(d)).length,
     [visibleDomains, selectedDomains],
   );
-  const allVisibleSelected = visibleDomains.length > 0 && visibleSelectedCount === visibleDomains.length;
+  const selectableCap = Math.min(visibleDomains.length, maxDomains);
+  const allVisibleSelected = visibleDomains.length > 0 && visibleSelectedCount >= selectableCap && (visibleDomains.length <= maxDomains || selectedDomains.size >= maxDomains);
   const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
+  const selectAllLabel = visibleDomains.length > maxDomains ? t.cookieImportSelectFirstN(maxDomains) : t.cookieImportSelectAllN(visibleDomains.length);
 
   const toggleAllVisible = () => {
     setSelectedDomains((prev) => {
@@ -157,7 +167,10 @@ export function CookieImportDialog({
       if (allVisibleSelected) {
         for (const d of visibleDomains) next.delete(d);
       } else {
-        for (const d of visibleDomains) next.add(d);
+        for (const d of visibleDomains) {
+          if (next.size >= maxDomains) break;
+          next.add(d);
+        }
       }
       return next;
     });
@@ -178,13 +191,18 @@ export function CookieImportDialog({
 
   const runImport = async () => {
     if (!selectedProfileId || loadingSites || selectedDomains.size === 0 || importing) return;
+    if (selectedDomains.size > maxDomains) {
+      setErrorText(t.cookieImportErrTooMany(maxDomains));
+      return;
+    }
     setImporting(true);
     setErrorText(null);
-    const chosen = [...selectedDomains].slice(0, 64);
+    const chosen = [...selectedDomains];
     const res = await importChromeCookies(selectedProfileId, chosen);
     setImporting(false);
     if (!res.ok) {
-      setErrorText(errorForCode(res.errorCode));
+      if (typeof res.maxDomains === "number" && res.maxDomains > 0) setMaxDomains(res.maxDomains);
+      setErrorText(errorForCode(res.errorCode, res.maxDomains));
       return;
     }
     // Only authorize domains that actually had >= 1 verified cookie committed into WebKit.
@@ -282,8 +300,8 @@ export function CookieImportDialog({
                   role="checkbox"
                   class={`row-check cookie-select-all is-${allVisibleSelected ? "on" : someVisibleSelected ? "mixed" : "off"}`}
                   aria-checked={someVisibleSelected ? "mixed" : allVisibleSelected}
-                  aria-label={t.selectAll}
-                  title={t.selectAll}
+                  aria-label={selectAllLabel}
+                  title={selectAllLabel}
                   disabled={loadingSites || importing || visibleDomains.length === 0}
                   onClick={toggleAllVisible}
                 >
@@ -301,30 +319,39 @@ export function CookieImportDialog({
                   <Icon name="MagnifyingGlass" size={14} />
                 </label>
               </div>
+              {(orderedSites.length > maxDomains || atLimit) && (
+                <p class="cookie-limit-note" role="status">
+                  {t.cookieImportLimitHint(maxDomains)}
+                </p>
+              )}
               {loadingSites ? (
                 <p class="cookie-muted">{t.cookieImportLoadingSites}</p>
               ) : orderedSites.length === 0 ? (
                 <p class="cookie-muted">{t.cookieImportNoSites}</p>
               ) : (
-                <ul class="cookie-site-list" role="listbox" aria-multiselectable="true">
-                  {orderedSites.slice(0, 64).map((site) => {
-                    const checked = selectedDomains.has(site.domain);
-                    return (
-                      <li key={site.domain}>
-                        <label class={checked ? "cookie-site-row is-on" : "cookie-site-row"}>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={importing}
-                            onChange={() => toggleDomain(site.domain)}
-                          />
-                          <span class="cookie-site-domain">{site.domain}</span>
-                          <span class="cookie-site-count">{t.cookieImportCookieCount(site.cookieCount)}</span>
-                        </label>
-                      </li>
-                    );
-                  })}
-                </ul>
+                <fieldset class="cookie-site-fieldset">
+                  <legend class="sr-only">{t.cookieImportStepSites}</legend>
+                  <ul class="cookie-site-list">
+                    {orderedSites.map((site) => {
+                      const checked = selectedDomains.has(site.domain);
+                      const capBlocked = !checked && atLimit;
+                      return (
+                        <li key={site.domain}>
+                          <label class={checked ? "cookie-site-row is-on" : capBlocked ? "cookie-site-row is-disabled" : "cookie-site-row"}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={importing || capBlocked}
+                              onChange={() => toggleDomain(site.domain)}
+                            />
+                            <span class="cookie-site-domain">{site.domain}</span>
+                            <span class="cookie-site-count">{t.cookieImportCookieCount(site.cookieCount)}</span>
+                          </label>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </fieldset>
               )}
             </section>
           )}

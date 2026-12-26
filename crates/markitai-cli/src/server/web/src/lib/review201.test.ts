@@ -2,6 +2,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { h } from "preact";
+import { withStubDom } from "../../tests/helpers/dom.ts";
+import { HelpTooltip, InfoTip } from "../components/help-tooltip.tsx";
+import { Shell } from "../components/shell.tsx";
+import { en } from "../i18n/en.ts";
+import { pushLayer } from "../ui/layer-stack.ts";
 
 const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), "utf8");
 const css = read("../styles/app.css");
@@ -15,23 +21,72 @@ test("M4: the (i) beside a label is a small round target again, 24 px on a phone
   assert.match(css, /\.opt-help:focus-visible,\n\.weight-pill:focus-visible/);
   const hover = css.slice(css.indexOf("@media (hover: hover) and (pointer: fine)"));
   assert.match(hover, /\.opt-help:hover,/);
-  const phone = css.slice(css.indexOf("@media screen and (max-width: 760px) {\n  /* an (i)"));
+  const phone = css.slice(css.indexOf("/* an (i)"));
   assert.match(block(".opt-help::after", phone), /inset: -3px;/);
 });
 
-test("M3: Escape on an open (i) bubble closes the bubble only", () => {
-  const tip = read("../components/help-tooltip.tsx");
-  // caught first, on the window in the capture phase, and not passed on to the dialog or page under it
-  assert.match(tip, /window\.addEventListener\("keydown", escape, true\);/);
-  assert.match(tip, /window\.removeEventListener\("keydown", escape, true\);/);
-  const escape = tip.slice(tip.indexOf("const escape = (event: KeyboardEvent)"), tip.indexOf("const other ="));
-  assert.match(escape, /event\.preventDefault\(\);\s*event\.stopImmediatePropagation\(\);\s*dismiss\(\);/);
+test("M3: Escape on an open (i) bubble closes the bubble only via LayerStack", async () => {
+  await withStubDom(async ({ host, body, renderView, dispatchWindow, flush }) => {
+    let beneathDismissed = false;
+    const popBeneath = pushLayer({
+      id: "under",
+      kind: "modal",
+      modal: true,
+      getHost: () => null,
+      dismiss: () => {
+        beneathDismissed = true;
+      },
+    });
+    try {
+      renderView(h(InfoTip, { label: "More info", text: "Explains the setting." }));
+      await flush();
+
+      const anchor = host.querySelector(".help-anchor")!;
+      anchor.dispatch("mouseenter");
+      await flush();
+      assert.equal(body.querySelectorAll('[role="tooltip"]').length, 1);
+
+      // Escape closes the tooltip via LayerStack capture listener without leaking to layers beneath.
+      const res = dispatchWindow("keydown", { key: "Escape" });
+      await flush();
+      assert.equal(res.stopped, true);
+      assert.equal(body.querySelectorAll('[role="tooltip"]').length, 0);
+      assert.equal(beneathDismissed, false);
+    } finally {
+      popBeneath();
+    }
+  });
 });
 
-test("L8: a bubble opened from the keyboard stays while focus is on its control", () => {
-  const tip = read("../components/help-tooltip.tsx");
-  const timer = tip.slice(tip.indexOf("const timer = setTimeout"), tip.indexOf("AUTO_HIDE_MS + extraMs"));
-  assert.match(timer, /!hovered\.current && !keyboardOn\(anchor\.current\)/);
+test("L8 & Kimi #13: a bubble opened from the keyboard stays while focus is on its control even when pointer leaves", async () => {
+  await withStubDom(async ({ host, body, renderView, flush }) => {
+    renderView(
+      h(HelpTooltip, {
+        text: "Keyboard description",
+        children: (describedBy) => h("button", { type: "button", class: "trigger", "aria-describedby": describedBy }, "Help"),
+      }),
+    );
+    await flush();
+
+    const anchor = host.querySelector(".help-anchor")!;
+    const btn = host.querySelector(".trigger")!;
+    btn.focusVisible = true;
+    btn.focus();
+    await flush(30);
+    assert.equal(body.querySelectorAll('[role="tooltip"]').length, 1);
+
+    // Pointer enters then leaves while keyboard focus remains: bubble stays open past the 150ms hide timer!
+    anchor.dispatch("mouseenter");
+    anchor.dispatch("mouseleave");
+    await flush(200);
+    assert.equal(body.querySelectorAll('[role="tooltip"]').length, 1);
+
+    // Once focus leaves, bubble closes.
+    btn.focusVisible = false;
+    btn.blur();
+    await flush(20);
+    assert.equal(body.querySelectorAll('[role="tooltip"]').length, 0);
+  });
 });
 
 test("M2: the options dialog has a history entry, so Back closes it and stays on Convert", () => {
@@ -145,15 +200,40 @@ test("Ctrl+B / ⌘B folds the sidebar, never while typing or over a dialog", asy
   assert.equal(isTypingTarget(null), false);
   const shell = read("../components/shell.tsx");
   assert.match(shell, /if \(isTypingTarget\(event\.target as Element \| null\) \|\| isTypingTarget\(document\.activeElement\)\) return;/);
-  assert.match(shell, /if \(document\.querySelector\('\.veil, \[role="dialog"\], \[aria-modal="true"\], \.confirm-card, \.menu'\)\) return;/);
+  assert.match(shell, /if \(hasOpenLayer\(\)\) return;/);
   assert.match(shell, /if \(!document\.getElementById\("sidebar"\)\?\.getClientRects\(\)\.length\) return;/);
   assert.match(shell, /aria-keyshortcuts=\{shortcut\.aria\}/);
   assert.match(shell, /data-tip=\{`\$\{collapsed \? t\.expandSidebar : t\.collapseSidebar\} \$\{shortcut\.label\}`\}/);
-});
 
-test("Kimi #13: a pointer leaving a keyboard-opened (i) leaves its bubble open", () => {
-  const tip = read("../components/help-tooltip.tsx");
-  assert.match(tip, /const keyboardOn = \(anchor: HTMLElement \| null\): boolean => Boolean\(anchor && \(anchor\.matches\(":focus-visible"\) \|\| anchor\.querySelector\(":focus-visible"\)\)\);/);
-  const soon = tip.slice(tip.indexOf("const hideSoon = () => {"), tip.indexOf("const show = () => {"));
-  assert.match(soon, /if \(!keyboardOn\(anchor\.current\)\) setOpen\(false\);/);
+  // Verify live Shell suppresses Ctrl+B / ⌘B while a LayerStack layer is open and toggles once closed.
+  const { browserPlatform } = await import("./keys.ts");
+  const isMac = isMacPlatform(browserPlatform());
+  await withStubDom(async ({ document: doc, renderView, flush }) => {
+    let toggled = 0;
+    renderView(
+      h(Shell, {
+        t: en,
+        route: { view: "convert" },
+        version: null,
+        docsUrl: "https://markitai.dev",
+        sourceUrl: "https://github.com/Ynewtime/markitai",
+        active: 0,
+        total: 0,
+        collapsed: false,
+        onToggle: () => {
+          toggled += 1;
+        },
+        onNavigate: () => {},
+        sections: ["appearance", "models", "config"],
+        children: h("div", null, "body"),
+      }),
+    );
+    await flush();
+    const pop = pushLayer({ id: "open-modal", kind: "modal", modal: true, getHost: () => null, dismiss: () => {} });
+    doc.dispatchEvent({ type: "keydown", key: "b", code: "KeyB", ctrlKey: !isMac, metaKey: isMac, altKey: false, shiftKey: false, isComposing: false, repeat: false, target: doc.body });
+    assert.equal(toggled, 0);
+    pop();
+    doc.dispatchEvent({ type: "keydown", key: "b", code: "KeyB", ctrlKey: !isMac, metaKey: isMac, altKey: false, shiftKey: false, isComposing: false, repeat: false, target: doc.body });
+    assert.equal(toggled, 1);
+  });
 });

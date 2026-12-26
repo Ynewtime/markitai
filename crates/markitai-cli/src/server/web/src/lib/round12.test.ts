@@ -123,7 +123,7 @@ test("the Edit config page edits LF text and sends the file's endings", () => {
 test("the admin Config page separates general settings from a default-collapsed configuration file section", () => {
   const source = readFileSync(new URL("../components/settings-config.tsx", import.meta.url), "utf8");
   const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8");
-  assert.match(source, /const showGeneral = retentionEditable && !user && !doc\.read_only;/);
+  assert.match(source, /const showGeneral = Boolean\(retentionEditable && !user && doc && doc\.text !== null && !doc\.read_only\);/);
   assert.match(source, /const fileOpen = user \|\| \(fileToggled \?\? !showGeneral\);/);
   assert.match(source, /class="config-section config-general"/);
   assert.match(source, /class="config-section config-safety"/);
@@ -144,7 +144,7 @@ test("the admin Config page separates general settings from a default-collapsed 
   assert.match(css, /\.config-file-toggle\[aria-expanded="true"\] \.config-file-action > svg \{[^}]*transform: rotate\(180deg\);/);
 });
 
-test("config settings step LLM cost by $1, avoid inline unlimited clutter, fill browser grid width, and unify cursor", () => {
+test("config settings step LLM cost by $1, offer 3-way remote readers, fill browser grid width, and unify cursor", () => {
   const source = readFileSync(new URL("../components/settings-config.tsx", import.meta.url), "utf8");
   const settingsPage = readFileSync(new URL("../components/settings-page.tsx", import.meta.url), "utf8");
   const modelsPage = readFileSync(new URL("../components/settings-models.tsx", import.meta.url), "utf8");
@@ -153,7 +153,9 @@ test("config settings step LLM cost by $1, avoid inline unlimited clutter, fill 
   assert.match(source, /id=\{costInputId\}[\s\S]*?step="1"/);
   assert.equal(/id=\{costInputId\}[\s\S]*?step="0\.1"/.test(source), false);
   assert.equal(/config-cost-hint/.test(source), false);
-  assert.match(source, /\["unset", t\.configRemoteConsentDefault\]/);
+  assert.match(source, /value:\s*"never",\s*label:\s*t\.configRemoteConsentOff/);
+  assert.match(source, /value:\s*"unset",\s*label:\s*t\.configRemoteConsentManual/);
+  assert.match(source, /value:\s*"always",\s*label:\s*t\.configRemoteConsentAlways/);
   assert.match(source, /browser\.managed_installed \|\| \(browser\.available && browser\.source === "system"\)/);
   assert.match(source, /class="config-browser-local-row"[\s\S]*?class="config-browser-select"[\s\S]*?class="config-browser-input-row"/);
   assert.equal(/t\.configBrowserReadyLocal/.test(source), false);

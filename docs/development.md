@@ -23,7 +23,7 @@ python3.13 scripts/check.py --quick    # only crates affected since merge-base w
 ```
 
 - **Isolation:** Sets `HOME`/`USERPROFILE` → `.local/test-user-home` and `MARKITAI_HOME` → `.local/test-home`, unshims `mise`/`asdf` interpreters on `PATH`, hides local `copilot`/`claude`/`codex` binaries from Rust tests, and bounds helper-test subprocesses via `scripts/bounded_run.py`.
-- **Runners & skips:** Uses `cargo nextest` if installed (`MARKITAI_CHECK_RUNNER=cargo|nextest` overrides). `MARKITAI_CHECK_SKIP="name1 name2"` skips named Rust tests (e.g. Vision in macOS VMs). Auto-runs `bun install --frozen-lockfile` in `crates/markitai-cli/src/server/web/` if `node_modules` is stale.
+- **Runners & skips:** Uses `cargo nextest` if installed (`MARKITAI_CHECK_RUNNER=cargo|nextest` overrides). `MARKITAI_CHECK_SKIP="name1 name2"` skips named Rust tests (e.g. Vision in macOS VMs). Auto-runs `bun install --frozen-lockfile` in `crates/markitai-cli/src/server/web/` if `node_modules` is stale; `scripts/test_web_dist.py` runs workbench unit tests, `typecheck`, `check-css-scale.mjs` (scales, dead CSS classes, `760px`-only breakpoints, leaf-only `container-type`), `check-contrast.mjs` (139 light/dark WCAG 2.2 AA pairs), `check-copy.mjs` (en/zh/ja parity, dead keys, zero dashes, glossary, budgets), and `check-test-style.mjs` (`readFileSync` ratchet).
 - **Integration tests:** `crates/markitai-cli/tests/` compiles as two binaries (`integration` and `update`), including `tests/workflows.rs` validating `.github/workflows/*.yml`.
 - **Manual Rust commands:**
 
@@ -61,7 +61,7 @@ python3.13 scripts/desktop_web_install.py run --package PACKAGE [--evidence DIR]
 python3.13 scripts/desktop_web_install.py convert --pid PID --origin http://127.0.0.1:PORT
 ```
 
-- `vet` validates `desktop/native/app.json` and WiX XML, compiles and runs `desktop/native/core/mw_test.c`, and compile-checks release and `--e2e` native shells on the current host (macOS `clang`, Linux `cc`, or Windows MSVC `cl`).
+- `vet` validates `desktop/native/app.json` and WiX XML, compiles and runs `desktop/native/core/mw_test.c` (plus `desktop/native/macos/mw_macos_cookies_test.m` on macOS), and compile-checks release and `--e2e` native shells on the current host (macOS `clang`, Linux `cc`, or Windows MSVC `cl`).
 - On macOS, pass `--sign-identity "<NAME>"` or set `MARKITAI_MACOS_SIGN_IDENTITY="<NAME>"` (e.g. a local self-signed Code Signing certificate in Keychain Access or a `Developer ID Application:` certificate) to sign local or release `.app` bundles with a stable identity so macOS TCC permissions survive rebuilds; `Developer ID Application:` identities automatically add `--options runtime --timestamp` and sign the `.dmg` for notarization (`--e2e` always stays ad-hoc `-`).
 - `--e2e` builds an isolated `dev.markitai.app.e2e` automation binary driven by `desktop_web_e2e.py` (evidence in `.local/desktop-web-e2e/ROUND/`). `desktop_web_install.py run` installs, launches, converts via the bundled server, quits, and uninstalls on macOS/Linux.
 - `.github/workflows/desktop-web.yml` runs builds, install checks, and E2E on `macos-15`, `ubuntu-24.04` (Xvfb), and `windows-2025` (caching CLI archives by `desktop_web_build.py archive-key`).

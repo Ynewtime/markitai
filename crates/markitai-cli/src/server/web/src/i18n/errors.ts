@@ -4,8 +4,17 @@
 // every result keeps the service's own wording as `detail` for diagnosis.
 // A message that matches nothing is shown as written.
 import type { Locale } from "./locale.ts";
+import {
+  canRelayManuallyCause,
+  classifyFailure,
+  formatRecoveryHint,
+  isSiteRefusalCause,
+  looksLikeRawEnglish,
+  type ClassifiedFailure,
+  type RecoveryEnv,
+} from "../lib/failure-cause.ts";
 
-const en = {
+export const en = {
   errBadRequest: "The service could not accept this request.",
   errForbidden: "The service refused this request.",
   errNotFound: "The service could not find what was requested.",
@@ -150,16 +159,15 @@ const en = {
   errTooLarge: "The input is larger than a supported limit ({limit}).",
   errPageNotFound: "The page was not found (HTTP {status}).",
   errPageDenied: "The website refused access (HTTP {status}).",
-  errPageVerification:
-    "The website showed a verification or CAPTCHA page instead of the content. Save the page as HTML in your browser and convert the local file.",
-  errPageLogin:
-    "The website requires signing in to view this page. Save the page as HTML in your browser, or configure logged-in cookies for the local browser.",
-  errPageCloudflare:
-    "Blocked by the website's Cloudflare bot check (HTTP {status}). Save the page as HTML in your browser and convert the local file.",
-  errPageAntiBotHttp:
-    "The website blocked automated access (HTTP {status}). Save the page as HTML in your browser and convert the local file, or configure cookies for the local browser.",
-  errPageAntiBot:
-    "The website blocked automated access. Save the page as HTML in your browser and convert the local file, or configure cookies for the local browser.",
+  errPageVerification: "The website showed a verification or CAPTCHA page instead of the content.",
+  errPageLogin: "The website requires signing in to view this page.",
+  errPageCloudflare: "Blocked by the website's Cloudflare bot check (HTTP {status}).",
+  errPageCloudflareNoStatus: "Blocked by the website's Cloudflare bot check.",
+  errPageAntiBotHttp: "The website blocked automated access (HTTP {status}).",
+  errPageAntiBot: "The website blocked automated access.",
+  errPageJsRequired: "This page requires JavaScript to display its content.",
+  errPageReaderRefused: "The remote reader service could not fetch this page.",
+  errPageReaderRefusedHttp: "The remote reader service could not fetch this page (HTTP {status}).",
   errPageRate: "The website is limiting requests (HTTP {status}). Try again later.",
   errPageServer: "The website had a server error (HTTP {status}).",
   errPageHttp: "The website answered HTTP {status}.",
@@ -276,6 +284,7 @@ const API_REASONS: Record<string, MessageKey> = {
   url_list_too_large: "errUrlListTooLarge",
   invalid_output_name: "errInvalidOutputName",
   invalid_retry_body: "errInvalidRequest",
+  invalid_attempt_body: "errInvalidRequest",
   json_required: "errInvalidRequest",
   invalid_json: "errInvalidRequest",
   job_not_found: "errJobNotFound",
@@ -374,6 +383,7 @@ const ITEM_CODES: Record<string, MessageKey> = {
   no_model_configured: "errNoModel",
   unsupported: "errUnsupported",
   fetch_error: "errFetch",
+  fetch_failed: "errFetch",
   conversion_error: "errConversion",
   invalid_input: "errInvalidInput",
   is_directory: "errInvalidInput",
@@ -456,13 +466,9 @@ const OCR_SETUP_SHAPES: Shape[] = [
 const OCR_READING_FAILED =
   /^Local OCR: (?!image input is empty or exceeds |cannot identify image encoding$|cannot decode (?:TIFF )?image$|cannot decode image pixels$|decoded image exceeds |cannot read image orientation$|RGB image byte length |cannot prepare bounded OCR image$)/;
 
-/** First match wins: specific shapes precede general ones. */
+/** First match wins: specific non-fetch shapes (models, OCR, file limits) precede unified fetch classification. */
 const ITEM_SHAPES: Shape[] = [
   [/^No model configured\b/, () => ["errNoModel"]],
-  [BROWSER_MISSING, () => ["errBrowserMissing"]],
-  [/^No running local browser with remote debugging enabled was found\b/, () => ["errLiveBrowserMissing"]],
-  [/^Local browser remote-debugging permission denied:/, () => ["errLiveBrowserPermission"]],
-  [/^(?:Live browser connection was rejected or timed out|Cannot connect to local browser debugging port)\b/, () => ["errLiveBrowserRejected"]],
   ...OCR_SETUP_SHAPES,
   [OCR_READING_FAILED, () => ["errOcrFailed"]],
   // A scanned page's failure quotes its cause, whatever the reader said.
@@ -488,28 +494,64 @@ const ITEM_SHAPES: Shape[] = [
     /^(?:LLM (?:returned|response|output|document response|per-document|dollar budget)|Cannot read LLM response)/,
     () => ["errModelFailed"],
   ],
-  [
-    /served a verification page instead of the content\b|^HTML challenge page cannot be extracted\b/,
-    () => ["errPageVerification"],
-  ],
-  [/served a login page instead of the content\b/, () => ["errPageLogin"]],
-  [/^HTTP (\d{3})\b[\s\S]*Cloudflare bot check/, (match) => ["errPageCloudflare", { status: match[1] ?? "" }]],
-  [
-    /^HTTP (\d{3})\b[\s\S]*open the page in your browser and save it/,
-    (match) => ["errPageAntiBotHttp", { status: match[1] ?? "" }],
-  ],
-  [/^HTTP (\d{3})\b/, (match) => [httpKey("errPage", match[1] ?? ""), { status: match[1] ?? "" }]],
-  [/open the page in your browser and save it/, () => ["errPageAntiBot"]],
-  [/timed out|\btimeout\b/i, (_match, kind) => [kind === "url" ? "errFetchTimeout" : "errTimeout"]],
-  [
-    /error sending request|dns error|failed to lookup address|connection refused|tcp connect error|Cannot resolve URL hostname|URL has no hostname/i,
-    () => ["errUnreachable"],
-  ],
-  [/^Remote fetching is disabled by policy/, () => ["errFetchPolicy"]],
-  [/no extractable content|returned no content|returned empty content/, () => ["errNoContent"]],
   [/^file exceeds upload limit/, () => ["errFileTooLarge"]],
   [/exceeds (?:the )?(\d+(?:\.\d+)? ?[KMG]iB)/, (match) => ["errTooLarge", { limit: match[1] ?? "" }]],
 ];
+
+function causeMessageKey(cause: ClassifiedFailure, kind?: string): [MessageKey, Values?] {
+  switch (cause.kind) {
+    case "cloudflare":
+      return cause.status ? ["errPageCloudflare", { status: cause.status }] : ["errPageCloudflareNoStatus"];
+    case "verification":
+      return ["errPageVerification"];
+    case "login":
+      return ["errPageLogin"];
+    case "denied":
+      return ["errPageDenied", { status: cause.status ?? "403" }];
+    case "anti_bot":
+      return cause.status ? ["errPageAntiBotHttp", { status: cause.status }] : ["errPageAntiBot"];
+    case "rate_limit":
+      return ["errPageRate", { status: cause.status ?? "429" }];
+    case "not_found":
+      return ["errPageNotFound", { status: cause.status ?? "404" }];
+    case "gone":
+      return ["errPageNotFound", { status: cause.status ?? "410" }];
+    case "server_error":
+      return ["errPageServer", { status: cause.status ?? "500" }];
+    case "http_error":
+      return [httpKey("errPage", cause.status ?? "400"), { status: cause.status ?? "" }];
+    case "js_required":
+      return ["errPageJsRequired"];
+    case "browser_unavailable":
+      return ["errBrowserMissing"];
+    case "live_browser_missing":
+      return ["errLiveBrowserMissing"];
+    case "live_browser_permission":
+      return ["errLiveBrowserPermission"];
+    case "live_browser_rejected":
+      return ["errLiveBrowserRejected"];
+    case "reader_refused":
+      return cause.status ? ["errPageReaderRefusedHttp", { status: cause.status }] : ["errPageReaderRefused"];
+    case "timeout":
+      return [kind === "url" ? "errFetchTimeout" : "errTimeout"];
+    case "network":
+    case "navigation_failed":
+      return ["errUnreachable"];
+    case "no_content":
+      return ["errNoContent"];
+    case "fetch_policy":
+      return ["errFetchPolicy"];
+    case "too_large":
+      return ["errTooLarge", { limit: cause.limit ?? "50 MiB" }];
+    case "cancelled":
+      return ["itemStopped"];
+    case "partial_text":
+    case "probe_failed":
+    case "extract_failed":
+    case "fetch_generic":
+      return ["errFetch"];
+  }
+}
 
 /** Provider probe and discovery details, which the core words as fixed phrases. */
 const NOTE_SHAPES: Shape[] = [
@@ -576,6 +618,28 @@ export function producibleKeys(): MessageKey[] {
   for (const shapes of [ITEM_SHAPES, NOTE_SHAPES]) {
     for (const [, pick] of shapes) for (const kind of ["file", "url"]) keys.add(pick(probe, kind)[0]);
   }
+  for (const extra of [
+    "errBrowserMissing",
+    "errLiveBrowserMissing",
+    "errLiveBrowserPermission",
+    "errLiveBrowserRejected",
+    "errPageVerification",
+    "errPageLogin",
+    "errPageCloudflare",
+    "errPageCloudflareNoStatus",
+    "errPageAntiBotHttp",
+    "errPageAntiBot",
+    "errPageJsRequired",
+    "errPageReaderRefused",
+    "errPageReaderRefusedHttp",
+    "errTimeout",
+    "errFetchTimeout",
+    "errUnreachable",
+    "errFetchPolicy",
+    "errNoContent",
+  ] as const) {
+    keys.add(extra);
+  }
   return [...keys];
 }
 
@@ -606,6 +670,8 @@ export interface ItemProblem extends Described {
   hint: boolean;
   /** The folded extension list of an unsupported-format message. */
   formats: string;
+  /** Unified classified fetch/URL cause when recognized. */
+  cause?: ClassifiedFailure | null;
 }
 
 /** A failed item's error, by code or recognizable shape. */
@@ -616,22 +682,34 @@ export function itemErrorText(
   const text = typeof item.error === "string" ? item.error : "";
   const code = item.error_code ?? undefined;
   if (code === "cancelled" || text === "cancelled (stopped by request)") {
-    return { text: message(locale, "itemStopped"), detail: text, hint: true, formats: "" };
+    return { text: message(locale, "itemStopped"), detail: text, hint: true, formats: "", cause: null };
   }
   if (code === "shutdown" || text === "cancelled (server shutdown)") {
-    return { text: message(locale, "itemShutdown"), detail: text, hint: true, formats: "" };
+    return { text: message(locale, "itemShutdown"), detail: text, hint: true, formats: "", cause: null };
   }
   const split = text.indexOf(" Supported extensions:");
   const head = split > 0 ? text.slice(0, split) : text;
   const formats = split > 0 ? text.slice(split + 1).replace(/^Supported extensions:\s*/, "").replace(/\.$/, "") : "";
   const unsupported = /^Unsupported file format: (.+)\.$/.exec(head);
   if (unsupported) {
-    return { text: message(locale, "unsupportedFormat", { format: unsupported[1] ?? "" }), detail: text, hint: false, formats };
+    return { text: message(locale, "unsupportedFormat", { format: unsupported[1] ?? "" }), detail: text, hint: false, formats, cause: null };
   }
-  const found =
-    shaped(locale, head, ITEM_SHAPES, item.kind) ??
-    (code && ITEM_CODES[code] ? { text: message(locale, ITEM_CODES[code]), detail: text } : { text, detail: "" });
-  return { ...found, detail: found.detail ? text : "", hint: false, formats };
+  const nonFetch = shaped(locale, head, ITEM_SHAPES, item.kind);
+  if (nonFetch) {
+    return { ...nonFetch, detail: text, hint: false, formats, cause: null };
+  }
+  const classified = classifyFailure(head, { code, kind: item.kind });
+  if (classified) {
+    const [msgKey, values] = causeMessageKey(classified, item.kind);
+    return { text: message(locale, msgKey, values), detail: text, hint: false, formats, cause: classified };
+  }
+  if (code && ITEM_CODES[code]) {
+    return { text: message(locale, ITEM_CODES[code]), detail: text, hint: false, formats, cause: null };
+  }
+  if (locale !== "en" && item.kind === "url" && looksLikeRawEnglish(head)) {
+    return { text: message(locale, "errFetch"), detail: text, hint: false, formats, cause: null };
+  }
+  return { text, detail: "", hint: false, formats, cause: null };
 }
 
 export function serviceNote(locale: Locale, text: unknown): Described {
@@ -673,17 +751,28 @@ export function captureErrorText(
 export const isOcrLanguageFailure = (error: string | null): boolean => OCR_LANGUAGE.test(error ?? "");
 
 /** Missing local browser (headless shell not installed or explicit path invalid); recoverable in Settings → Config. */
-export const isBrowserMissing = (item: { error?: string | null }): boolean => BROWSER_MISSING.test(item.error ?? "");
+export const isBrowserMissing = (item: { error?: string | null; error_code?: string | null }): boolean =>
+  BROWSER_MISSING.test(item.error ?? "") ||
+  classifyFailure(item.error, { code: item.error_code })?.kind === "browser_unavailable";
 
-const SITE_REFUSAL =
-  /served a (?:verification|login) page instead of the content\b|^HTML challenge page cannot be extracted\b|Cloudflare bot check|open the page in your browser and save it|^HTTP (?:401|403)\b/;
+/** The conversion was turned away by a site's login wall, CAPTCHA, Cloudflare, or anti-bot check (eligible for auto-fallback). */
+export const isSiteRefusal = (item: { error?: string | null; error_code?: string | null; kind?: string }): boolean =>
+  isSiteRefusalCause(classifyFailure(item.error, { code: item.error_code, kind: item.kind }));
 
-/** The conversion was turned away by a site's login wall, CAPTCHA, or anti-bot check. */
-export const isSiteRefusal = (item: { error?: string | null }): boolean => SITE_REFUSAL.test(item.error ?? "");
+/** Eligible for manual "Extract in built-in browser" CTA (site refusals + JS required, browser unavailable, reader refused, empty). */
+export const canRelayManually = (item: { error?: string | null; error_code?: string | null; kind?: string }): boolean =>
+  canRelayManuallyCause(classifyFailure(item.error, { code: item.error_code, kind: item.kind }));
+
+/** Capability-aware recovery guidance for a failed URL item (keeps Desktop free of archaic "Save as HTML" text). */
+export const itemRecoveryHint = (
+  locale: Locale,
+  item: { error?: string | null; error_code?: string | null; kind?: string },
+  env: RecoveryEnv,
+): string | null => formatRecoveryHint(locale, classifyFailure(item.error, { code: item.error_code, kind: item.kind }), env);
 
 /** Keep unsupported formats/capabilities blocked; missing models, browsers and downloads are recoverable. */
 export const isUnsupported = (item: { error?: string | null; error_code?: string | null }): boolean => {
   const error = item.error ?? "";
   if (/^Unsupported file format:/.test(error)) return true;
-  return item.error_code === "unsupported" && !OCR_MODEL_MISSING.test(error) && !OCR_MODEL_DOWNLOAD.test(error) && !BROWSER_MISSING.test(error);
+  return item.error_code === "unsupported" && !OCR_MODEL_MISSING.test(error) && !OCR_MODEL_DOWNLOAD.test(error) && !isBrowserMissing(item);
 };

@@ -55,7 +55,7 @@ test("the window header's name and icons sit on the arrows' line", () => {
   assert.match(css, /@media \(min-resolution: 2dppx\) \{\n  \.peek:not\(\.is-phone\) \.peek-title > \.mid-name \{\n    transform: translateY\(-0\.5px\);/);
   assert.match(rule(".peek:not(.is-phone) .peek-head .action-menu > .icon-btn > svg"), /width: 17px;\n  height: 17px;/);
   const peek = readFileSync(new URL("../components/peek.tsx", import.meta.url), "utf8");
-  const header = peek.slice(peek.indexOf('<header class="peek-head">'), peek.indexOf("</header>"));
+  const header = peek.slice(peek.indexOf('<header class="peek-head"'), peek.indexOf("</header>"));
   const desktop = [...header.matchAll(/!phone && \([\s\S]*?\n *\)\}/g)].map((block) => block[0]).join("");
   const sizes = [...desktop.matchAll(/size=\{(\d+)\}/g)].map((size) => Number(size[1]));
   assert.ok(sizes.length >= 4 && sizes.every((size) => size % 2 === 1), `desktop header icon sizes ${sizes}`);

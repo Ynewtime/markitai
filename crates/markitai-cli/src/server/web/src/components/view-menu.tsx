@@ -4,6 +4,7 @@
 // The arrow keys walk it, Home and End jump, Escape and a click elsewhere
 // close it and give focus back to the button.
 import { useEffect, useRef, useState } from "preact/hooks";
+import { useLayer } from "../ui/use-layer.ts";
 import { Icon } from "./icons.tsx";
 
 interface Choice<T extends string> {
@@ -38,19 +39,23 @@ export function ViewMenu<V extends string>({
   const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const items = () => [...(root.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
-  useEffect(() => {
-    if (!open) return;
-    requestAnimationFrame(() => (items().find((item) => item.getAttribute("aria-checked") === "true") ?? items()[0])?.focus());
-    const away = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", away, true);
-    return () => document.removeEventListener("pointerdown", away, true);
-  }, [open]);
   const close = () => {
     setOpen(false);
     trigger.current?.focus();
   };
+  useLayer({
+    open,
+    kind: "menu",
+    modal: false,
+    getHost: () => root.current,
+    onDismiss: close,
+    onOutside: (target) => Boolean(root.current?.contains(target)),
+    onOutsideDismiss: () => setOpen(false),
+  });
+  useEffect(() => {
+    if (!open) return;
+    requestAnimationFrame(() => (items().find((item) => item.getAttribute("aria-checked") === "true") ?? items()[0])?.focus());
+  }, [open]);
   const onKeyDown = (event: KeyboardEvent) => {
     if (!open) return;
     const list = items();

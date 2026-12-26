@@ -17,9 +17,17 @@ export function sidebarShortcut(mac: boolean): { label: string; aria: string } {
   return mac ? { label: "⌘B", aria: "Meta+B" } : { label: "Ctrl+B", aria: "Control+B" };
 }
 
+/** True while a CJK/Japanese IME composition is active (including WebKit's keyCode 229). */
+export function isImeKey(event: Pick<KeyboardEvent, "isComposing"> & { keyCode?: number }): boolean {
+  return Boolean(event.isComposing || event.keyCode === 229);
+}
+
 /** The key press is the shortcut: B (any layout's B key) with ⌘ on a Mac, Ctrl elsewhere, nothing else held. */
-export function isSidebarShortcut(event: Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "isComposing" | "repeat">, mac: boolean): boolean {
-  if (event.isComposing || event.repeat || event.altKey || event.shiftKey) return false;
+export function isSidebarShortcut(
+  event: Pick<KeyboardEvent, "key" | "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "isComposing" | "repeat"> & { keyCode?: number },
+  mac: boolean,
+): boolean {
+  if (isImeKey(event) || event.repeat || event.altKey || event.shiftKey) return false;
   if (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return false;
   return event.code === "KeyB" || event.key === "b" || event.key === "B";
 }

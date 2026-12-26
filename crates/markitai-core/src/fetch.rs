@@ -921,10 +921,26 @@ impl Trace {
         if let Some(last) = attempts.last()
             && last.strategy == step
             && last.outcome == "ok"
+            && last.code.is_none()
         {
             return;
         }
         attempts.push(crate::FetchAttempt::ok(step));
+    }
+
+    pub(super) fn record_ok_code(&self, step: &str, code: &str) {
+        let code_opt = (!code.trim().is_empty()).then(|| code.to_owned());
+        let mut attempts = self.0.borrow_mut();
+        if let Some(last) = attempts.last_mut()
+            && last.strategy == step
+            && last.outcome == "ok"
+        {
+            if last.code.is_none() && code_opt.is_some() {
+                last.code = code_opt;
+            }
+            return;
+        }
+        attempts.push(crate::FetchAttempt::ok_with_code(step, code));
     }
 
     pub(super) fn record_failed(&self, step: &str, reason: impl AsRef<str>) {
@@ -943,22 +959,44 @@ impl Trace {
         attempts.push(crate::FetchAttempt::failed(step, reason));
     }
 
+    pub(super) fn record_failed_code(&self, step: &str, code: &str, reason: impl AsRef<str>) {
+        let summarized = summarize_attempt_reason(reason.as_ref());
+        let reason = (!summarized.is_empty()).then_some(summarized);
+        let code_opt = (!code.trim().is_empty()).then(|| code.to_owned());
+        let mut attempts = self.0.borrow_mut();
+        if let Some(last) = attempts.last_mut()
+            && last.strategy == step
+            && last.outcome == "failed"
+        {
+            if last.code.is_none() && code_opt.is_some() {
+                last.code = code_opt;
+            }
+            if last.reason.is_none() && reason.is_some() {
+                last.reason = reason;
+            }
+            return;
+        }
+        attempts.push(crate::FetchAttempt::failed_with_code(step, code, reason));
+    }
+
     pub(super) fn record_error(&self, step: &str, error: &Error) {
         self.record_failed(step, error.to_string());
     }
 
-    /// Promote the last recorded attempt for `step` to `"ok"` when no later
-    /// fallback step ran after it (e.g., keeping a static JS shell when no
-    /// browser or remote service ran).
-    pub(super) fn promote_last_to_ok(&self, step: &str) {
+    /// Promote the last recorded attempt for `step` to `"ok"` with a structured
+    /// `code` when no later fallback step ran after it (e.g., keeping a static
+    /// JS shell under a static-only order).
+    pub(super) fn promote_last_to_ok_code(&self, step: &str, code: &str) {
+        let code_opt = (!code.trim().is_empty()).then(|| code.to_owned());
         let mut attempts = self.0.borrow_mut();
         if let Some(last) = attempts.last_mut()
             && last.strategy == step
         {
             last.outcome = "ok".into();
+            last.code = code_opt;
             last.reason = None;
         } else {
-            attempts.push(crate::FetchAttempt::ok(step));
+            attempts.push(crate::FetchAttempt::ok_with_code(step, code));
         }
     }
 

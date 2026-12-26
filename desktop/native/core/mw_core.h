@@ -398,6 +398,11 @@ typedef struct {
     const char *relay_reload;
     const char *relay_more;
     const char *relay_open_external;
+    const char *relay_verify_hint;
+    const char *relay_invalid_url;
+    const char *relay_extract_failed;
+    const char *relay_extract_empty;
+    const char *relay_extract_too_large;
 } mw_texts_t;
 
 const mw_texts_t *mw_texts_for(mw_lang_t lang);

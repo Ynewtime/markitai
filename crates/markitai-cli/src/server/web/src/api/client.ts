@@ -14,8 +14,10 @@ import type {
   ConfigDocument,
   CreateJobResponse,
   DiscoveryResult,
+  FetchAttemptReportRequest,
   RegeneratedToken,
   HistoryEntry,
+  ItemPayload,
   ItemResult,
   JobOptions,
   JobSnapshot,
@@ -455,6 +457,9 @@ export function retryItem(
   if (capturedHtml !== undefined) body.captured_html = capturedHtml;
   return json<CreateJobResponse>(`/api/jobs/${enc(job)}/items/${enc(item)}/retry`, { method: "POST", body });
 }
+
+export const recordFetchAttempt = (job: string, item: string, body: FetchAttemptReportRequest) =>
+  json<ItemPayload>(`/api/jobs/${enc(job)}/items/${enc(item)}/attempts`, { method: "POST", body });
 
 export const deleteItem = (job: string, item: string) =>
   json<null>(`/api/jobs/${enc(job)}/items/${enc(item)}`, { method: "DELETE" });

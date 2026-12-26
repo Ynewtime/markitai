@@ -3,15 +3,15 @@
 // keeps the selected item and the open preview in its address, so reloads and
 // Back return to them. Notices sit in the page, never over its buttons.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, claimClip, clearPrimed, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, openClipStream, primeBoot, setItemAssets, setTicketDownloads } from "./api/client.ts";
+import { ApiError, claimClip, clearPrimed, documentPath, fetchBlob, fetchCapabilities, fetchOriginal, filePath, itemArchivePath, NetworkError, NoAnswerError, openClipStream, primeBoot, recordFetchAttempt, setItemAssets, setTicketDownloads } from "./api/client.ts";
 import { EventStream, ReconnectBackoff } from "./api/events.ts";
 import { confirmTokenPersistence, onTokenRotated, setToken } from "./api/token.ts";
-import type { Capabilities, ConvertDefaultsView, JobOptions } from "./api/types.ts";
+import type { BuiltinBrowserAttemptCode, Capabilities, ConvertDefaultsView, JobOptions } from "./api/types.ts";
 import { CloudflareDialog } from "./components/cloudflare-dialog.tsx";
 import { CookieImportDialog } from "./components/cookie-import-dialog.tsx";
 import { ConvertPage } from "./components/convert-page.tsx";
 import { DropOverlay } from "./components/drop-overlay.tsx";
-import { MAX_NOTES, NoticeStack, type Note } from "./components/notes.tsx";
+import { NoticeStack, type Note } from "./components/notes.tsx";
 import { onToast, toast, withLead } from "./lib/toast.ts";
 import { OptionsPanel } from "./components/options-panel.tsx";
 import { Shell, useSidebar } from "./components/shell.tsx";
@@ -20,11 +20,11 @@ import { StateBlock } from "./components/state-block.tsx";
 import { TokenDialog } from "./components/token-dialog.tsx";
 import { UpdateCheck, UpdateEntry, UpdatePanel } from "./components/update.tsx";
 import { UrlInput } from "./components/url-input.tsx";
-import type { InspectorContext, ItemActionsApi, JobActionsApi } from "./components/inspector.tsx";
+import type { InspectorContext, ItemActionsApi, JobActionsApi, ShowItemsOptions } from "./components/inspector.tsx";
 import { useCloudflareConsent } from "./hooks/use-cloudflare-consent.ts";
 import { useConnectivity } from "./hooks/use-connectivity.ts";
 import { useConversions } from "./hooks/use-conversions.ts";
-import { useMedia } from "./hooks/use-media.ts";
+import { COMPACT, useMedia } from "./hooks/use-media.ts";
 import { invalidateOriginalStore } from "./hooks/use-original.ts";
 import { takeUpdated, useUpdate } from "./hooks/use-update.ts";
 import { detectLocale, dicts, loadLocale, storeLocale, type Locale } from "./i18n/index.ts";
@@ -56,14 +56,29 @@ import {
   type RelayIntent,
   type RelayStateDetail,
 } from "./lib/relay-protocol.ts";
+import { createRelayRun, type RelayRunOutcome, type RelayRunSnapshot } from "./lib/relay-run.ts";
 import { parseUrls } from "./lib/urls.ts";
 
 const DEFAULT_DOCS = "https://markitai.dev";
 const DEFAULT_SOURCE = "https://github.com/Ynewtime/markitai";
-/** Below this width the inspector is a bottom sheet and the preview a full-screen view. */
-const PHONE = "(max-width: 960px)";
-/** Below this width the sidebar gives way to the top bar, and the update card is a bottom sheet. */
-const SHEET = "(max-width: 760px)";
+
+const ATTEMPT_CODES: ReadonlySet<BuiltinBrowserAttemptCode> = new Set([
+  "verification_required",
+  "navigation_failed",
+  "timeout",
+  "cancelled",
+  "empty",
+  "too_large",
+  "probe_failed",
+  "extract_failed",
+]);
+
+function toAttemptCode(reason: string | undefined): BuiltinBrowserAttemptCode {
+  if (reason && ATTEMPT_CODES.has(reason as BuiltinBrowserAttemptCode)) {
+    return reason as BuiltinBrowserAttemptCode;
+  }
+  return "extract_failed";
+}
 
 interface Upload {
   loaded: number;
@@ -189,11 +204,12 @@ export function App() {
   const announce = useCallback((message: string) => setLive((previous) => (previous === message ? `${message} ` : message)), []);
   useEffect(() => setLive(""), [locale]);
 
-  // ---- transient notices: oldest first, newest last; a fourth removes the oldest
+  // ---- transient notices: regular toasts cap at MAX_NOTES; progress lives in a singleton slot (NoticeStack).
   const [notes, setNotes] = useState<Note[]>([]);
   const note = useCallback((next: Omit<Note, "id"> & { id?: string }) => {
     const id = next.id ?? `note-${++noteSequence}`;
-    setNotes((previous) => [...previous.filter((entry) => entry.id !== id), { ...next, id }].slice(-MAX_NOTES));
+    const entry = { ...next, id } as Note;
+    setNotes((previous) => [...previous.filter((item) => item.id !== id), entry]);
     return id;
   }, []);
   const dismiss = useCallback((id: string) => setNotes((previous) => previous.filter((entry) => entry.id !== id)), []);
@@ -216,7 +232,7 @@ export function App() {
   const refreshCaps = useCallback((): Promise<"ok" | "unauthorized" | "throttled" | "error"> => {
     return fetchCapabilities().then(
       (value) => {
-        confirmTokenPersistence();
+        if (value.access?.auth_required !== false) confirmTokenPersistence();
         setItemAssets(value.features?.item_assets === true);
         setTicketDownloads(value.features?.download_tickets === true);
         setCaps(value);
@@ -404,14 +420,14 @@ export function App() {
     else if (push) history.pushState(narrowed ? { wb: ONLY_ENTRY, only: narrowed } : null, "", url);
     else history.replaceState(history.state, "", url);
   }, []);
-  // A wide screen never shows the phone's settings index.
-  const phone = useMedia(PHONE);
+  // Single compact shell tier (`<= 760px`): wide screens never show the phone's settings index.
+  const compact = useMedia(COMPACT);
   useEffect(() => {
-    if (route.view === "settings" && route.section === null && !phone) {
+    if (route.view === "settings" && route.section === null && !compact) {
       history.replaceState(null, "", "/settings/appearance");
       setRoute({ view: "settings", section: "appearance" });
     }
-  }, [route, phone]);
+  }, [route, compact]);
 
   const [collapsedSidebar, toggleSidebar] = useSidebar();
   const routeRef = useRef(route);
@@ -483,17 +499,23 @@ export function App() {
   const [relayAutoFallback, setRelayAutoFallback] = useState<boolean>(readRelayAutoFallback);
   const relayAutoFallbackRef = useRef(relayAutoFallback);
   relayAutoFallbackRef.current = relayAutoFallback;
+  const relayRunRef = useRef<ReturnType<typeof createRelayRun> | null>(null);
+  const [relaySnap, setRelaySnap] = useState<RelayRunSnapshot>({
+    runId: 0,
+    active: null,
+    index: 0,
+    total: 0,
+    queued: 0,
+    hasAuto: false,
+  });
   const updateRelayAutoFallback = useCallback((enabled: boolean) => {
     const next = writeRelayAutoFallback(enabled);
     relayAutoFallbackRef.current = next;
     setRelayAutoFallback(next);
     if (!next) {
-      autoFallbackQueue.current = [];
-      autoFallbackAbort.current?.abort();
-      autoFallbackAbort.current = null;
-      dismiss("relay-capture");
+      relayRunRef.current?.cancelAuto();
     }
-  }, [dismiss]);
+  }, []);
   useEffect(() => {
     if (!isDesktopRelayAvailable()) return;
     let active = true;
@@ -504,16 +526,13 @@ export function App() {
       relayAutoFallbackRef.current = prefs.relayAutoFallback;
       setRelayAutoFallback(prefs.relayAutoFallback);
       if (!prefs.relayAutoFallback) {
-        autoFallbackQueue.current = [];
-        autoFallbackAbort.current?.abort();
-        autoFallbackAbort.current = null;
-        dismiss("relay-capture");
+        relayRunRef.current?.cancelAuto();
       }
     });
     return () => {
       active = false;
     };
-  }, [dismiss]);
+  }, []);
   const [cookieImport, setCookieImport] = useState<{ domain?: string } | null>(null);
   const capsRef = useRef(caps);
   capsRef.current = caps;
@@ -522,13 +541,6 @@ export function App() {
   const pendingInPlaceToasts = useRef<Map<string, InPlaceRetryTracker>>(new Map());
   const seenAutoFallback = useRef<Set<string>>(new Set());
   const autoFallbackInitialized = useRef(false);
-  const autoFallbackQueue = useRef<SessionItem[]>([]);
-  const autoFallbackAbort = useRef<AbortController | null>(null);
-  const drainingAutoFallback = useRef(false);
-  useEffect(() => () => {
-    autoFallbackAbort.current?.abort();
-    autoFallbackAbort.current = null;
-  }, []);
   const retryWithCapturedHtmlRef = useRef<
     (item: SessionItem, packed: NonNullable<ReturnType<typeof packageCapturedHtml>>, nextOptions?: JobOptions, alreadyAuthorized?: boolean) => Promise<boolean>
   >(async () => false);
@@ -700,15 +712,16 @@ export function App() {
         toast({ id: "relay-failed", tone: "error", text: dicts[localeRef.current].relayFailedToast });
         return;
       }
-      const meta = (raw && typeof raw === "object" ? raw : {}) as { operationId?: unknown; intent?: unknown };
+      const meta = (raw && typeof raw === "object" ? raw : {}) as { operationId?: unknown; intent?: unknown; navGen?: unknown };
       const operationId = typeof meta.operationId === "string" ? meta.operationId : undefined;
+      const navGen = typeof meta.navGen === "number" ? meta.navGen : undefined;
       const intent =
         meta.intent === "browse" || meta.intent === "retry" || meta.intent === "stage"
           ? (meta.intent as RelayIntent)
           : undefined;
       const domain = extractBaseDomain(parsed.url);
       const resolution = relayCoord.current.resolveCapture(
-        { operationId, intent, url: parsed.url },
+        { operationId, intent, url: parsed.url, navGen },
         (key) => conversionsRef.current.items.find((candidate) => candidate.key === key),
       );
       if (resolution.action === "retry_item") {
@@ -716,7 +729,7 @@ export function App() {
         if (packed) {
           if (domain) setRelayDomains(addRelayDomains([domain]));
           if (resolution.nextOp) {
-            openDesktopRelay(resolution.nextOp.requestedUrl, resolution.nextOp.operationId, "retry");
+            openDesktopRelay(resolution.nextOp.requestedUrl, resolution.nextOp.operationId, "retry", "verification_required");
           }
           void retryWithCapturedHtmlRef.current(resolution.liveItem, packed, resolution.op.options);
           focusDesktopWindow();
@@ -726,7 +739,7 @@ export function App() {
       if (resolution.action === "rejected") {
         toast({ id: "relay-target-changed", tone: "warning", text: dicts[localeRef.current].relayTargetChangedToast });
         if (resolution.nextOp) {
-          openDesktopRelay(resolution.nextOp.requestedUrl, resolution.nextOp.operationId, "retry");
+          openDesktopRelay(resolution.nextOp.requestedUrl, resolution.nextOp.operationId, "retry", "verification_required");
         }
       }
       const ok = stageCapturedPage(raw, false, true);
@@ -746,30 +759,29 @@ export function App() {
         document.documentElement.toggleAttribute("data-relay-open", true);
       } else if (detail.phase === "closed") {
         document.documentElement.toggleAttribute("data-relay-open", false);
+      } else if (detail.phase === "failed" && detail.operationId && detail.code) {
+        const op = relayCoord.current.pendingOperations().find((entry) => entry.operationId === detail.operationId);
+        const live = op ? conversionsRef.current.items.find((candidate) => candidate.key === op.itemKey) : undefined;
+        if (live && live.status === "error" && capsRef.current?.features?.fetch_attempt_report === true) {
+          void recordFetchAttempt(live.jobId, live.itemId, {
+            strategy: "builtin_browser",
+            outcome: "failed",
+            code: toAttemptCode(String(detail.code)),
+            expected_finished_at: live.finishedAt,
+          })
+            .then((updated) => conversionsRef.current.applyItemPayload(live.jobId, updated))
+            .catch(() => undefined);
+        }
       }
       relayCoord.current.handleStateEvent(detail);
-    };
-    const onRelayPane = (event: Event) => {
-      const detail = (event as CustomEvent<{ open?: unknown; closeReason?: unknown; operationId?: unknown } | null>).detail;
-      const open = detail?.open === true;
-      document.documentElement.toggleAttribute("data-relay-open", open);
-      if (!open && detail?.closeReason === "user") {
-        relayCoord.current.handleStateEvent({
-          phase: "closed",
-          closeReason: "user",
-          operationId: typeof detail.operationId === "string" ? detail.operationId : undefined,
-        });
-      }
     };
     window.addEventListener("markitai:desktop-capture", onDesktopCapture);
     window.addEventListener("markitai:open-cookie-import", onOpenCookieImport);
     window.addEventListener("markitai:relay-state", onRelayState);
-    window.addEventListener("markitai:relay-pane", onRelayPane);
     return () => {
       window.removeEventListener("markitai:desktop-capture", onDesktopCapture);
       window.removeEventListener("markitai:open-cookie-import", onOpenCookieImport);
       window.removeEventListener("markitai:relay-state", onRelayState);
-      window.removeEventListener("markitai:relay-pane", onRelayPane);
       document.documentElement.removeAttribute("data-relay-open");
     };
   }, [stageCapturedPage]);
@@ -979,7 +991,7 @@ export function App() {
           ? effective
           : await authorize(effective, [{ name: item.name, kind: item.kind }], true);
         if (authorized === null) return false;
-        const toastId = `relay-inplace:${item.key}`;
+        const toastId = "relay-inplace";
         capturedHtmlTriedKeys.current.add(item.key);
         pendingInPlaceToasts.current.set(item.key, {
           itemKey: item.key,
@@ -990,7 +1002,7 @@ export function App() {
         });
         note({
           id: toastId,
-          tone: "success",
+          tone: "progress",
           busy: true,
           line: true,
           text: dicts[localeRef.current].relayInPlaceUpdatedToast(domain),
@@ -1002,7 +1014,7 @@ export function App() {
         );
         if (error !== null) {
           pendingInPlaceToasts.current.delete(item.key);
-          dismiss(toastId);
+          if (pendingInPlaceToasts.current.size === 0) dismiss(toastId);
         } else {
           announce(dicts[localeRef.current].retryAria(item.name));
         }
@@ -1033,19 +1045,20 @@ export function App() {
     if (pendingInPlaceToasts.current.size === 0) return;
     const words = dicts[localeRef.current];
     for (const [key, entry] of [...pendingInPlaceToasts.current.entries()]) {
-      const toastId = `relay-inplace:${key}`;
       const live = conversions.items.find((candidate) => candidate.key === key);
       if (!live) {
         pendingInPlaceToasts.current.delete(key);
-        dismiss(toastId);
+        if (pendingInPlaceToasts.current.size === 0) dismiss("relay-inplace");
         continue;
       }
       const outcome = classifyInPlaceTerminal(live, entry);
       if (outcome.kind === "active" || outcome.kind === "pending") continue;
       pendingInPlaceToasts.current.delete(key);
+      if (pendingInPlaceToasts.current.size === 0) dismiss("relay-inplace");
+      const resultToastId = `relay-done:${key}`;
       if (outcome.kind === "done") {
         note({
-          id: toastId,
+          id: resultToastId,
           tone: "success",
           text: words.relayInPlaceDoneToast(entry.domain),
           action:
@@ -1062,7 +1075,7 @@ export function App() {
       } else {
         const why = itemErrorText(localeRef.current, { error: outcome.error, error_code: outcome.errorCode, kind: live.kind });
         note({
-          id: toastId,
+          id: resultToastId,
           tone: "error",
           text: words.relayInPlaceFailedToast(entry.domain, why.text),
           ...(why.detail ? { detail: why.detail } : {}),
@@ -1071,91 +1084,112 @@ export function App() {
     }
   }, [conversions.items, dismiss, note, updateList]);
 
-  const queuePendingRelay = useCallback((item: SessionItem, nextOptions: JobOptions, openImmediately: boolean) => {
-    if (openImmediately) {
-      const op = relayCoord.current.openForItem(item, nextOptions);
-      openDesktopRelay(op.requestedUrl, op.operationId, "retry");
-      return;
-    }
-    const { op, openNow } = relayCoord.current.enqueueForItem(item, nextOptions);
-    if (openNow) openDesktopRelay(op.requestedUrl, op.operationId, "retry");
-  }, []);
-
-  const captureAndRetryItem = useCallback(
-    async (
-      item: SessionItem,
-      nextOptions: JobOptions,
-      { openOnVerify, isAuto, alreadyAuthorized }: { openOnVerify: boolean; isAuto: boolean; alreadyAuthorized?: boolean },
-    ): Promise<"captured" | "verify" | "failed" | "fallback"> => {
-      if (isAuto && !relayAutoFallbackRef.current) return "fallback";
-      const domain = extractBaseDomain(item.name) ?? item.name;
-      const words = dicts[localeRef.current];
-      note({
-        id: "relay-capture",
-        tone: "success",
-        busy: true,
-        line: true,
-        text: isAuto ? words.relayAutoFallbackToast(domain) : words.relaySessionCapturingToast(domain),
-      });
-      const ac = isAuto ? new AbortController() : null;
-      if (ac) autoFallbackAbort.current = ac;
-      let res;
+  const persistBrowserAttempt = useCallback(
+    async (item: SessionItem, code: BuiltinBrowserAttemptCode) => {
+      if (capsRef.current?.features?.fetch_attempt_report !== true) return;
+      if (item.kind !== "url" || item.status !== "error") return;
       try {
-        res = await silentRelayCapture(item.name, ac?.signal);
-      } finally {
-        if (ac && autoFallbackAbort.current === ac) autoFallbackAbort.current = null;
-        dismiss("relay-capture");
+        const updated = await recordFetchAttempt(item.jobId, item.itemId, {
+          strategy: "builtin_browser",
+          outcome: "failed",
+          code,
+          expected_finished_at: item.finishedAt,
+        });
+        conversionsRef.current.applyItemPayload(item.jobId, updated);
+      } catch {
+        // Non-fatal: older servers or moved revisions are safely ignored.
       }
+    },
+    [],
+  );
+
+  const queuePendingRelay = useCallback(
+    (item: SessionItem, nextOptions: JobOptions, openImmediately: boolean, reason?: "verification_required") => {
+      if (openImmediately) {
+        const op = relayCoord.current.openForItem(item, nextOptions);
+        openDesktopRelay(op.requestedUrl, op.operationId, "retry", reason);
+        return;
+      }
+      const { op, openNow } = relayCoord.current.enqueueForItem(item, nextOptions);
+      if (openNow) openDesktopRelay(op.requestedUrl, op.operationId, "retry", reason);
+    },
+    [],
+  );
+
+  const executeRelayCapture = useCallback(
+    async (
+      req: { item: SessionItem; options: JobOptions; source: "auto" | "manual"; alreadyAuthorized?: boolean },
+      signal: AbortSignal,
+      meta: { openedVerifyInRun: boolean },
+    ): Promise<RelayRunOutcome> => {
+      const isAuto = req.source === "auto";
+      if (isAuto && !relayAutoFallbackRef.current) return "cancelled";
+      const live = conversionsRef.current.items.find((candidate) => candidate.key === req.item.key) ?? req.item;
+      if (isAuto && (live.status !== "error" || live.skipReason === "user_stopped" || capturedHtmlTriedKeys.current.has(live.key))) {
+        return "cancelled";
+      }
+      const domain = extractBaseDomain(live.name) ?? live.name;
+      const res = await silentRelayCapture(live.name, signal);
       const action = decideSilentCaptureAction(res, { isAuto, autoFallbackEnabled: relayAutoFallbackRef.current });
+      if (action === "cancelled") {
+        await persistBrowserAttempt(live, "cancelled");
+        return "cancelled";
+      }
       if (action === "retry_html" && res.html) {
         const packed = packageCapturedHtml(res.html, res.url, res.title);
         if (packed) {
           setRelayDomains(addRelayDomains([domain]));
-          const accepted = await retryWithCapturedHtml(item, packed, nextOptions, alreadyAuthorized);
+          const accepted = await retryWithCapturedHtml(live, packed, req.options, req.alreadyAuthorized);
           return accepted ? "captured" : "failed";
         }
       }
       if (action === "open_verify") {
-        // Hand off immediately to the visible right-side browser bound to an explicit
-        // `operationId` without firing a premature global verification warning toast:
-        // the visible pane itself displays either the loaded article or any challenge.
-        queuePendingRelay(item, nextOptions, openOnVerify);
+        await persistBrowserAttempt(live, "verification_required");
+        const paneAlreadyOpen = document.documentElement.hasAttribute("data-relay-open") || meta.openedVerifyInRun;
+        queuePendingRelay(live, req.options, !paneAlreadyOpen, "verification_required");
         return "verify";
+      }
+      if (action === "capture_failed") {
+        await persistBrowserAttempt(live, toAttemptCode(res.reason));
+        if (!isAuto) {
+          note({ id: "relay-failed", tone: "warning", text: dicts[localeRef.current].relayCaptureFailedToast(domain) });
+        }
+        return "failed";
       }
       return "fallback";
     },
-    [note, dismiss, retryWithCapturedHtml, queuePendingRelay],
+    [persistBrowserAttempt, retryWithCapturedHtml, queuePendingRelay, note],
+  );
+  const executeRelayCaptureRef = useRef(executeRelayCapture);
+  executeRelayCaptureRef.current = executeRelayCapture;
+
+  useEffect(() => {
+    const run = createRelayRun((req, signal, meta) => executeRelayCaptureRef.current(req, signal, meta));
+    relayRunRef.current = run;
+    const stop = run.subscribe(setRelaySnap);
+    return () => {
+      stop();
+      run.cancelAll();
+      relayRunRef.current = null;
+    };
+  }, []);
+
+  const captureAndRetryItem = useCallback(
+    (
+      item: SessionItem,
+      nextOptions: JobOptions,
+      { isAuto, alreadyAuthorized }: { openOnVerify?: boolean; isAuto: boolean; alreadyAuthorized?: boolean },
+    ): Promise<RelayRunOutcome> => {
+      const run = relayRunRef.current;
+      if (!run) return Promise.resolve("fallback");
+      return run.enqueue({ item, options: nextOptions, source: isAuto ? "auto" : "manual", alreadyAuthorized });
+    },
+    [],
   );
 
   // Automatic built-in browser fallback when a newly converted URL fails due to site
   // anti-bot / Cloudflare / captcha refusal in macOS Desktop (skips pre-existing startup
   // failures and never loops on items that already attempted captured_html).
-  const drainAutoFallback = useCallback(async () => {
-    if (drainingAutoFallback.current) return;
-    drainingAutoFallback.current = true;
-    try {
-      let openedVerify = document.documentElement.hasAttribute("data-relay-open");
-      while (autoFallbackQueue.current.length > 0) {
-        if (!relayAutoFallbackRef.current) {
-          autoFallbackQueue.current = [];
-          break;
-        }
-        const next = autoFallbackQueue.current.shift();
-        if (!next) continue;
-        const live = conversionsRef.current.items.find((candidate) => candidate.key === next.key);
-        if (!live || live.status !== "error" || live.skipReason === "user_stopped") continue;
-        if (capturedHtmlTriedKeys.current.has(live.key)) continue;
-        const outcome = await captureAndRetryItem(live, retryOptions(live, savedOptions(live)), {
-          openOnVerify: !openedVerify,
-          isAuto: true,
-        });
-        if (outcome === "verify") openedVerify = true;
-      }
-    } finally {
-      drainingAutoFallback.current = false;
-    }
-  }, [captureAndRetryItem]);
-
   useEffect(() => {
     if (!isDesktopRelayAvailable() || !conversions.loaded) return;
     if (!autoFallbackInitialized.current) {
@@ -1168,7 +1202,7 @@ export function App() {
       return;
     }
     if (!relayAutoFallback) {
-      autoFallbackQueue.current = [];
+      relayRunRef.current?.cancelAuto();
       for (const item of conversions.items) {
         if (item.status === "error") {
           seenAutoFallback.current.add(`${item.key}@${item.finishedAt ?? ""}`);
@@ -1176,21 +1210,18 @@ export function App() {
       }
       return;
     }
-    let queued = false;
     for (const item of conversions.items) {
       if (item.status !== "error" || item.skipReason === "user_stopped") continue;
       const sig = `${item.key}@${item.finishedAt ?? ""}`;
       if (seenAutoFallback.current.has(sig)) continue;
       seenAutoFallback.current.add(sig);
       if (capturedHtmlTriedKeys.current.has(item.key)) continue;
-      const siteRefusal = isSiteRefusal({ error: item.error });
+      const siteRefusal = isSiteRefusal({ error: item.error, error_code: item.errorCode, kind: item.kind });
       if (!siteRefusal) continue;
       if (!shouldUseBrowserRetry(item, relayDomainsRef.current, true, relayAutoFallbackRef.current)) continue;
-      autoFallbackQueue.current.push(item);
-      queued = true;
+      void captureAndRetryItem(item, retryOptions(item, savedOptions(item)), { isAuto: true });
     }
-    if (queued) void drainAutoFallback();
-  }, [conversions.loaded, conversions.items, relayAutoFallback, drainAutoFallback]);
+  }, [conversions.loaded, conversions.items, relayAutoFallback, captureAndRetryItem]);
 
   const retry = useCallback(
     async (item: SessionItem, override?: JobOptions) => {
@@ -1199,10 +1230,10 @@ export function App() {
       if (
         !override &&
         isDesktopRelayAvailable() &&
-        shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error }), relayAutoFallbackRef.current)
+        shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error, error_code: item.errorCode, kind: item.kind }), relayAutoFallbackRef.current)
       ) {
-        const outcome = await captureAndRetryItem(item, next, { openOnVerify: true, isAuto: false });
-        if (outcome === "captured" || outcome === "verify" || outcome === "failed") return;
+        const outcome = await captureAndRetryItem(item, next, { isAuto: false });
+        if (outcome === "captured" || outcome === "verify" || outcome === "failed" || outcome === "cancelled") return;
       }
       const authorized = await authorize(next, [{ name: item.name, kind: item.kind }], true);
       if (authorized === null) return;
@@ -1297,21 +1328,21 @@ export function App() {
           cloudflare.authorizeBatch,
           (item) =>
             isDesktopRelayAvailable() &&
-            shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error }), relayAutoFallbackRef.current),
+            shouldUseBrowserRetry(item, relayDomainsRef.current, isSiteRefusal({ error: item.error, error_code: item.errorCode, kind: item.kind }), relayAutoFallbackRef.current),
         );
         if (planned.cancelled) return;
 
         const serverEntries = [...planned.serverEntries];
-        let openedVerify = document.documentElement.hasAttribute("data-relay-open");
-        for (const entry of planned.browserEntries) {
+        const browserPromises = planned.browserEntries.map((entry) => {
           capturedHtmlTriedKeys.current.delete(entry.item.key);
-          const outcome = await captureAndRetryItem(entry.item, entry.options, {
-            openOnVerify: !openedVerify,
+          return captureAndRetryItem(entry.item, entry.options, {
             isAuto: false,
             alreadyAuthorized: true,
-          });
-          if (outcome === "verify") openedVerify = true;
-          else if (outcome === "fallback") serverEntries.push(entry);
+          }).then((outcome) => ({ entry, outcome }));
+        });
+        const browserOutcomes = await Promise.all(browserPromises);
+        for (const { entry, outcome } of browserOutcomes) {
+          if (outcome === "fallback") serverEntries.push(entry);
         }
 
         if (!serverEntries.length) return;
@@ -1530,7 +1561,6 @@ export function App() {
     return t.uploadProgress(Math.min(99, Math.floor((upload.loaded / upload.total) * 100)), fmtBytes(upload.loaded), fmtBytes(upload.total));
   })();
   // ---- updating a loopback server (v1.24): the entry, its card, the held Convert and the restart
-  const sheet = useMedia(SHEET);
   const typedRef = useRef(false);
   typedRef.current = urlText.trim() !== "" || staged !== null;
   const update = useUpdate({
@@ -1600,11 +1630,17 @@ export function App() {
         }
         if (cur.manual.disabled) {
           const text = checkText(words, cur.manual.view);
-          if (text) note({ id: "update-check", tone: cur.manual.view.phase === "limited" ? "warning" : "success", busy: cur.manual.view.phase === "checking", line: true, text });
+          if (text) {
+            if (cur.manual.view.phase === "checking") {
+              note({ id: "update-check", tone: "progress", busy: true, line: true, text });
+            } else {
+              note({ id: "update-check", tone: cur.manual.view.phase === "limited" ? "warning" : "success", line: true, text });
+            }
+          }
           return;
         }
         menuUpdateCheck.current = "pending";
-        note({ id: "update-check", tone: "success", busy: true, line: true, text: words.updChecking });
+        note({ id: "update-check", tone: "progress", busy: true, line: true, text: words.updChecking });
         armMenuUpdateTimer();
         try {
           cur.manual.run();
@@ -1634,7 +1670,7 @@ export function App() {
         menuUpdateCheck.current = "idle";
         note({
           id: "update-check",
-          tone: "success",
+          tone: "progress",
           busy: true,
           line: true,
           text: dicts[localeRef.current].updDesktopRestarting,
@@ -1666,7 +1702,7 @@ export function App() {
           desktopRestartWarned.current = false;
           note({
             id: "update-check",
-            tone: "success",
+            tone: "progress",
             busy: true,
             line: true,
             text: dicts[localeRef.current].updDesktopDownloading(version),
@@ -1724,18 +1760,58 @@ export function App() {
     }
   }, [update.manual?.view, update.open, note, dismiss, clearMenuUpdateTimer]);
   const updateTarget = update.status?.target ?? update.status?.latest ?? "";
-  // Another tab (or `markitai update`) is updating, or this card is closed: a busy note while conversions are held.
+  // Another tab (or `markitai update`) is updating, or this card is closed: a neutral progress note while conversions are held.
   const updateNote: Note | null =
     update.holding && !update.open
-      ? { id: "update-busy", tone: "success", text: update.reconnecting || update.status?.state === "restarting" ? t.updRestartNote : t.updBusyNote(updateTarget), busy: true, line: true }
+      ? { id: "update-busy", tone: "progress", text: update.reconnecting || update.status?.state === "restarting" ? t.updRestartNote : t.updBusyNote(updateTarget), busy: true, line: true }
       : null;
 
-  // An upload in progress is the newest strip until it ends (Cancel stops it).
+  const relayNote: Note | null = relaySnap.active
+    ? {
+        id: "relay-capture",
+        tone: "progress",
+        busy: true,
+        line: true,
+        announceKey: `relay-run:${relaySnap.runId}`,
+        text:
+          relaySnap.total > 1
+            ? t.relayRunProgress(relaySnap.index, relaySnap.total, relaySnap.active.domain)
+            : relaySnap.active.source === "auto"
+              ? t.relayAutoFallbackToast(relaySnap.active.domain)
+              : t.relaySessionCapturingToast(relaySnap.active.domain),
+        action: {
+          label: relaySnap.total > 1 ? t.relayCancelAll : t.cancel,
+          run: () => {
+            const wasAuto = relaySnap.hasAuto;
+            relayRunRef.current?.cancelAll();
+            if (wasAuto && relayAutoFallbackRef.current) {
+              const words = dicts[localeRef.current];
+              note({
+                id: "relay-cancelled",
+                tone: "warning",
+                text: words.relayAutoCancelledToast,
+                action: {
+                  label: words.relayTurnOffAutoFallback,
+                  run: () => updateRelayAutoFallback(false),
+                },
+              });
+            }
+          },
+        },
+        secondaryAction:
+          role === "admin" && features?.config_edit === true
+            ? { label: t.settingsTitle, run: () => navigate({ view: "settings", section: "config" }) }
+            : undefined,
+      }
+    : null;
+
+  // Regular notices + singleton progress slot (`NoticeStack` keeps the progress slot immune to MAX_NOTES eviction).
   const stack: Note[] = [
     ...notes,
     ...(updateNote ? [updateNote] : []),
-    ...(submitting ? [{ id: "upload", tone: "success" as const, text: uploadText, busy: true, action: { label: t.cancelSubmit, run: cancelSubmit } }] : []),
-  ].slice(-MAX_NOTES);
+    ...(relayNote ? [relayNote] : []),
+    ...(submitting ? [{ id: "upload", tone: "progress" as const, text: uploadText, busy: true as const, action: { label: t.cancelSubmit, run: cancelSubmit } }] : []),
+  ];
 
   const composerPanel = (
     <OptionsPanel
@@ -1810,12 +1886,14 @@ export function App() {
     llmReady,
     excerpts: features?.result_excerpt === true,
     documentJson: features?.document_json === true,
+    itemArchive: features?.item_archive === true,
     compare: features?.original === true,
     cancel: features?.cancel === true,
     retentionDays: caps?.limits.history_retention_days ?? null,
     // v1.15: a user token opens a Models page of its own.
     admin: role === "admin" || userModels,
     browserSettings: role === "admin" && features?.browser_settings === true,
+    clipInbox: role === "admin" && features?.clip_inbox === true,
     docsUrl,
     busy,
     labelWords,
@@ -1874,7 +1952,7 @@ export function App() {
       <ConversionsPage
         t={t}
         locale={locale}
-        phone={phone}
+        phone={compact}
         jobs={conversions.jobs}
         items={conversions.items}
         loaded={conversions.loaded}
@@ -1935,12 +2013,24 @@ export function App() {
           const entry = listEntry();
           if (keys === null && entryOnly(entry)) history.replaceState(entry?.wb === ONLY_ENTRY ? null : { ...entry, only: undefined }, "");
         }}
-        // One item opens at once, one level deeper; several are the list, narrowed to exactly them, as an entry
-        // of its own, so Back returns to the summary or submission it came from.
-        onShowItems={(keys) => {
+        // Explicit filterOnly intent (e.g. clicking a cause group or status pill) narrows the list
+        // even for a single item; plain single-item notice clicks open that item directly.
+        onShowItems={(keys: string[], opts?: ShowItemsOptions) => {
           const first = keys[0];
-          if (keys.length === 1 && first) updateList({ selected: first, mode: "inspector" }, true);
-          else if (keys.length > 1) {
+          if (!opts?.filterOnly && keys.length === 1 && first) updateList({ selected: first, mode: "inspector" }, true);
+          else if (keys.length > 0) {
+            const keySet = new Set(keys);
+            const ownerJobs = new Set<string>();
+            for (const item of conversionsRef.current.items) {
+              if (keySet.has(item.key)) ownerJobs.add(item.jobId);
+            }
+            if (ownerJobs.size > 0) {
+              setExpandedGroups((prev) => {
+                const next = new Set(prev);
+                for (const id of ownerJobs) next.add(id);
+                return next;
+              });
+            }
             history.pushState({ wb: ONLY_ENTRY, only: keys }, "", "/jobs");
             setListState({ selected: null, mode: OPEN_MODE });
             setOnly(keys);
@@ -1986,7 +2076,7 @@ export function App() {
       </div>
     );
   } else if (route.view === "settings") {
-    const section = route.section ?? (phone ? null : "appearance");
+    const section = route.section ?? (compact ? null : "appearance");
     if (settingsChunk === null) {
       page = (
         <div class="page">
@@ -1995,6 +2085,7 @@ export function App() {
       );
     } else {
       const { SettingsIndex, ConfigSettings, ModelsSettings, AppearanceSettings, AccessSettings } = settingsChunk;
+      const authDisabled = caps?.access?.auth_required === false && !unauthorized;
       page =
         section === null ? (
           <div class="page">
@@ -2015,6 +2106,19 @@ export function App() {
           <div class="page">
             <p class="pane-note">{t.loading}</p>
           </div>
+        ) : section === "access" && authDisabled ? (
+          <div class="page">
+            <AccessSettings
+              t={t}
+              locale={locale}
+              unauthorized={false}
+              authDisabled
+              canRegenerate={false}
+              userTokens={false}
+              describe={describe}
+              onToken={() => undefined}
+            />
+          </div>
         ) : !sections.includes(section) ? (
           <div class="page">
             <StateBlock
@@ -2022,7 +2126,7 @@ export function App() {
               icon="Key"
               title={role === "user" ? t.adminOnlyTitle : t.notFoundTitle}
               text={role === "user" ? t.adminOnlyText : t.notFoundText(routePath(route))}
-              primary={{ label: t.navAppearanceShort, run: () => navigate({ view: "settings", section: "appearance" }) }}
+              primary={{ label: t.navAppearance, run: () => navigate({ view: "settings", section: "appearance" }) }}
             />
           </div>
         ) : section === "config" ? (
@@ -2056,7 +2160,7 @@ export function App() {
                           }
                           if (!update.manual || update.manual.disabled) return;
                           menuUpdateCheck.current = "pending";
-                          note({ id: "update-check", tone: "success", busy: true, line: true, text: t.updChecking });
+                          note({ id: "update-check", tone: "progress", busy: true, line: true, text: t.updChecking });
                           armMenuUpdateTimer();
                           try {
                             update.manual.run();
@@ -2075,7 +2179,7 @@ export function App() {
                           run: () => {
                             if (desktopChecking) return;
                             setDesktopChecking(true);
-                            note({ id: "update-check", tone: "success", busy: true, line: true, text: t.updChecking });
+                            note({ id: "update-check", tone: "progress", busy: true, line: true, text: t.updChecking });
                             armMenuUpdateTimer();
                             triggerDesktopCheck();
                           },
@@ -2162,6 +2266,9 @@ export function App() {
         onToggle={toggleSidebar}
         onNavigate={navigate}
         sections={sections}
+        updateLook={update.look}
+        updateOpen={update.open}
+        onToggleUpdate={() => update.setOpen(!update.open)}
         updateEntry={(place) => <UpdateEntry t={t} update={update} place={place} />}
         updateCheck={caps?.update ? <UpdateCheck t={t} update={update} place="sidebar" /> : undefined}
         onOpenLink={openSourcePage}
@@ -2169,7 +2276,7 @@ export function App() {
         {page}
       </Shell>
       {update.open && update.look !== null && (
-        <UpdatePanel t={t} update={update} phone={sheet} onCopied={(ok) => note({ tone: ok ? "success" : "error", text: ok ? t.copied : t.copyFailed })} />
+        <UpdatePanel t={t} update={update} phone={compact} onCopied={(ok) => note({ tone: ok ? "success" : "error", text: ok ? t.copied : t.copyFailed })} />
       )}
       {cloudflare.pending && cloudflare.scope && (
         <CloudflareDialog
@@ -2217,7 +2324,7 @@ export function App() {
               note({
                 id: "cookie-import-done",
                 tone: "success",
-                text: words.cookieImportSuccessToast(domains.join(", "), importedCount),
+                text: words.cookieImportSuccessToast(domains.length, importedCount),
               });
             } else {
               note({ id: "cookie-import-done", tone: "warning", text: words.cookieImportEmptyToast });

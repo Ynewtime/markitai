@@ -29,10 +29,14 @@ test("a warning no wording pattern knows is titled by its code in every language
   assert.deepEqual(first!.samples, [layout]);
 });
 
-test("without codes, or with an unknown code, the server's wording is shown", () => {
-  for (const codes of [null, ["other"], ["brand.new_code"]]) {
-    const [group] = groupNotices(noticeEntries(item([unknown], codes)));
-    assert.equal(group!.kind, "other");
+test("without codes, or with an unknown code, the server's wording is shown while preserving code grouping", () => {
+  for (const [codes, expectedKind] of [
+    [null, "other"],
+    [["other"], "other"],
+    [["brand.new_code"], "code:brand.new_code"],
+  ] as const) {
+    const [group] = groupNotices(noticeEntries(item([unknown], codes ? [...codes] : null)));
+    assert.equal(group!.kind, expectedKind);
     assert.equal(zh.noticeTitle(group!.kind, group!.count, group!.models, group!.sample, group!.pages), unknown);
   }
 });

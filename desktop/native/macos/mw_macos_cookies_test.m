@@ -225,9 +225,10 @@ int main(void) {
         NSDictionary *unknownBrowser = mw_chrome_list_sites_in(root, @"safari::Default");
         assert(![unknownBrowser[@"ok"] boolValue]);
 
-        /* Site listing groups subdomains, excludes expired rows, requires no Keychain */
+        /* Site listing groups subdomains, excludes expired rows, requires no Keychain, reports maxDomains=64 */
         NSDictionary *sitesRes = mw_chrome_list_sites_in(root, @"chrome::Profile 1");
         assert([sitesRes[@"ok"] boolValue]);
+        assert([sitesRes[@"maxDomains"] integerValue] == 64);
         NSArray *sites = sitesRes[@"sites"];
         assert(sites.count == 2);
         assert([sites[0][@"domain"] isEqualToString:@"bilibili.com"]);
@@ -308,6 +309,68 @@ int main(void) {
             }
             assert(sawTenant);
             sqlite3_close(liveWriter);
+        }
+
+        /* 6. Unbounded site listing (>64 sites) + explicit too_many_domains rejection on >64 unique domains */
+        {
+            sqlite3 *manyDb = NULL;
+            assert(sqlite3_open(netDbPath.UTF8String, &manyDb) == SQLITE_OK);
+            int64_t futureUs = ((int64_t)[[NSDate date] timeIntervalSince1970] + 86400LL + 11644473600LL) * 1000000LL;
+            sqlite3_stmt *mst = NULL;
+            const char *mins = "INSERT INTO cookies VALUES (?1, 'k', 'v', X'', '/', ?2, 1, 1, 1, 1, '', 400);";
+            for (int i = 1; i <= 70; i++) {
+                NSString *host = [NSString stringWithFormat:@".site%02d.example", i];
+                assert(sqlite3_prepare_v2(manyDb, mins, -1, &mst, NULL) == SQLITE_OK);
+                sqlite3_bind_text(mst, 1, host.UTF8String, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(mst, 2, futureUs);
+                assert(sqlite3_step(mst) == SQLITE_DONE);
+                sqlite3_finalize(mst);
+            }
+            sqlite3_close(manyDb);
+
+            /* list_sites must return all matching domains without truncating at 64, and report maxDomains=64 */
+            NSDictionary *manyRes = mw_chrome_list_sites_in(root, @"chrome::Profile 1");
+            assert([manyRes[@"ok"] boolValue]);
+            assert([manyRes[@"maxDomains"] integerValue] == 64);
+            NSArray *manySites = manyRes[@"sites"];
+            assert(manySites.count == 72); /* fresh.example + tenant1.github.io + 70 synthetic domains */
+
+            /* 65 unique domains must fail explicitly with too_many_domains (no silent truncation) */
+            NSMutableArray<NSString *> *tooMany = [NSMutableArray arrayWithCapacity:65];
+            for (int i = 1; i <= 65; i++) {
+                [tooMany addObject:[NSString stringWithFormat:@"site%02d.example", i]];
+            }
+            __block NSDictionary *overResult = nil;
+            mw_chrome_import_cookies_in(root, @"chrome::Profile 1", tooMany, nil, pw, ^(NSDictionary *res) {
+                overResult = res;
+            });
+            for (int spin = 0; spin < 100 && overResult == nil; spin++) {
+                [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            assert(overResult != nil);
+            assert(![overResult[@"ok"] boolValue]);
+            assert([overResult[@"errorCode"] isEqualToString:@"too_many_domains"]);
+            assert([overResult[@"maxDomains"] integerValue] == 64);
+            assert([overResult[@"importedCount"] integerValue] == 0);
+            assert([overResult[@"domains"] isKindOfClass:[NSArray class]] && [(NSArray *)overResult[@"domains"] count] == 0);
+
+            /* 68 raw inputs that deduplicate to exactly 64 unique base domains must NOT trigger too_many_domains */
+            NSMutableArray<NSString *> *dedup64 = [NSMutableArray arrayWithCapacity:68];
+            for (int i = 1; i <= 64; i++) {
+                [dedup64 addObject:[NSString stringWithFormat:@"site%02d.example", i]];
+            }
+            for (int i = 1; i <= 4; i++) {
+                [dedup64 addObject:[NSString stringWithFormat:@"sub.site%02d.example", i]];
+            }
+            __block NSDictionary *exactResult = nil;
+            mw_chrome_import_cookies_in(root, @"chrome::Profile 1", dedup64, nil, pw, ^(NSDictionary *res) {
+                exactResult = res;
+            });
+            for (int spin = 0; spin < 200 && exactResult == nil; spin++) {
+                [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+            }
+            assert(exactResult != nil);
+            assert([exactResult[@"ok"] boolValue]);
         }
 
         [fm removeItemAtPath:root error:nil];

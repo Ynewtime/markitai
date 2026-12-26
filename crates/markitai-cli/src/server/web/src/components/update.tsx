@@ -15,6 +15,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { UpdateStatus } from "../api/types.ts";
 import type { UpdateControl } from "../hooks/use-update.ts";
 import { useModal } from "../hooks/use-modal.ts";
+import { useLayer } from "../ui/use-layer.ts";
 import type { Dict } from "../i18n/index.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { CANCELLABLE, checkText, checkTitle, failedStep, failureText, fraction, runningVersion, shownError, statusRow, stepOf } from "../lib/update.ts";
@@ -403,29 +404,32 @@ function UpdatePopover({ t, update, onClose, onCopied }: { t: Dict; update: Upda
   const card = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
   useLayoutEffect(() => {
-    const entry = [...document.querySelectorAll<HTMLElement>("[data-upd-entry]")].find((node) => node.getClientRects().length > 0);
-    const sidebar = document.getElementById("sidebar")?.getBoundingClientRect();
-    const rect = entry?.getBoundingClientRect();
-    if (rect) setPlace({ left: (sidebar?.right ?? rect.right) + 8, top: rect.top });
-  }, []);
-  useEffect(() => {
-    const away = (event: PointerEvent) => {
-      const target = event.target as Element | null;
-      if (card.current?.contains(target) || target?.closest?.("[data-upd-entry]")) return;
-      onClose();
+    const reposition = () => {
+      const entry = [...document.querySelectorAll<HTMLElement>("[data-upd-entry]")].find((node) => node.getClientRects().length > 0);
+      const sidebar = document.getElementById("sidebar")?.getBoundingClientRect();
+      const rect = entry?.getBoundingClientRect();
+      if (!rect) return;
+      const boxHeight = card.current?.offsetHeight || 220;
+      const top = Math.max(12, Math.min(rect.top, window.innerHeight - boxHeight - 12));
+      setPlace({ left: (sidebar?.right ?? rect.right) + 8, top });
     };
-    const key = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      onClose();
-    };
-    document.addEventListener("pointerdown", away, true);
-    document.addEventListener("keydown", key);
+    reposition();
+    const frame = requestAnimationFrame(reposition);
+    window.addEventListener("resize", reposition);
     return () => {
-      document.removeEventListener("pointerdown", away, true);
-      document.removeEventListener("keydown", key);
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", reposition);
     };
-  }, [onClose]);
+  }, [update.status?.state, update.confirming]);
+  useLayer({
+    open: true,
+    kind: "popover",
+    modal: false,
+    getHost: () => card.current,
+    onDismiss: onClose,
+    onOutside: (target) =>
+      Boolean(card.current?.contains(target) || (target instanceof Element && target.closest("[data-upd-entry]"))),
+  });
   return (
     <div
       ref={card}

@@ -82,22 +82,22 @@ test("the dialog: modal, rows that name their value, a group in place with Back,
   assert.match(dialog, /class="icon-btn sheet-back" aria-label=\{t\.back\}/);
   // Back focuses the row the group was opened from.
   assert.match(dialog, /querySelector<HTMLElement>\(`\[data-page="\$\{left\.current\}"\]`\)\?\.focus\(\)/);
-  // A single choice is a radio list (arrow keys move and choose), several are switches.
+  // A single choice is a radio list (arrow keys move and choose), several are shared <Switch> controls.
   assert.match(dialog, /role="radiogroup"/);
   assert.match(dialog, /role="radio"[\s\S]*aria-checked=\{on\}[\s\S]*tabIndex=\{choice === focusable \? 0 : -1\}/);
-  assert.match(dialog, /role="switch"/);
+  assert.match(dialog, /<Switch\b/);
   // Cloudflare is a dimmed choice with its reason; there is no separate Cloudflare group.
   assert.match(dialog, /value === "cloudflare" && reason\n\s+\? short\(t\.cloudflareReason\(reason\)\)/);
   assert.ok(!/text="Cloudflare"/.test(dialog));
-  // The foot: the command on one line with a copy button, Reset/Save on the left, Cancel/Confirm on the right.
+  // The foot: collapsible CLI disclosure with copy button, Reset/Save on the left, Cancel/Confirm on the right.
   assert.match(dialog, /class="icon-btn sheet-copy"/);
   assert.match(dialog, /class="sheet-foot-left"[\s\S]*\{t\.defaultsReset\}[\s\S]*\{t\.defaultsSave\}[\s\S]*class="sheet-foot-right"[\s\S]*\{t\.cancel\}[\s\S]*\{t\.confirm\}/);
   // Staged draft: edits mutate local draft, only Confirm commits via onChange.
   assert.match(dialog, /const \[draft, setDraft\] = useState<Composer>\(\(\) => cloneComposer\(state\)\);/);
   assert.match(dialog, /const confirm = \(\) => \{\s*if \(!sameComposer\(draft, state\)\) onChange\(draft\);\s*onClose\(\);\s*\};/);
-  // The handle pulls the sheet down (on a phone only); far enough closes it.
-  assert.match(dialog, /const SHEET = "\(max-width: 760px\)";/);
-  assert.match(dialog, /!window\.matchMedia\(SHEET\)\.matches\) return;/);
+  // The handle pulls the sheet down (on a phone only, using shared COMPACT = 760px); far enough closes it.
+  assert.match(dialog, /import \{ COMPACT \} from "\.\.\/hooks\/use-media\.ts";/);
+  assert.match(dialog, /!window\.matchMedia\(COMPACT\)\.matches\) return;/);
   assert.match(dialog, /if \(distance > SWIPE_CLOSE\) onClose\(\);/);
 });
 

@@ -106,7 +106,10 @@ fn a_user_token_is_shown_once_kept_as_a_digest_and_sees_only_its_own_jobs() {
     let temp = tempfile::tempdir().unwrap();
     let server = start(temp.path());
     let capabilities = call(&server, "GET", "/api/capabilities", ADMIN, None).json();
-    assert_eq!(capabilities["access"], json!({"role":"admin"}));
+    assert_eq!(
+        capabilities["access"],
+        json!({"role":"admin","auth_required":true})
+    );
     for feature in [
         "user_tokens",
         "config_edit",
@@ -182,7 +185,7 @@ fn a_user_token_is_shown_once_kept_as_a_digest_and_sees_only_its_own_jobs() {
     let capabilities = call(&server, "GET", "/api/capabilities", &user, None).json();
     assert_eq!(
         capabilities["access"],
-        json!({"role":"user","label":"Team laptop"})
+        json!({"role":"user","label":"Team laptop","auth_required":true})
     );
     assert!(
         call(&server, "GET", "/api/access-tokens", ADMIN, None).json()["tokens"][0]["last_used_at"]
@@ -292,6 +295,7 @@ fn a_user_token_is_shown_once_kept_as_a_digest_and_sees_only_its_own_jobs() {
     for (method, path) in [
         ("POST", format!("/api/jobs/{theirs}/cancel")),
         ("POST", format!("/api/jobs/{theirs}/items/i1/retry")),
+        ("POST", format!("/api/jobs/{theirs}/items/i1/attempts")),
         ("DELETE", format!("/api/jobs/{theirs}/items/i1")),
         ("DELETE", format!("/api/history/{theirs}")),
     ] {
@@ -492,7 +496,7 @@ fn user_tokens_survive_a_restart_and_the_limit_and_revocation_hold() {
     let capabilities = call(&server, "GET", "/api/capabilities", &token, None);
     assert_eq!(
         capabilities.json()["access"],
-        json!({"role":"user","label":"Desk"})
+        json!({"role":"user","label":"Desk","auth_required":true})
     );
     server.stop();
 }
@@ -502,7 +506,10 @@ fn without_a_token_there_are_no_user_tokens() {
     let temp = tempfile::tempdir().unwrap();
     let server = Server::start(temp.path());
     let capabilities = server.json("/api/capabilities");
-    assert_eq!(capabilities["access"], json!({"role":"admin"}));
+    assert_eq!(
+        capabilities["access"],
+        json!({"role":"admin","auth_required":false})
+    );
     assert_eq!(capabilities["features"]["user_tokens"], false);
     for (method, path, body) in [
         ("GET", "/api/access-tokens", &b""[..]),
@@ -530,7 +537,10 @@ fn without_a_token_there_are_no_user_tokens() {
         &[("X-Forwarded-For", "203.0.113.9")],
         &[],
     );
-    assert_eq!(remote.json()["access"], json!({"role":"user"}));
+    assert_eq!(
+        remote.json()["access"],
+        json!({"role":"user","auth_required":false})
+    );
     let reply = server.request(
         "GET",
         "/api/settings/config",

@@ -95,7 +95,7 @@ export function resolveDesktopUpdateEvent(
     return {
       kind: "note",
       armTimer: true,
-      note: { id: "update-check", tone: "success", busy: true, line: true, text: words.updChecking },
+      note: { id: "update-check", tone: "progress", busy: true, line: true, text: words.updChecking },
     };
   }
 
@@ -144,7 +144,7 @@ export function resolveDesktopUpdateEvent(
     return {
       kind: "note",
       armTimer: false,
-      note: { id: "update-check", tone: "success", busy: true, line: true, text: words.updDesktopDownloading(latest) },
+      note: { id: "update-check", tone: "progress", busy: true, line: true, text: words.updDesktopDownloading(latest) },
     };
   }
 
@@ -152,7 +152,7 @@ export function resolveDesktopUpdateEvent(
     return {
       kind: "note",
       armTimer: false,
-      note: { id: "update-check", tone: "success", busy: true, line: true, text: words.updDesktopVerifying },
+      note: { id: "update-check", tone: "progress", busy: true, line: true, text: words.updDesktopVerifying },
     };
   }
 
@@ -160,7 +160,7 @@ export function resolveDesktopUpdateEvent(
     return {
       kind: "note",
       armTimer: false,
-      note: { id: "update-check", tone: "success", busy: true, line: true, text: words.updDesktopInstalling },
+      note: { id: "update-check", tone: "progress", busy: true, line: true, text: words.updDesktopInstalling },
     };
   }
 

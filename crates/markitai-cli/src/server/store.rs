@@ -1336,11 +1336,12 @@ mod recovery_tests {
                 "static",
                 Some("HTTP 403: the site refused access".into()),
             ),
-            markitai_core::FetchAttempt::failed(
+            markitai_core::FetchAttempt::failed_with_code(
                 "playwright",
-                Some("Browser navigation timed out".into()),
+                "browser_unavailable",
+                Some("No local browser available".into()),
             ),
-            markitai_core::FetchAttempt::ok("builtin_browser"),
+            markitai_core::FetchAttempt::ok_with_code("builtin_browser", "partial_text"),
         ];
         let mut file_item = Item::new(2, "notes.txt".into(), "file", None);
         file_item.status = "done".into();
@@ -1380,11 +1381,13 @@ mod recovery_tests {
                 {
                     "strategy": "playwright",
                     "outcome": "failed",
-                    "reason": "Browser navigation timed out"
+                    "code": "browser_unavailable",
+                    "reason": "No local browser available"
                 },
                 {
                     "strategy": "builtin_browser",
-                    "outcome": "ok"
+                    "outcome": "ok",
+                    "code": "partial_text"
                 }
             ])
         );
@@ -1404,9 +1407,9 @@ mod recovery_tests {
             "not-an-object",
             {"strategy": "", "outcome": "failed", "reason": "bad"},
             {"strategy": "static", "outcome": "unknown", "reason": "bad"},
-            {"strategy": "static", "outcome": "failed", "reason": "HTTP 403: blocked"},
-            {"strategy": "playwright", "outcome": "failed", "reason": "line1\nline2"},
-            {"strategy": "builtin_browser", "outcome": "ok", "reason": "should be stripped"}
+            {"strategy": "static", "outcome": "failed", "code": "timeout", "reason": "HTTP 403: blocked"},
+            {"strategy": "playwright", "outcome": "failed", "code": "BAD CODE!", "reason": "line1\nline2"},
+            {"strategy": "builtin_browser", "outcome": "ok", "code": "partial_text", "reason": "should be stripped"}
         ]);
         fs::write(
             damaged_dir.join("meta.json"),
@@ -1439,11 +1442,12 @@ mod recovery_tests {
                     "static",
                     Some("HTTP 403: the site refused access".into()),
                 ),
-                markitai_core::FetchAttempt::failed(
+                markitai_core::FetchAttempt::failed_with_code(
                     "playwright",
-                    Some("Browser navigation timed out".into()),
+                    "browser_unavailable",
+                    Some("No local browser available".into()),
                 ),
-                markitai_core::FetchAttempt::ok("builtin_browser"),
+                markitai_core::FetchAttempt::ok_with_code("builtin_browser", "partial_text"),
             ]
         );
         assert_eq!(current.items[1].fetch_strategy, None);
@@ -1456,9 +1460,13 @@ mod recovery_tests {
         assert_eq!(
             sanitized.items[0].fetch_attempts,
             [
-                markitai_core::FetchAttempt::failed("static", Some("HTTP 403: blocked".into())),
+                markitai_core::FetchAttempt::failed_with_code(
+                    "static",
+                    "timeout",
+                    Some("HTTP 403: blocked".into()),
+                ),
                 markitai_core::FetchAttempt::failed("playwright", None),
-                markitai_core::FetchAttempt::ok("builtin_browser"),
+                markitai_core::FetchAttempt::ok_with_code("builtin_browser", "partial_text"),
             ]
         );
     }

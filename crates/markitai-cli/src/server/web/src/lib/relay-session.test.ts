@@ -232,24 +232,8 @@ test("shouldUseBrowserRetry routes site-refusal or known-domain URLs while respe
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "http://127.0.0.1:8080/x" }, ["127.0.0.1"], true), false);
   assert.equal(shouldUseBrowserRetry({ kind: "url", name: "https://medium.com/REDACTED" }, ["medium.com"], true), false);
 
-  const client = readFileSync(new URL("../api/client.ts", import.meta.url), "utf8");
-  assert.ok(client.includes("body.captured_html = capturedHtml"));
-  const hook = readFileSync(new URL("../hooks/use-conversions.ts", import.meta.url), "utf8");
-  assert.ok(hook.includes("retry: (item, options, capturedHtml) => rerun(item, options, capturedHtml)"));
-  const app = readFileSync(new URL("../app.tsx", import.meta.url), "utf8");
-  assert.ok(app.includes("captured_html_retry"));
-  assert.ok(app.includes("captureAndRetryItem"));
-  assert.ok(app.includes("drainAutoFallback"));
-  assert.ok(app.includes("pendingInPlaceToasts"));
-
-  // Round 3 real-user feedback: context menu copy/order & narrow peek alignment
   assert.equal(zh.reconvert, "配置参数重新转换");
   assert.equal(zh.importCookiesAction, "导入 Cookie");
-  const conversionsPage = readFileSync(new URL("../components/conversions-page.tsx", import.meta.url), "utf8");
-  const retryIdx = conversionsPage.indexOf('key: "retry",\n              label: t.contextRetry');
-  const reconvertIdx = conversionsPage.indexOf('key: "reconvert",\n              label: t.reconvert');
-  const relayIdx = conversionsPage.indexOf('key: "relay",\n              label: t.openRelayAction');
-  assert.ok(retryIdx > 0 && reconvertIdx > retryIdx && relayIdx > reconvertIdx);
 });
 
 test("R13-PSL: multi-tenant hosting suffixes stay strictly isolated across subdomains", () => {
@@ -358,13 +342,17 @@ test("relayAutoFallback defaults to true, persists to localStorage and native br
   }
 });
 
-test("decideSilentCaptureAction drops late auto-fallback captures if auto-fallback was disabled mid-flight", () => {
+test("decideSilentCaptureAction cancels late auto-fallback captures and never falls back to server retry on cancel", () => {
   const htmlRes = { ok: true, url: "https://medium.com/@a/p", title: "Post", html: "<html><body>ok</body></html>" };
   const verifyRes = { ok: false, url: "https://medium.com/@a/p", reason: "verification_required" };
+  const cancelledRes = { ok: false, url: "https://medium.com/@a/p", reason: "cancelled" };
+  const failedRes = { ok: false, url: "https://medium.com/@a/p", reason: "timeout" };
 
-  // Auto-fallback turned off mid-flight: must drop both HTML retry and verify-pane handoff.
-  assert.equal(decideSilentCaptureAction(htmlRes, { isAuto: true, autoFallbackEnabled: false }), "fallback");
-  assert.equal(decideSilentCaptureAction(verifyRes, { isAuto: true, autoFallbackEnabled: false }), "fallback");
+  // Auto-fallback turned off mid-flight: must cancel cleanly (never trigger server retry).
+  assert.equal(decideSilentCaptureAction(htmlRes, { isAuto: true, autoFallbackEnabled: false }), "cancelled");
+  assert.equal(decideSilentCaptureAction(verifyRes, { isAuto: true, autoFallbackEnabled: false }), "cancelled");
+  assert.equal(decideSilentCaptureAction(cancelledRes, { isAuto: false, autoFallbackEnabled: true }), "cancelled");
+  assert.equal(decideSilentCaptureAction(failedRes, { isAuto: false, autoFallbackEnabled: true }), "capture_failed");
 
   // Auto-fallback still enabled: proceeds normally.
   assert.equal(decideSilentCaptureAction(htmlRes, { isAuto: true, autoFallbackEnabled: true }), "retry_html");

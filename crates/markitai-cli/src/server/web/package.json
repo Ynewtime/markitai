@@ -15,7 +15,9 @@
     "test": "bun test src/",
     "typecheck": "bun node_modules/typescript/bin/tsc --noEmit",
     "css": "bun scripts/check-css-scale.mjs",
-    "contrast": "bun scripts/check-contrast.mjs"
+    "contrast": "bun scripts/check-contrast.mjs",
+    "copy": "bun scripts/check-copy.mjs",
+    "test-style": "bun scripts/check-test-style.mjs"
   },
   "devDependencies": {
     "katex": "0.19.1",

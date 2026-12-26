@@ -99,6 +99,8 @@ export interface ConversionsApi {
     label?: string | null,
   ): Promise<{ jobId: string; itemCount: number; firstItemId: string } | null>;
   retry(item: SessionItem, options?: JobOptions, capturedHtml?: string): Promise<unknown>;
+  /** Merge a server-returned updated ItemPayload (e.g. after recording a fetch attempt) directly into state. */
+  applyItemPayload(jobId: string, payload: ItemPayload): void;
   removeItem(item: SessionItem): Promise<unknown>;
   removeJob(jobId: string): Promise<unknown>;
   /** Set or clear a submission's display label (`PATCH /api/jobs/{id}`). */
@@ -632,6 +634,13 @@ export function useConversions(
     [],
   );
 
+  const applyItemPayload = useCallback((jobId: string, payload: ItemPayload) => {
+    const now = Date.now();
+    setItems((previous) =>
+      previous.map((item) => (item.jobId === jobId && item.itemId === payload.item_id ? mergeItem(item, payload, now) : item)),
+    );
+  }, []);
+
   const activeCount = useMemo(() => items.filter((item) => item.status === "queued" || item.status === "running").length, [items]);
 
   return {
@@ -645,6 +654,7 @@ export function useConversions(
     activeCount,
     submit,
     retry: (item, options, capturedHtml) => rerun(item, options, capturedHtml),
+    applyItemPayload,
     removeItem,
     removeJob,
     renameJob,

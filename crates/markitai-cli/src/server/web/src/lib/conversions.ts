@@ -42,9 +42,10 @@ export interface Submission {
 export const isFailed = (item: SessionItem): boolean => item.status === "error" && item.skipReason !== "user_stopped";
 export const isStopped = (item: SessionItem): boolean => item.skipReason === "user_stopped";
 
-/** Something to read about besides the result: warnings, a kept failed rerun, or a skip. */
+/** Something to read about besides the result: warnings or a kept failed rerun.
+ * Skipped items are counted in their own status bucket, never folded into notices. */
 export const hasNotices = (item: SessionItem): boolean =>
-  rowWarnings(item.warnings).length > 0 || item.rerunFailure !== null || (item.skipped && !isStopped(item));
+  rowWarnings(item.warnings).length > 0 || item.rerunFailure !== null;
 
 export function itemMatches(item: SessionItem, filter: Filter, needle: string): boolean {
   if (filter === "failed" && !isFailed(item)) return false;

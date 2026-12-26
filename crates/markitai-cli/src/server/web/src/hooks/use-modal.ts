@@ -1,20 +1,12 @@
-// Shared modal behaviour: the page behind stops scrolling, focus moves into
-// the dialog, Tab cycles inside it, and Escape closes it, unless a smaller
-// layer (a confirmation, the PDF settings card, an open "⋯" menu or the
-// contents sheet) is on top and owns both. Registers the modal with the shared
-// LayerStack so nested popovers can mount inside the topmost modal host.
+// Shared modal behaviour: locks page scroll behind the dialog, moves focus in,
+// cycles Tab within the active modal (deferring to any topmost non-modal dialog
+// like a confirmation card), and delegates Escape strictly to LayerStack.
 import type { RefObject } from "preact";
 import { useEffect, useRef } from "preact/hooks";
-import { isTopLayer, isTopModal, pushLayer } from "../ui/layer-stack.ts";
+import { isTopModal, pushLayer, topRegisteredLayer } from "../ui/layer-stack.ts";
 
 const FOCUSABLE = 'button, [href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])';
 let modals = 0;
-
-export const topLayer = (): HTMLElement | null =>
-  document.querySelector<HTMLElement>(".confirm-card") ??
-  document.querySelector<HTMLElement>(".pdf-card") ??
-  document.querySelector<HTMLElement>(".menu") ??
-  document.querySelector<HTMLElement>(".toc-sheet");
 
 export function useModal(
   dialog: RefObject<HTMLElement | null>,
@@ -39,16 +31,17 @@ export function useModal(
     document.body.classList.add("has-modal");
     dialog.current?.focus();
     const onKey = (event: KeyboardEvent) => {
-      const layer = topLayer();
-      if (event.key === "Escape") {
-        if (!isTopLayer(id) || layer !== null) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!busy.current?.()) escape.current();
-        return;
-      }
       if (event.key !== "Tab" || !isTopModal(id)) return;
-      const root = layer ?? dialog.current;
+      // If a non-modal dialog layer (e.g. ConfirmPopover or PdfExportCard) sits above
+      // this modal, let it manage its own Tab trap instead of pulling focus back.
+      const top = topRegisteredLayer();
+      if (top && top.id !== id) {
+        const host = top.getHost();
+        if (host && (host.getAttribute("role") === "alertdialog" || host.getAttribute("role") === "dialog")) {
+          return;
+        }
+      }
+      const root = dialog.current;
       if (!root) return;
       const nodes = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
         (node) => !node.hasAttribute("disabled") && node.offsetParent !== null,

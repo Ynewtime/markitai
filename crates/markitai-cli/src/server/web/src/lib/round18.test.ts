@@ -131,7 +131,7 @@ test("pages OCR found no text on read as one notice with ranges, in either backe
   const rust = "PDF pages 3–5, 9 (4 of 120): OCR found no text; they are blank in the output.";
   const [group] = groupNotices([{ itemKey: "a", itemName: "a.pdf", text: rust }]);
   assert.equal(group?.kind, "ocr_blank");
-  assert.equal(en.noticeTitle("ocr_blank", 1, [], rust, group?.pages ?? null), "OCR found no text on pages 3–5, 9 (4 of 120): they are blank in the output");
+  assert.equal(en.noticeTitle("ocr_blank", 1, [], rust, group?.pages ?? null), "OCR found no text on pages 3-5, 9 (4 of 120): they are blank in the output");
   assert.equal(en.noticeTitle("ocr_blank", 1, [], "Office pages 2 (1 of 9): OCR found no text; the OCR supplement leaves them out.", { ranges: "2", count: 1, total: 9 }), "OCR found no text on page 2 (1 of 9): nothing was added from them");
   assert.equal(zh.noticeTitle("ocr_blank", 1, [], "", { ranges: "7", count: 1, total: null }), "OCR 在第 7 页没有识别到文字：这些页在输出中是空白的");
   const two = groupNotices([

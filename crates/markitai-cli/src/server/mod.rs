@@ -133,6 +133,7 @@ api_routes! {
     get "/api/jobs/{job_id}/events" => http::events;
     post "/api/jobs/{job_id}/cancel" => http::stop;
     post "/api/jobs/{job_id}/items/{item_id}/retry" => rerun::retry;
+    post "/api/jobs/{job_id}/items/{item_id}/attempts" => rerun::record_attempt;
     delete "/api/jobs/{job_id}/items/{item_id}" => rerun::delete;
     get "/api/jobs/{job_id}/items/{item_id}/result" => files::result;
     get "/api/jobs/{job_id}/items/{item_id}/document" => documents::document;
@@ -187,16 +188,18 @@ impl State {
     fn scope(&self) -> store::ServiceScope {
         store::ServiceScope::from_supervised(self.supervised)
     }
+    /// Whether this server requires an access token (`false` under `--no-auth`).
+    fn auth_required(&self) -> bool {
+        self.token
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    }
     /// Whether the workbench manages tokens here: it replaces the access
     /// token and issues user tokens. Not without a token (`--no-auth`), nor
     /// when the app that started the server holds it (`--supervised`).
     fn issues_tokens(&self) -> bool {
-        !self.supervised
-            && self
-                .token
-                .read()
-                .unwrap_or_else(|error| error.into_inner())
-                .is_some()
+        !self.supervised && self.auth_required()
     }
 }
 

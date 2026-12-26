@@ -67,7 +67,7 @@ function longRows(table: HTMLElement): string {
     .join("\n");
 }
 
-export function FrontCard({ t, front, compact = false }: { t: Dict; front: FrontMatter; compact?: boolean }) {
+export function FrontCard({ t, front }: { t: Dict; front: FrontMatter }) {
   const [open, setOpen] = useFrontOpen();
   const id = useId();
   const table = useRef<HTMLDListElement>(null);
@@ -88,7 +88,7 @@ export function FrontCard({ t, front, compact = false }: { t: Dict; front: Front
     });
   const longKeys = new Set(long.split("\n").filter(Boolean));
   const rows = frontRows(front);
-  const classes = ["front-meta", compact ? "is-compact" : "", open ? "is-open" : ""].filter(Boolean).join(" ");
+  const classes = open ? "front-meta is-open" : "front-meta";
   return (
     <section class={classes} aria-label={t.frontLabel}>
       <button type="button" class="front-head" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>

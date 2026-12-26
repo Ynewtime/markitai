@@ -62,10 +62,14 @@ export interface ChromeProfilesResult {
   errorCode?: string;
 }
 
+export const DEFAULT_MAX_IMPORT_DOMAINS = 64;
+
 export interface ChromeSitesResult {
   ok: boolean;
   profileId: string;
   sites: ChromeSiteEntry[];
+  /** Native import domain limit reported by the shell (defaults to 64). */
+  maxDomains: number;
   errorCode?: string;
 }
 
@@ -74,6 +78,7 @@ export interface CookieImportResult {
   importedCount: number;
   skippedCount: number;
   domains: string[];
+  maxDomains?: number;
   errorCode?: string;
 }
 
@@ -95,16 +100,22 @@ export interface SilentCaptureResult {
   reason?: string;
 }
 
-/** Decide how to act on a completed silent built-in browser capture.
- * If automatic fallback was turned off while an auto-triggered capture was in flight,
- * strictly drop the late result so it neither submits `captured_html` nor opens the verify pane. */
+export type SilentCaptureAction = "retry_html" | "open_verify" | "cancelled" | "capture_failed" | "fallback";
+
+/** Decide how to act on a completed silent built-in browser capture (P7).
+ * - Cancelling (or turning off auto-fallback while an auto capture is in flight) ALWAYS returns
+ *   `"cancelled"` so it NEVER falls through to a server retry or verify pane.
+ * - Non-verification capture errors return `"capture_failed"` so callers can record the failed
+ *   `builtin_browser` attempt and surface honest feedback. */
 export function decideSilentCaptureAction(
   res: SilentCaptureResult,
   opts: { isAuto: boolean; autoFallbackEnabled: boolean },
-): "retry_html" | "open_verify" | "fallback" {
-  if (opts.isAuto && !opts.autoFallbackEnabled) return "fallback";
+): SilentCaptureAction {
+  if (res.reason === "cancelled") return "cancelled";
+  if (opts.isAuto && !opts.autoFallbackEnabled) return "cancelled";
   if (res.ok && res.html) return "retry_html";
   if (!res.ok && res.reason === "verification_required") return "open_verify";
+  if (!res.ok && res.reason && res.reason !== "unavailable") return "capture_failed";
   return "fallback";
 }
 
@@ -420,12 +431,17 @@ export async function listChromeProfileSites(profileId: string): Promise<ChromeS
     [profileId],
     id,
     15_000,
-    { ok: false, profileId, sites: [], errorCode: "timeout" },
+    { ok: false, profileId, sites: [], maxDomains: DEFAULT_MAX_IMPORT_DOMAINS, errorCode: "timeout" },
   );
+  const maxDomains =
+    typeof raw.maxDomains === "number" && Number.isInteger(raw.maxDomains) && raw.maxDomains > 0
+      ? raw.maxDomains
+      : DEFAULT_MAX_IMPORT_DOMAINS;
   return {
     ok: raw.ok === true,
     profileId: typeof raw.profileId === "string" ? raw.profileId : profileId,
     sites: Array.isArray(raw.sites) ? raw.sites : [],
+    maxDomains,
     errorCode: typeof raw.errorCode === "string" ? raw.errorCode : undefined,
   };
 }
@@ -447,6 +463,10 @@ export async function importChromeCookies(profileId: string, domains: readonly s
     importedCount: typeof raw.importedCount === "number" ? raw.importedCount : 0,
     skippedCount: typeof raw.skippedCount === "number" ? raw.skippedCount : 0,
     domains: Array.isArray(raw.domains) ? raw.domains.filter((d): d is string => typeof d === "string") : [],
+    maxDomains:
+      typeof raw.maxDomains === "number" && Number.isInteger(raw.maxDomains) && raw.maxDomains > 0
+        ? raw.maxDomains
+        : undefined,
     errorCode: typeof raw.errorCode === "string" ? raw.errorCode : undefined,
   };
 }

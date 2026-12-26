@@ -69,14 +69,15 @@ test("the sidebar and the phone Settings list show the build's date and time in 
   assert.equal(versionLine({ version: "2.0.0-dev" })?.parts.date, null);
   const shell = readFileSync(new URL("../components/shell.tsx", import.meta.url), "utf8");
   const settings = readFileSync(new URL("../components/settings-page.tsx", import.meta.url), "utf8");
-  // the desktop main-column footer matches the phone Settings build disclosure's ISO compact timestamp ("Build 20261017T1954")
-  assert.match(shell, /<p class="build-line" title=\{t\.buildTitle\(version\.parts\)\}>\s*<span class="build-copy">Build \{version\.parts\.compactDate\}<\/span>\s*\{updateCheck\}\s*<\/p>/);
+  // Desktop consolidates version/build into quiet .sidebar-version button + BuildInfoPopover (P7); no floating build-line under <main>.
+  assert.ok(!shell.includes('<p class="build-line"'), "desktop omits floating build-line footer below <main>");
+  assert.match(shell, /class=\{`sidebar-version/);
+  assert.match(shell, /Build \{version\.parts\.compactDate\}/);
   // the phone Settings page: human-readable version + update check, with collapsible compact ISO build disclosure underneath
   assert.ok(settings.indexOf('class="build-line is-index"') > settings.indexOf("</ul>"));
   assert.match(settings, /Markitai \{displayVersion\}[\s\S]*\{updateCheck\}[\s\S]*Build \{version\.parts\.compactDate\}[\s\S]*\{commit\}/);
   const block = (selector: string) => new RegExp(`\\n${selector.replace(/[.[\]]/g, "\\$&")} \\{\\n([^}]*)\\}`).exec(css)?.[1] ?? "";
   assert.match(block(".build-line"), /text-align: center;/);
-  assert.ok(shell.indexOf('<p class="build-line"') > shell.indexOf("</main>"), "Build line sits at the bottom center of the main column");
 });
 
 test("shortenPath keeps head and tail of long paths and OptionsPanel resets openRequest once consumed", () => {

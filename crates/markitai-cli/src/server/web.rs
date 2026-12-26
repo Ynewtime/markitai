@@ -661,17 +661,46 @@ mod tests {
             label: None,
             owner: None,
         };
+        let coded_attempt = FetchAttempt::failed_with_code(
+            "playwright",
+            "browser_unavailable",
+            Some("No local browser available".into()),
+        );
+        agree(
+            "FetchAttemptPayload",
+            &json!(coded_attempt),
+            &json!(FetchAttempt::ok("static")),
+        );
+        let openapi: serde_json::Value =
+            serde_json::from_str(include_str!("openapi.json")).unwrap();
+        let feature_fields = interface("Features");
+        let declared_features: std::collections::BTreeSet<String> = feature_fields
+            .iter()
+            .map(|(field, _)| field.clone())
+            .collect();
+        assert_eq!(
+            declared_features,
+            keys(&openapi["components"]["schemas"]["Features"]["properties"]),
+            "Features: TypeScript interface and openapi.json properties differ"
+        );
+        assert!(
+            feature_fields
+                .iter()
+                .any(|(field, optional)| field == "fetch_attempt_report" && *optional),
+            "Features.fetch_attempt_report must be optional in TypeScript for legacy backend compatibility"
+        );
         full.status = "done".into();
         full.models = vec!["m".into()];
         full.source_size = Some(5);
-        full.fetch_strategy = Some("playwright".into());
-        full.fetch_chain = vec!["static".into(), "playwright".into()];
+        full.fetch_strategy = Some("static".into());
+        full.fetch_chain = vec!["static".into(), "playwright".into(), "static".into()];
         full.fetch_attempts = vec![
             FetchAttempt::failed(
                 "static",
                 Some("Page requires JavaScript rendering (empty shell)".into()),
             ),
-            FetchAttempt::ok("playwright"),
+            coded_attempt,
+            FetchAttempt::ok_with_code("static", "partial_text"),
         ];
         let priced = full.clone();
         let mut complete = job(vec![priced], Some("history could not be persisted".into()));
@@ -697,7 +726,14 @@ mod tests {
                 },
                 {
                     "strategy": "playwright",
-                    "outcome": "ok"
+                    "outcome": "failed",
+                    "code": "browser_unavailable",
+                    "reason": "No local browser available"
+                },
+                {
+                    "strategy": "static",
+                    "outcome": "ok",
+                    "code": "partial_text"
                 }
             ])
         );

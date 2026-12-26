@@ -1,15 +1,16 @@
 // The frame of every view: a left sidebar with the two work views, the
-// settings sections (Appearance for everyone; Models for the admin and, v1.15,
-// a user token's own; Access token and Edit config for the admin token only) and the external links. It collapses to a 60px icon rail
-// (each entry keeps its name for assistive technology and shows it as a
-// tooltip); the choice is remembered in this browser. On phones the sidebar
-// gives way to a top bar and a bottom tab bar.
+// settings sections (nav label strictly matches page H1), external links, and
+// one quiet version/build button in `.sidebar-foot` (P6, P7, P8). Collapses to
+// a 60px icon rail (`Ctrl+B`/`⌘B`, suppressed whenever `LayerStack` has an open
+// layer); on compact screens (`<= 760px`) switches to top bar + bottom tab bar.
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import type { VersionLine } from "../lib/build.ts";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { commitLabel, type VersionLine } from "../lib/build.ts";
 import type { Dict } from "../i18n/index.ts";
 import { browserPlatform, isMacPlatform, isSidebarShortcut, isTypingTarget, sidebarShortcut } from "../lib/keys.ts";
 import { ownClick, routePath, type Route, type Section } from "../lib/route.ts";
+import { hasOpenLayer } from "../ui/layer-stack.ts";
+import { useLayer } from "../ui/use-layer.ts";
 import { Icon, Logo } from "./icons.tsx";
 import type { IconName } from "./icon-paths.ts";
 
@@ -77,16 +78,12 @@ function External({
   label,
   icon,
   note,
-  tag,
-  tagTitle,
   onOpen,
 }: {
   href: string;
   label: string;
   icon: IconName;
   note: string;
-  tag?: string | null;
-  tagTitle?: string;
   onOpen?: (url: string, event?: MouseEvent) => void;
 }) {
   return (
@@ -100,11 +97,6 @@ function External({
     >
       <Icon name={icon} size={17} />
       <span class="nav-text">{label}</span>
-      {tag && (
-        <span class="nav-tag" title={tagTitle}>
-          {tag}
-        </span>
-      )}
       <span class="sr-only"> {note}</span>
     </a>
   );
@@ -124,7 +116,11 @@ export interface ShellProps {
   onNavigate: (route: Route) => void;
   /** The settings pages this token may open, in sidebar order. */
   sections: Section[];
-  /** v1.24: the update entry, beside the sidebar toggle or before the phone's links (`components/update.tsx`). */
+  /** Update state badge/popover opener for the consolidated version button (`P7`). */
+  updateLook?: "available" | "busy" | "failed" | null;
+  updateOpen?: boolean;
+  onToggleUpdate?: () => void;
+  /** Phone top bar update entry (`components/update.tsx`). */
   updateEntry?: (place: "sidebar" | "phone") => ComponentChildren;
   updateCheck?: ComponentChildren;
   /** Optional click router for Docs / GitHub links (respects the desktop open-web-page preference). */
@@ -161,32 +157,129 @@ function useFinished(active: number): "none" | "shown" | "leaving" {
   return state;
 }
 
-export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, collapsed, onToggle, onNavigate, sections, updateEntry, updateCheck, onOpenLink, children }: ShellProps) {
+function BuildInfoPopover({
+  t,
+  version,
+  sourceUrl,
+  updateCheck,
+  anchor,
+  onClose,
+}: {
+  t: Dict;
+  version: VersionLine;
+  sourceUrl: string;
+  updateCheck?: ComponentChildren;
+  anchor: { current: HTMLButtonElement | null };
+  onClose: () => void;
+}) {
+  const card = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
+  const commit = commitLabel(version);
+  const displayVersion = `v${version.parts.version.replace(/^v/i, "")}`;
+
+  useLayoutEffect(() => {
+    const reposition = () => {
+      const rect = anchor.current?.getBoundingClientRect();
+      const sidebar = document.getElementById("sidebar")?.getBoundingClientRect();
+      if (!rect) return;
+      const boxHeight = card.current?.offsetHeight || 120;
+      const top = Math.max(12, Math.min(rect.bottom - boxHeight, window.innerHeight - boxHeight - 12));
+      setPlace({ left: (sidebar?.right ?? rect.right) + 8, top });
+    };
+    reposition();
+    const frame = requestAnimationFrame(reposition);
+    window.addEventListener("resize", reposition);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", reposition);
+    };
+  }, [anchor]);
+
+  useLayer({
+    open: true,
+    kind: "popover",
+    modal: false,
+    getHost: () => card.current,
+    onDismiss: () => {
+      onClose();
+      requestAnimationFrame(() => anchor.current?.focus({ preventScroll: true }));
+    },
+    onOutside: (target) => Boolean(card.current?.contains(target) || anchor.current?.contains(target)),
+    onOutsideDismiss: onClose,
+  });
+
+  return (
+    <div
+      ref={card}
+      class="menu build-pop"
+      role="dialog"
+      aria-label={`Markitai ${displayVersion}`}
+      style={place ? { left: `${place.left}px`, top: `${place.top}px` } : { visibility: "hidden" }}
+    >
+      <div class="build-pop-head">
+        <strong>Markitai {displayVersion}</strong>
+        {updateCheck}
+      </div>
+      <div class="build-pop-meta">
+        {version.parts.compactDate && <span>Build {version.parts.compactDate}</span>}
+        {commit && (
+          <a class="build-commit" href={sourceUrl} target="_blank" rel="noopener noreferrer">
+            {commit}
+            <span class="sr-only"> GitHub {t.opensNewTab}</span>
+          </a>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function Shell({
+  t,
+  route,
+  version,
+  docsUrl,
+  sourceUrl,
+  active,
+  total,
+  collapsed,
+  onToggle,
+  onNavigate,
+  sections,
+  updateLook = null,
+  updateOpen = false,
+  onToggleUpdate,
+  updateEntry,
+  updateCheck,
+  onOpenLink,
+  children,
+}: ShellProps) {
   const [mac] = useState(() => isMacPlatform(browserPlatform()));
   const shortcut = sidebarShortcut(mac);
+  const [buildPopOpen, setBuildPopOpen] = useState(false);
+  const versionBtn = useRef<HTMLButtonElement>(null);
+
   // In native desktop shells, dim the active sidebar tint while the window is unfocused.
   useEffect(() => {
     const root = document.documentElement;
     if (!root.hasAttribute("data-shell")) return;
-    const active = () => root.removeAttribute("data-window");
-    const inactive = () => root.setAttribute("data-window", "inactive");
-    if (typeof document.hasFocus === "function" && !document.hasFocus()) inactive();
-    window.addEventListener("focus", active);
-    window.addEventListener("blur", inactive);
+    const onActive = () => root.removeAttribute("data-window");
+    const onInactive = () => root.setAttribute("data-window", "inactive");
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) onInactive();
+    window.addEventListener("focus", onActive);
+    window.addEventListener("blur", onInactive);
     return () => {
-      window.removeEventListener("focus", active);
-      window.removeEventListener("blur", inactive);
+      window.removeEventListener("focus", onActive);
+      window.removeEventListener("blur", onInactive);
       root.removeAttribute("data-window");
     };
   }, []);
-  // Ctrl+B / ⌘B folds or unfolds the sidebar, as its toggle does: not while typing (a field or the
-  // config editor keeps the keys), not over a dialog, a menu or the conversion window, and not on a
-  // phone, which has no sidebar.
+  // Ctrl+B / ⌘B folds or unfolds the sidebar: never while typing, never over an open LayerStack overlay,
+  // and never on compact screens without a sidebar.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || !isSidebarShortcut(event, mac)) return;
       if (isTypingTarget(event.target as Element | null) || isTypingTarget(document.activeElement)) return;
-      if (document.querySelector('.veil, [role="dialog"], [aria-modal="true"], .confirm-card, .menu')) return;
+      if (hasOpenLayer()) return;
       if (!document.getElementById("sidebar")?.getClientRects().length) return;
       event.preventDefault();
       onToggle();
@@ -194,13 +287,23 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [mac, onToggle]);
+
+  useEffect(() => {
+    if (updateLook !== null) setBuildPopOpen(false);
+  }, [updateLook]);
+
   const section = route.view === "settings" ? route.section ?? sections[0] ?? "appearance" : null;
-  const sectionLabels: Record<Section, string> = { appearance: t.navAppearanceShort, models: t.navModels, access: t.navAccess, config: t.navConfig };
+  // Nav label matches page H1 across all sections (P6).
+  const sectionLabels: Record<Section, string> = {
+    appearance: t.navAppearance,
+    models: t.navModels,
+    access: t.accessTitle,
+    config: t.navConfig,
+  };
   const settingsLink = (to: Section, icon: IconName, label: string) => (
     <NavLink to={{ view: "settings", section: to }} icon={icon} label={label} current={section === to} onNavigate={onNavigate} />
   );
   const finished = useFinished(active);
-  // Grey and pulsing while something converts; green and still once everything is done, then it fades.
   const live =
     active > 0 ? (
       <span class="live-dot" role="img" aria-label={t.navLive(active)}>
@@ -214,6 +317,9 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
       )
     );
   const count = total > 0 && <span class="nav-count">{total}</span>;
+  const displayVersion = version ? `v${version.parts.version.replace(/^v/i, "")}` : null;
+  const versionExpanded = updateLook !== null ? updateOpen : buildPopOpen;
+
   return (
     <div class="shell">
       <a class="skip-link" href="#main">
@@ -249,7 +355,6 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
             <Logo size={22} />
             <span class="brand-name">Markitai</span>
           </a>
-          {updateEntry?.("sidebar")}
         </div>
         <nav class="nav-group" aria-label={t.workNavAria}>
           <NavLink to={{ view: "convert" }} icon="Plus" label={t.navConvert} current={route.view === "convert"} onNavigate={onNavigate} />
@@ -265,19 +370,50 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
           {sections.map((entry) => settingsLink(entry, SECTION_ICONS[entry], sectionLabels[entry]))}
         </nav>
         <div class="sidebar-foot">
-          {/* Show version beside Docs and commit hash (falling back to "dev" on dirty or commit-less local builds) beside GitHub. */}
-          <External href={docsUrl} label={t.docsLabel} icon="BookOpen" note={t.opensNewTab} tag={version?.parts.version ?? null} tagTitle={version ? t.buildTitle(version.parts) : undefined} onOpen={onOpenLink} />
-          <External
-            href={sourceUrl}
-            label="GitHub"
-            icon="GithubLogo"
-            note={t.opensNewTab}
-            tag={version ? (version.parts.commit && !version.parts.dirty ? version.parts.commit : "dev") : null}
-            tagTitle={version ? t.buildTitle(version.parts) : undefined}
-            onOpen={onOpenLink}
-          />
+          <External href={docsUrl} label={t.docsLabel} icon="BookOpen" note={t.opensNewTab} onOpen={onOpenLink} />
+          <External href={sourceUrl} label="GitHub" icon="GithubLogo" note={t.opensNewTab} onOpen={onOpenLink} />
+          {version && displayVersion && (
+            <button
+              ref={versionBtn}
+              type="button"
+              class={`sidebar-version${updateLook ? ` is-${updateLook}` : ""}${versionExpanded ? " is-on" : ""}`}
+              aria-haspopup="dialog"
+              aria-expanded={versionExpanded}
+              data-upd-entry={updateLook !== null ? "" : undefined}
+              data-tip={`Markitai ${displayVersion}`}
+              title={t.buildTitle(version.parts)}
+              onClick={() => {
+                if (updateLook !== null && onToggleUpdate) onToggleUpdate();
+                else setBuildPopOpen((open) => !open);
+              }}
+            >
+              <span class="sidebar-version-icon" aria-hidden="true">
+                {updateLook === "busy" ? (
+                  <span class="spinner" />
+                ) : updateLook === "failed" ? (
+                  <Icon name="WarningCircle" size={14} />
+                ) : updateLook === "available" ? (
+                  <Icon name="ArrowCircleUp" size={14} />
+                ) : (
+                  <Icon name="Info" size={14} />
+                )}
+              </span>
+              <span class="nav-text sidebar-version-text">Markitai {displayVersion}</span>
+              {updateLook === "available" && <span class="upd-dot" aria-hidden="true" />}
+            </button>
+          )}
         </div>
       </aside>
+      {buildPopOpen && version && updateLook === null && (
+        <BuildInfoPopover
+          t={t}
+          version={version}
+          sourceUrl={sourceUrl}
+          updateCheck={updateCheck}
+          anchor={versionBtn}
+          onClose={() => setBuildPopOpen(false)}
+        />
+      )}
       <div class="main-col">
         <header class="phone-top">
           <a
@@ -294,7 +430,6 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
             <Logo size={22} />
             <span class="brand-name">Markitai</span>
           </a>
-          {/* Docs and GitHub are links, not settings: two quiet icons at the bar's end */}
           <span class="phone-links">
             {updateEntry?.("phone")}
             <a class="icon-btn" href={docsUrl} target="_blank" rel="noopener noreferrer" aria-label={t.docsLabel} aria-describedby="phone-links-note" onClick={onOpenLink ? (event) => onOpenLink(docsUrl, event) : undefined}>
@@ -311,12 +446,6 @@ export function Shell({ t, route, version, docsUrl, sourceUrl, active, total, co
         <main id="main" tabIndex={-1}>
           {children}
         </main>
-        {version?.parts.compactDate && (
-          <p class="build-line" title={t.buildTitle(version.parts)}>
-            <span class="build-copy">Build {version.parts.compactDate}</span>
-            {updateCheck}
-          </p>
-        )}
       </div>
       <nav class="tabbar" aria-label={t.workNavAria}>
         <NavLink to={{ view: "convert" }} icon="Plus" label={t.navConvert} current={route.view === "convert"} onNavigate={onNavigate} />

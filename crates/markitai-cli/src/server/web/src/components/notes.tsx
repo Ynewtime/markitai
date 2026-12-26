@@ -1,11 +1,9 @@
 // Transient notices as toast cards in one stack at the bottom of the window: on a
 // wide screen at the bottom right, on a phone centred directly above the tab bar
-// (or the selection bar). Newest at the bottom, at most three; they never move
-// the page. Each is a sentence with a mark (✕ error, ! warning, ✓ done), at most
-// one text action, folded details when there are any, and a close button. Done
-// and warning notices leave after a few seconds, but not while hovered,
-// pressed or focused; errors stay until closed. A swipe down dismisses one.
-// Lasting conditions are not notices: they live beside what they affect.
+// (or the selection bar). Regular toasts cap at `MAX_NOTES` (3); background work
+// lives in a single dedicated neutral `tone: "progress"` slot that is immune to
+// eviction and swipe-dismiss, and exposes explicit Cancel / Settings actions (P7).
+// TypeScript rejects `busy: true` on `tone: "success" | "warning" | "error"`.
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { withLead } from "../lib/toast.ts";
 import { Icon } from "./icons.tsx";
@@ -19,29 +17,39 @@ export interface NoteAction {
   primary?: boolean;
 }
 
-export interface Note {
+interface BaseNote {
   id: string;
-  tone: "error" | "warning" | "success";
   text: string;
   title?: string;
   detail?: string;
   action?: NoteAction;
-  /** Optional secondary link/button beside `action` (e.g., Release notes next to Update now). */
+  /** Optional secondary link/button beside `action` (e.g., Settings or Release notes). */
   secondaryAction?: NoteAction;
-  /** Busy notices (an upload, an update) show a spinner and never leave by themselves. */
-  busy?: boolean;
   /** Stay open until dismissed (actionable prompts such as desktop update offers). */
   sticky?: boolean;
   /** One short line: its parts centred on one line. */
   line?: boolean;
+  /** Stable live-region deduplication key so ticking progress updates do not spam screen readers. */
+  announceKey?: string;
 }
 
-/** The most notices shown at once; a fourth removes the oldest at once. */
+export type Note =
+  | (BaseNote & {
+      tone: "progress";
+      /** Progress notes show a neutral spinner and never auto-dismiss or swipe away. */
+      busy?: true;
+    })
+  | (BaseNote & {
+      tone: "error" | "warning" | "success";
+      busy?: false;
+    });
+
+/** The most regular notices shown at once; the singleton progress slot sits alongside without eviction. */
 export const MAX_NOTES = 3;
-/** How long a done or warning notice stays (errors stay until closed). */
+/** How long a done or warning notice stays (errors and progress stay until resolved/closed). */
 const STAY_MS = 5000;
 const LEAVE_MS = 140;
-const MARK_ICON: Record<Note["tone"], { name: IconName; size: number }> = {
+const MARK_ICON: Record<Exclude<Note["tone"], "progress">, { name: IconName; size: number }> = {
   error: { name: "XCircle", size: 15 },
   warning: { name: "WarningCircle", size: 15 },
   success: { name: "Check", size: 13 },
@@ -70,6 +78,8 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
   const [detailOpen, setDetailOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const start = useRef<number | null>(null);
+  const isProgress = note.tone === "progress";
+  const isBusy = isProgress;
   const hasDetail = Boolean(note.detail);
   const hasActions = Boolean(note.action || note.secondaryAction);
   const hasMultiAction = Boolean(note.action && note.secondaryAction);
@@ -81,11 +91,11 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
     setTimeout(() => onDismiss(note.id), LEAVE_MS);
   };
   useEffect(() => {
-    if (note.busy || note.sticky || note.tone === "error" || paused || leaving) return;
+    if (isBusy || note.sticky || note.tone === "error" || paused || leaving) return;
     const timer = setTimeout(leave, STAY_MS);
     return () => clearTimeout(timer);
-  }, [note, paused, leaving]);
-  const autoDismissAction = !note.busy && !note.sticky ? leave : undefined;
+  }, [note, isBusy, paused, leaving]);
+  const autoDismissAction = !isBusy && !note.sticky ? leave : undefined;
   const actionsNode = hasMultiAction ? (
     <div class="toast-actions">
       {note.action && <ToastAction action={note.action} onInvoked={autoDismissAction} />}
@@ -102,14 +112,15 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
       onPointerEnter={() => setHeld((state) => ({ ...state, pointer: true }))}
       onPointerLeave={() => setHeld((state) => ({ ...state, pointer: false, press: false }))}
       onPointerDown={(event) => {
+        if (isBusy) return;
         start.current = event.clientY;
         // Keep the gesture when the finger or pointer leaves the card downwards.
         if (!(event.target as Element).closest("button, a, summary, .toast-detail-body")) event.currentTarget.setPointerCapture?.(event.pointerId);
         setHeld((state) => ({ ...state, press: true }));
       }}
       onPointerUp={(event) => {
-        // A swipe down dismisses it.
-        if (start.current !== null && event.clientY - start.current > 24) leave();
+        // Progress/busy toasts are immune to swipe-dismiss so background work cannot be hidden without cancelling.
+        if (!isBusy && start.current !== null && event.clientY - start.current > 24) leave();
         start.current = null;
         setHeld((state) => ({ ...state, press: false }));
       }}
@@ -123,7 +134,11 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
       }}
     >
       <span class="note-mark" aria-hidden="true">
-        {note.busy ? <span class="spinner" /> : <Icon name={MARK_ICON[note.tone].name} size={MARK_ICON[note.tone].size} />}
+        {isBusy ? (
+          <span class="spinner" />
+        ) : (
+          <Icon name={MARK_ICON[note.tone].name} size={MARK_ICON[note.tone].size} />
+        )}
       </span>
       <div class="toast-copy">
         <p class="toast-text">
@@ -152,7 +167,7 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
         )}
       </div>
       {hasInlineAction && actionsNode}
-      {!note.busy && (
+      {!isBusy && (
         <button type="button" class="icon-btn toast-close" aria-label={closeLabel} title={closeLabel} onClick={leave}>
           <Icon name="X" size={13} />
         </button>
@@ -161,23 +176,36 @@ function Toast({ note, closeLabel, detailsLabel, lead, onDismiss }: { note: Note
   );
 }
 
+/** Partition notes into up to `MAX_NOTES` regular notices plus at most 1 singleton progress slot
+ * (immune to eviction by regular toasts). */
+export function visibleNotes(notes: readonly Note[]): Note[] {
+  const regular: Note[] = [];
+  let progress: Note | null = null;
+  for (const entry of notes) {
+    if (entry.tone === "progress") progress = entry;
+    else regular.push(entry);
+  }
+  const kept = regular.slice(-MAX_NOTES);
+  return progress ? [...kept, progress] : kept;
+}
+
 /** The stack, and two live regions that read every new notice (errors at once,
  * the others politely). The regions are always in the page, apart from the
  * stack, so its visual order (newest last) never decides what is read. */
 export function NoticeStack({ label, closeLabel, detailsLabel, lead, notes, onDismiss }: { label: string; closeLabel: string; detailsLabel: string; lead: string; notes: Note[]; onDismiss: (id: string) => void }) {
   const [said, setSaid] = useState({ alert: "", status: "" });
   const heard = useRef(new Set<string>());
+  const shown = visibleNotes(notes);
   useEffect(() => {
-    for (const note of notes) {
-      const key = `${note.id}\u0000${note.text}`;
+    for (const note of shown) {
+      const key = note.announceKey ?? `${note.id}\u0000${note.text}`;
       if (heard.current.has(key)) continue;
       heard.current.add(key);
       const channel = note.tone === "error" ? "alert" : "status";
       const text = note.title ? withLead(note.title, note.text, lead) : note.text;
       setSaid((state) => ({ ...state, [channel]: state[channel] === text ? `${text} ` : text }));
     }
-  }, [notes, lead]);
-  const shown = notes.slice(-MAX_NOTES);
+  }, [shown, lead]);
   return (
     <>
       {shown.length > 0 && (

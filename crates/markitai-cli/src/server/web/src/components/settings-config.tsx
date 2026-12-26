@@ -26,6 +26,7 @@ import {
 import type { BrowserAttachMode, BrowserSettingsStatus, ConfigDocument } from "../api/types.ts";
 import type { Dict } from "../i18n/index.ts";
 import { copyText } from "../lib/clipboard.ts";
+import { browserPlatform, isImeKey, isMacPlatform } from "../lib/keys.ts";
 import { buildBookmarkletHref, buildBookmarkletHtml, isDesktopRelayAvailable, openDesktopRelay } from "../lib/page-capture.ts";
 import { clearRelaySessionCookies, listRelaySessionCookies, removeRelayDomain, type OpenWebPageMode, type RelayCookieDomain } from "../lib/relay-session.ts";
 import { compareLines, foldRows } from "../lib/diff.ts";
@@ -37,7 +38,9 @@ import { ConfirmPopover } from "./confirm-popover.tsx";
 import { Icon, Logo } from "./icons.tsx";
 import { JsonHighlight } from "./json-highlight.tsx";
 import { DiffRows } from "./markdown-view.tsx";
+import { Choice } from "./settings-page.tsx";
 import { StateBlock } from "./state-block.tsx";
+import { Switch } from "./switch.tsx";
 
 type Stage = "edit" | "review";
 const RETENTION_CHOICES: readonly (number | null)[] = [7, 30, 90, null];
@@ -401,10 +404,11 @@ export function resetConfigPageDefaults(text: string): string | null {
 
 export function hasNonDefaultConfigPageSettings(
   text: string,
-  opts?: { openWebPageMode?: OpenWebPageMode; relayAutoFallback?: boolean; desktopRelay?: boolean },
+  opts?: { openWebPageMode?: OpenWebPageMode; relayAutoFallback?: boolean; desktopRelay?: boolean; macAuthAck?: string },
 ): boolean {
   if (opts?.desktopRelay && opts.openWebPageMode === "system") return true;
   if (opts?.desktopRelay && opts.relayAutoFallback === false) return true;
+  if (opts?.macAuthAck) return true;
   const update = readUpdateCheck(text);
   if (update !== true && update !== "invalid") return true;
   const retention = readRetentionDays(text);
@@ -488,8 +492,10 @@ export function ConfigSettings({
   const [clearingDomain, setClearingDomain] = useState<string | null>(null);
   const [relayListOpen, setRelayListOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
   const resetButtonRef = useRef<HTMLButtonElement>(null);
   const desktopRelay = isDesktopRelayAvailable();
+  const [mac] = useState(() => isMacPlatform(browserPlatform()));
   const refreshRelayCookies = () => {
     if (!desktopRelay) return;
     void listRelaySessionCookies().then((res) => {
@@ -1002,61 +1008,38 @@ export function ConfigSettings({
     }
   };
 
-  const showHeadPath = !user && (Boolean(loadError) || !doc || doc.text === null);
-  const head = (
-    <div class="page-head config-head">
-      <div>
-        <h1 id="config-title">{t.navConfig}</h1>
-        {doc && showHeadPath && (
-          <p class="config-path">
-            {doc.path && <code title={doc.path}>{shortenPath(doc.path)}</code>}
-            {!doc.exists && <span class="config-new"> · {t.configAbsent}</span>}
-          </p>
-        )}
-        {user && <p class="config-path">{t.userConfigSubtitle}</p>}
-      </div>
-    </div>
-  );
+  const copyConfigPath = async () => {
+    if (!doc?.path) return;
+    const ok = await copyText(doc.path);
+    if (ok) {
+      setCopiedPath(true);
+      toast({ id: "config-path-copied", tone: "success", text: t.configPathCopied });
+      setTimeout(() => setCopiedPath(false), 1800);
+    }
+  };
 
-  if (loadError) {
-    return (
-      <section class="settings-page" aria-labelledby="config-title">
-        {head}
-        <StateBlock icon="WarningCircle" title={t.configLoadFailed} text={describe(loadError).text} secondary={{ label: t.retryLoad, run: load }} tone="error" />
-      </section>
-    );
-  }
-  if (!doc) {
-    return (
-      <section class="settings-page" aria-labelledby="config-title">
-        {head}
-        <p class="pane-note">{t.loading}</p>
-      </section>
-    );
-  }
-  if (doc.text === null) {
-    return (
-      <section class="settings-page" aria-labelledby="config-title">
-        {head}
-        <StateBlock icon="WarningCircle" title={t.configUnreadableTitle} text={user ? t.userConfigUnreadable : t.configUnreadableText(doc.problem ?? "")} secondary={{ label: t.retryLoad, run: load }} tone="error" />
-      </section>
-    );
-  }
-
+  // All hooks must execute unconditionally before any early returns.
   const canResetDefaults = useMemo(
     () =>
-      !doc?.read_only &&
-      hasNonDefaultConfigPageSettings(changed ? original : text, {
-        openWebPageMode,
-        relayAutoFallback,
-        desktopRelay,
-      }),
-    [doc?.read_only, changed, original, text, openWebPageMode, relayAutoFallback, desktopRelay],
+      Boolean(
+        doc &&
+          !doc.read_only &&
+          hasNonDefaultConfigPageSettings(changed ? original : text, {
+            openWebPageMode,
+            relayAutoFallback,
+            desktopRelay,
+            macAuthAck,
+          }),
+      ),
+    [doc, changed, original, text, openWebPageMode, relayAutoFallback, desktopRelay, macAuthAck],
   );
 
+  const showGeneral = Boolean(retentionEditable && !user && doc && doc.text !== null && !doc.read_only);
+  const resetBlockedByDraft = changed || problem !== null;
+
   const handleResetDefaults = async (): Promise<boolean> => {
-    if (!doc || doc.read_only || saving) return false;
-    const baseText = resetConfigPageDefaults(text) ?? resetConfigPageDefaults(original);
+    if (!doc || doc.read_only || saving || resetBlockedByDraft) return false;
+    const baseText = resetConfigPageDefaults(original);
     if (baseText === null) return false;
     const serverNeedsWrite = baseText !== original;
     setSaving(true);
@@ -1073,9 +1056,6 @@ export function ConfigSettings({
           setText(savedText);
           syncDraftsFromText(savedText);
         }
-      } else if (changed && editEpoch.current === startEpoch) {
-        setText(original);
-        syncDraftsFromText(original);
       }
       if (desktopRelay && onOpenWebPageModeChange && openWebPageMode !== "in_app") {
         onOpenWebPageModeChange("in_app");
@@ -1109,8 +1089,78 @@ export function ConfigSettings({
     }
   };
 
-  const showGeneral = retentionEditable && !user && !doc.read_only;
+  const showHeadPath = !user && (Boolean(loadError) || !doc || doc.text === null);
+  const head = (
+    <div class="page-head config-head">
+      <div>
+        <h1 id="config-title">{t.navConfig}</h1>
+        {doc && showHeadPath && (
+          <p class="config-path">
+            <code>config.json</code>
+            {!doc.exists && <span class="config-new"> · {t.configAbsent}</span>}
+          </p>
+        )}
+        {user && <p class="config-path">{t.userConfigSubtitle}</p>}
+      </div>
+      {showGeneral && (
+        <div class="config-head-actions">
+          <button
+            ref={resetButtonRef}
+            type="button"
+            class="btn btn-sm"
+            disabled={saving || stage !== "edit" || !canResetDefaults || resetBlockedByDraft}
+            title={resetBlockedByDraft ? t.configResetDraftBlocked : undefined}
+            aria-haspopup="dialog"
+            aria-expanded={resetConfirmOpen}
+            onClick={() => setResetConfirmOpen((open) => !open)}
+          >
+            <Icon name="ArrowCounterClockwise" size={14} />
+            {t.configResetBtn}
+          </button>
+          <ConfirmPopover
+            triggerLabel={t.configResetBtn}
+            title={t.configResetConfirmTitle}
+            description={t.configResetConfirmDesc}
+            confirmLabel={t.configResetBtn}
+            cancelLabel={t.cancel}
+            busyLabel={t.configResetBusy}
+            anchor={() => resetButtonRef.current}
+            open={resetConfirmOpen}
+            onClose={() => setResetConfirmOpen(false)}
+            onConfirm={handleResetDefaults}
+          />
+        </div>
+      )}
+    </div>
+  );
+
+  if (loadError) {
+    return (
+      <section class="settings-page" aria-labelledby="config-title">
+        {head}
+        <StateBlock icon="WarningCircle" title={t.configLoadFailed} text={describe(loadError).text} secondary={{ label: t.retryLoad, run: load }} tone="error" />
+      </section>
+    );
+  }
+  if (!doc) {
+    return (
+      <section class="settings-page" aria-labelledby="config-title">
+        {head}
+        <p class="pane-note">{t.loading}</p>
+      </section>
+    );
+  }
+  if (doc.text === null) {
+    return (
+      <section class="settings-page" aria-labelledby="config-title">
+        {head}
+        <StateBlock icon="WarningCircle" title={t.configUnreadableTitle} text={user ? t.userConfigUnreadable : t.configUnreadableText(doc.problem ?? "")} secondary={{ label: t.retryLoad, run: load }} tone="error" />
+      </section>
+    );
+  }
+
   const fileOpen = user || (fileToggled ?? !showGeneral);
+  const editorLines = Math.max(6, Math.min(28, text.split("\n").length + 1));
 
   const renderFailure = (source: "retention" | "general" | "browser" | "file") =>
     failure && failure.source === source ? (
@@ -1138,11 +1188,12 @@ export function ConfigSettings({
           <label class="sr-only" for="config-text">
             {user ? t.userConfigEditorLabel : t.configEditorLabel}
           </label>
-          <div class="config-code">
+          <div class={editorLines <= 6 ? "config-code is-compact" : "config-code"}>
             <JsonHighlight text={text} editor={editor} />
             <textarea
               ref={editor}
               id="config-text"
+              rows={editorLines}
               value={text}
               spellcheck={false}
               autoComplete="off"
@@ -1199,14 +1250,16 @@ export function ConfigSettings({
             </p>
           )}
           {doc.read_only ? null : stage === "edit" ? (
-            <>
-              <button type="button" class="btn" disabled={!changed} onClick={() => (setText(original), setFailure(null))}>
-                {t.configDiscard}
-              </button>
-              <button type="button" class="btn btn-primary config-review-btn" disabled={!changed || problem !== null} onClick={() => setStage("review")}>
-                {t.configReview}
-              </button>
-            </>
+            changed && (
+              <>
+                <button type="button" class="btn" onClick={() => (setText(original), setFailure(null))}>
+                  {t.configDiscard}
+                </button>
+                <button type="button" class="btn btn-primary config-review-btn" disabled={problem !== null} onClick={() => setStage("review")}>
+                  {t.configReview}
+                </button>
+              </>
+            )
           ) : (
             <>
               <button type="button" class="btn" onClick={() => (setStage("edit"), requestAnimationFrame(() => editor.current?.focus()))}>
@@ -1261,26 +1314,12 @@ export function ConfigSettings({
                         <span>{updateCheckAction.checking ? t.updChecking : t.configUpdateCheckNow}</span>
                       </button>
                     )}
-                    <div class="choice" role="radiogroup" aria-labelledby="config-update-check-label">
-                      {(
-                        [
-                          [true, t.configUpdateCheckOn],
-                          [false, t.configUpdateCheckOff],
-                        ] as const
-                      ).map(([enabled, label]) => (
-                        <button
-                          key={String(enabled)}
-                          type="button"
-                          role="radio"
-                          aria-checked={updateCheck === enabled}
-                          class={updateCheck === enabled ? "is-on" : undefined}
-                          disabled={saving || stage !== "edit" || updateCheck === "invalid"}
-                          onClick={() => updateCheck !== enabled && void saveGeneralField("update", "check", enabled)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
+                    <Switch
+                      checked={updateCheck === true}
+                      ariaLabelledBy="config-update-check-label"
+                      disabled={saving || stage !== "edit" || updateCheck === "invalid"}
+                      onChange={(enabled) => updateCheck !== enabled && void saveGeneralField("update", "check", enabled)}
+                    />
                   </div>
                 </div>
                 <div class="setting config-retention">
@@ -1289,21 +1328,16 @@ export function ConfigSettings({
                     <p>{t.configRetentionDesc}</p>
                   </div>
                   <div class="config-retention-control">
-                    <div class="choice" role="radiogroup" aria-labelledby="config-retention-label">
-                      {RETENTION_CHOICES.map((option) => (
-                        <button
-                          key={option === null ? "forever" : String(option)}
-                          type="button"
-                          role="radio"
-                          aria-checked={retention === option}
-                          class={retention === option ? "is-on" : undefined}
-                          disabled={saving || stage !== "edit" || retention === "invalid"}
-                          onClick={() => void pickRetention(option)}
-                        >
-                          {option === null ? t.configRetentionForever : t.configRetentionDays(option)}
-                        </button>
-                      ))}
-                    </div>
+                    <Choice
+                      labelledBy="config-retention-label"
+                      value={retention === "invalid" ? null : retention === null ? "forever" : String(retention)}
+                      disabled={saving || stage !== "edit" || retention === "invalid"}
+                      options={RETENTION_CHOICES.map((option) => ({
+                        value: option === null ? "forever" : String(option),
+                        label: option === null ? t.configRetentionForever : t.configRetentionDays(option),
+                      }))}
+                      onChange={(val) => void pickRetention(val === "forever" ? null : Number(val))}
+                    />
                     {typeof retention === "number" && !RETENTION_CHOICES.includes(retention) && (
                       <span class="config-retention-custom">{t.configRetentionCustom(retention)}</span>
                     )}
@@ -1319,57 +1353,42 @@ export function ConfigSettings({
               <div class="config-card">
                 <div class="setting">
                   <div class="setting-copy">
-                    <h3 id="config-remote-consent-label">{t.configRemoteConsentTitle}</h3>
+                    <h3 id="config-remote-consent-label">
+                      {t.configRemoteConsentTitle}
+                      {remoteConsent === "ask" && <span class="config-legacy-tag">{t.configRemoteConsentLegacyAskTag}</span>}
+                    </h3>
                     <p>{t.configRemoteConsentDesc}</p>
+                    {remoteConsent === "ask" && <p class="config-legacy-note">{t.configRemoteConsentLegacyAskNote}</p>}
                   </div>
-                  <div class="choice" role="radiogroup" aria-labelledby="config-remote-consent-label">
-                    {(
-                      [
-                        ["unset", t.configRemoteConsentDefault],
-                        ["always", t.configRemoteConsentAlways],
-                        ["ask", t.configRemoteConsentAsk],
-                        ["never", t.configRemoteConsentNever],
-                      ] as const
-                    ).map(([mode, label]) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        role="radio"
-                        aria-checked={remoteConsent === mode}
-                        class={remoteConsent === mode ? "is-on" : undefined}
-                        disabled={saving || stage !== "edit" || remoteConsent === "invalid"}
-                        onClick={() => remoteConsent !== mode && void saveGeneralField("fetch", "remote_consent", mode === "unset" ? undefined : mode)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  <Choice
+                    labelledBy="config-remote-consent-label"
+                    value={remoteConsent === "invalid" ? null : remoteConsent === "ask" ? "never" : remoteConsent}
+                    disabled={saving || stage !== "edit" || remoteConsent === "invalid"}
+                    options={[
+                      { value: "never", label: t.configRemoteConsentOff },
+                      { value: "unset", label: t.configRemoteConsentManual },
+                      { value: "always", label: t.configRemoteConsentAlways },
+                    ]}
+                    onChange={(mode) => {
+                      if (remoteConsent !== mode) void saveGeneralField("fetch", "remote_consent", mode === "unset" ? undefined : mode);
+                    }}
+                  />
                 </div>
                 <div class="setting">
                   <div class="setting-copy">
                     <h3 id="config-llm-failure-label">{t.configLlmFailureTitle}</h3>
                     <p>{t.configLlmFailureDesc}</p>
                   </div>
-                  <div class="choice" role="radiogroup" aria-labelledby="config-llm-failure-label">
-                    {(
-                      [
-                        ["fallback", t.configLlmFailureFallback],
-                        ["fail", t.configLlmFailureFail],
-                      ] as const
-                    ).map(([mode, label]) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        role="radio"
-                        aria-checked={llmOnFailure === mode}
-                        class={llmOnFailure === mode ? "is-on" : undefined}
-                        disabled={saving || stage !== "edit" || llmOnFailure === "invalid"}
-                        onClick={() => llmOnFailure !== mode && void saveGeneralField("llm", "on_failure", mode)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  <Choice
+                    labelledBy="config-llm-failure-label"
+                    value={llmOnFailure === "invalid" ? null : llmOnFailure}
+                    disabled={saving || stage !== "edit" || llmOnFailure === "invalid"}
+                    options={[
+                      { value: "fallback", label: t.configLlmFailureFallback },
+                      { value: "fail", label: t.configLlmFailureFail },
+                    ]}
+                    onChange={(mode) => llmOnFailure !== mode && void saveGeneralField("llm", "on_failure", mode)}
+                  />
                 </div>
                 <div class="setting">
                   <div class="setting-copy">
@@ -1399,7 +1418,7 @@ export function ConfigSettings({
                           setFailure(null);
                         }}
                         onKeyDown={(event) => {
-                          if (event.key === "Enter") {
+                          if (event.key === "Enter" && !isImeKey(event)) {
                             event.preventDefault();
                             applyCostLimit();
                           }
@@ -1421,435 +1440,382 @@ export function ConfigSettings({
                     <h3 id="config-pdf-sanitize-label">{t.configPdfSanitizeTitle}</h3>
                     <p>{t.configPdfSanitizeDesc}</p>
                   </div>
-                  <div class="choice" role="radiogroup" aria-labelledby="config-pdf-sanitize-label">
-                    {(
-                      [
-                        ["off", t.configPdfSanitizeOff],
-                        ["warn", t.configPdfSanitizeWarn],
-                        ["remove", t.configPdfSanitizeRemove],
-                      ] as const
-                    ).map(([mode, label]) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        role="radio"
-                        aria-checked={pdfSanitize === mode}
-                        class={pdfSanitize === mode ? "is-on" : undefined}
-                        disabled={saving || stage !== "edit" || pdfSanitize === "invalid"}
-                        onClick={() => pdfSanitize !== mode && void saveGeneralField("security", "pdf_sanitize", mode)}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
+                  <Choice
+                    labelledBy="config-pdf-sanitize-label"
+                    value={pdfSanitize === "invalid" ? null : pdfSanitize}
+                    disabled={saving || stage !== "edit" || pdfSanitize === "invalid"}
+                    options={[
+                      { value: "off", label: t.configPdfSanitizeOff },
+                      { value: "warn", label: t.configPdfSanitizeWarn },
+                      { value: "remove", label: t.configPdfSanitizeRemove },
+                    ]}
+                    onChange={(mode) => pdfSanitize !== mode && void saveGeneralField("security", "pdf_sanitize", mode)}
+                  />
                 </div>
               </div>
               {renderFailure("general")}
             </section>
           </>
         )}
-        <section class="config-section config-browser-section" aria-labelledby="config-browser-section-title">
-          <h2 id="config-browser-section-title" class="group-title">
-            {t.configBrowserSectionTitle}
-          </h2>
-          <div class="config-card">
-            {showGeneral && browserEditable && (
-              <>
-                <div class="setting config-browser">
-                    <div class="config-browser-head">
-                      <div class="setting-copy">
-                        <h3 id="config-browser-label">{t.configBrowserTitle}</h3>
-                        <p>{t.configBrowserDesc}</p>
+        {showGeneral && browserEditable && (
+          <section class="config-section config-browser-section" aria-labelledby="config-web-fetching-title">
+            <h2 id="config-web-fetching-title" class="group-title">
+              {t.configWebFetchingTitle}
+            </h2>
+            <div class="config-card">
+              <div class="setting config-browser">
+                <div class="config-browser-head">
+                  <div class="setting-copy">
+                    <h3 id="config-browser-label">{t.configBrowserTitle}</h3>
+                    <p>{t.configBrowserDesc}</p>
+                  </div>
+                  {!browserEnvOverride && (
+                    <Choice
+                      labelledBy="config-browser-label"
+                      value={browserMode}
+                      disabled={saving || installingBrowser || stage !== "edit" || configuredBrowser === "invalid"}
+                      options={[
+                        { value: "managed", label: t.configBrowserModeManaged },
+                        { value: "local", label: t.configBrowserModeLocal },
+                      ]}
+                      onChange={pickBrowserMode}
+                    />
+                  )}
+                </div>
+                {browser && (
+                  <div class="config-browser-panel">
+                    {browserEnvOverride ? (
+                      <div class="config-browser-status">
+                        <Icon name={browser.available ? "Info" : "WarningCircle"} size={15} />
+                        <span>
+                          {t.configBrowserEnvOverride} <code>{browser.configured_path}</code>
+                        </span>
                       </div>
-                      {!browserEnvOverride && (
-                        <div class="choice" role="radiogroup" aria-labelledby="config-browser-label">
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={browserMode === "managed"}
-                            class={browserMode === "managed" ? "is-on" : undefined}
-                            disabled={saving || installingBrowser || stage !== "edit" || configuredBrowser === "invalid"}
-                            onClick={() => pickBrowserMode("managed")}
-                          >
-                            {t.configBrowserModeManaged}
-                          </button>
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={browserMode === "local"}
-                            class={browserMode === "local" ? "is-on" : undefined}
-                            disabled={saving || installingBrowser || stage !== "edit" || configuredBrowser === "invalid"}
-                            onClick={() => pickBrowserMode("local")}
-                          >
-                            {t.configBrowserModeLocal}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                    {browser && (
-                      <div class="config-browser-panel">
-                      {browserEnvOverride ? (
-                        <div class="config-browser-status">
-                          <Icon name={browser.available ? "Info" : "WarningCircle"} size={15} />
-                          <span>
-                            {t.configBrowserEnvOverride} <code>{browser.configured_path}</code>
-                          </span>
-                        </div>
-                      ) : browserMode === "managed" ? (
-                        browser.managed_installed || (browser.available && browser.source === "system") ? (
-                          <div class="config-browser-managed-row">
-                            <div class="config-browser-status is-ready">
-                              <Icon name="Check" size={15} />
-                              <span>
-                                {browser.managed_installed ? t.configBrowserReadyManaged : t.configBrowserReadySystem}
-                                {(browser.managed_path || browser.executable) && (
-                                  <>
-                                    {" "}
-                                    <code title={browser.managed_path ?? browser.executable ?? undefined}>
-                                      {shortenPath(browser.managed_path ?? browser.executable ?? "")}
-                                    </code>
-                                  </>
-                                )}
-                              </span>
-                            </div>
+                    ) : browserMode === "managed" ? (
+                      browser.managed_installed || (browser.available && browser.source === "system") ? (
+                        <div class="config-browser-managed-row">
+                          <div class="config-browser-status is-ready">
+                            <Icon name="Check" size={15} />
+                            <span>
+                              {browser.managed_installed ? t.configBrowserReadyManaged : t.configBrowserReadySystem}
+                              {(browser.managed_path || browser.executable) && (
+                                <>
+                                  {" "}
+                                  <code title={browser.managed_path ?? browser.executable ?? undefined}>
+                                    {shortenPath(browser.managed_path ?? browser.executable ?? "")}
+                                  </code>
+                                </>
+                              )}
+                            </span>
                           </div>
-                        ) : (
-                          <div class="config-browser-managed-row">
-                            <div class="config-browser-status">
-                              <Icon name="Info" size={15} />
-                              <span>
-                                {browser.platform === "macos"
-                                  ? t.configBrowserNotInstalledMac
-                                  : t.configBrowserNotInstalled}
-                              </span>
-                            </div>
-                            {browser.can_install_managed && (
+                        </div>
+                      ) : (
+                        <div class="config-browser-managed-row">
+                          <div class="config-browser-status">
+                            <Icon name="Info" size={15} />
+                            <span>
+                              {browser.platform === "macos"
+                                ? t.configBrowserNotInstalledMac
+                                : t.configBrowserNotInstalled}
+                            </span>
+                          </div>
+                          {browser.can_install_managed && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              disabled={installingBrowser || saving}
+                              aria-busy={installingBrowser || undefined}
+                              onClick={() => void handleInstallBrowser()}
+                            >
+                              <Icon name="DownloadSimple" size={14} />
+                              {installingBrowser ? t.configBrowserInstallingBtn : t.configBrowserInstallBtn}
+                            </button>
+                          )}
+                        </div>
+                      )
+                    ) : (
+                      <div class="config-browser-local">
+                        <div class="config-browser-local-row">
+                          {browser.detected_apps.length > 1 ? (
+                            <select
+                              class="config-browser-select"
+                              aria-label={t.configBrowserDetectedApps}
+                              value={
+                                browser.detected_apps.find(
+                                  (app) => browserPathDraft.trim() === app.app_path || browserPathDraft.trim() === app.executable_path,
+                                )?.app_path ?? "__custom__"
+                              }
+                              disabled={saving || stage !== "edit" || configuredBrowser === "invalid"}
+                              onChange={(event) => {
+                                const picked = event.currentTarget.value;
+                                if (picked !== "__custom__") void saveBrowserPath(picked);
+                              }}
+                            >
+                              {browser.detected_apps.map((app) => (
+                                <option key={app.app_path} value={app.app_path}>
+                                  {app.name}
+                                </option>
+                              ))}
+                              <option value="__custom__">{t.configBrowserCustomOption}</option>
+                            </select>
+                          ) : browser.detected_apps.length === 1 &&
+                            browserPathDraft.trim() !== browser.detected_apps[0]!.app_path &&
+                            browserPathDraft.trim() !== browser.detected_apps[0]!.executable_path ? (
+                            <button
+                              type="button"
+                              class="btn config-browser-chip"
+                              title={browser.detected_apps[0]!.app_path}
+                              disabled={saving || stage !== "edit"}
+                              onClick={() => void saveBrowserPath(browser.detected_apps[0]!.app_path)}
+                            >
+                              {t.configBrowserUseDetected(browser.detected_apps[0]!.name)}
+                            </button>
+                          ) : null}
+                          <div class="config-browser-input-row">
+                            <label class="sr-only" for={browserPathId}>
+                              {t.configBrowserPathLabel}
+                            </label>
+                            <input
+                              id={browserPathId}
+                              type="text"
+                              class="config-browser-input"
+                              value={browserPathDraft}
+                              placeholder={browser.platform === "macos" ? t.configBrowserPathPlaceholderMac : t.configBrowserPathPlaceholder}
+                              disabled={saving || stage !== "edit" || configuredBrowser === "invalid"}
+                              onInput={(event) => {
+                                setBrowserPathDraft(event.currentTarget.value);
+                                setFailure(null);
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" && !isImeKey(event)) {
+                                  event.preventDefault();
+                                  void saveBrowserPath(browserPathDraft);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              class="btn btn-primary config-browser-apply"
+                              disabled={
+                                saving ||
+                                stage !== "edit" ||
+                                configuredBrowser === "invalid" ||
+                                !browserPathDraft.trim() ||
+                                browserPathDraft.trim() === configuredBrowser
+                              }
+                              onClick={() => void saveBrowserPath(browserPathDraft)}
+                            >
+                              {t.configBrowserPathApply}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    {browser.problem && (
+                      <p class="config-browser-problem" role="alert">
+                        <Icon name="WarningCircle" size={14} />
+                        <span>
+                          {t.configBrowserProblem} {browser.problem}
+                        </span>
+                      </p>
+                    )}
+                    {(() => {
+                      const macTarget = (browserPathDraft.trim() || (typeof configuredBrowser === "string" ? configuredBrowser : "")).trim();
+                      const targetsMacApp =
+                        browser.platform === "macos" &&
+                        (browser.is_app_bundle ||
+                          (browserMode === "local" && (looksLikeMacAppBundle(browserPathDraft) || looksLikeMacAppBundle(typeof configuredBrowser === "string" ? configuredBrowser : null))));
+                      if (!targetsMacApp) return null;
+                      const macStatus = browser.app_management_status;
+                      if (macStatus === "granted" && !browser.problem) return null;
+                      const knownDenied = macStatus === "denied";
+                      const acked = !knownDenied && !browser.problem && Boolean(macTarget) && macAuthAck === macTarget;
+                      if (acked) return null;
+                      return (
+                        <div class={browser.problem ? "config-browser-auth is-warn" : "config-browser-auth"}>
+                          <div class="config-browser-auth-copy">
+                            <p class="config-browser-auth-title">
+                              <Icon name={browser.problem ? "Warning" : "Info"} size={14} />
+                              {knownDenied ? t.configBrowserMacAuthDeniedTitle : t.configBrowserMacAuthTitle}
+                            </p>
+                            <p class="config-browser-auth-desc">
+                              {knownDenied ? t.configBrowserMacAuthDeniedDesc(browser.app_management_host) : t.configBrowserMacAuthDesc}
+                            </p>
+                          </div>
+                          <div class="config-browser-auth-actions">
+                            {knownDenied ? (
+                              <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckMacAuth()}>
+                                {t.configBrowserAttachRefresh}
+                              </button>
+                            ) : (
+                              !browser.problem &&
+                              macTarget && (
+                                <button type="button" class="btn btn-sm" onClick={() => ackMacAuth(macTarget)}>
+                                  {t.configBrowserMacAuthAck}
+                                </button>
+                              )
+                            )}
+                            {browser.can_open_app_management && (
                               <button
                                 type="button"
-                                class="btn btn-primary btn-sm"
-                                disabled={installingBrowser || saving}
-                                aria-busy={installingBrowser || undefined}
-                                onClick={() => void handleInstallBrowser()}
+                                class="btn btn-sm"
+                                disabled={openingAuth}
+                                onClick={() => void handleOpenAppManagement()}
                               >
-                                <Icon name="DownloadSimple" size={14} />
-                                {installingBrowser ? t.configBrowserInstallingBtn : t.configBrowserInstallBtn}
+                                {t.configBrowserMacAuthBtn}
                               </button>
                             )}
                           </div>
-                        )
-                      ) : (
-                        <div class="config-browser-local">
-                          <div class="config-browser-local-row">
-                            {browser.detected_apps.length > 1 ? (
-                              <select
-                                class="config-browser-select"
-                                aria-label={t.configBrowserDetectedApps}
-                                value={
-                                  browser.detected_apps.find(
-                                    (app) => browserPathDraft.trim() === app.app_path || browserPathDraft.trim() === app.executable_path,
-                                  )?.app_path ?? "__custom__"
-                                }
-                                disabled={saving || stage !== "edit" || configuredBrowser === "invalid"}
-                                onChange={(event) => {
-                                  const picked = event.currentTarget.value;
-                                  if (picked !== "__custom__") void saveBrowserPath(picked);
-                                }}
-                              >
-                                {browser.detected_apps.map((app) => (
-                                  <option key={app.app_path} value={app.app_path}>
-                                    {app.name}
-                                  </option>
-                                ))}
-                                <option value="__custom__">{t.configBrowserCustomOption}</option>
-                              </select>
-                            ) : browser.detected_apps.length === 1 &&
-                              browserPathDraft.trim() !== browser.detected_apps[0]!.app_path &&
-                              browserPathDraft.trim() !== browser.detected_apps[0]!.executable_path ? (
-                              <button
-                                type="button"
-                                class="btn config-browser-chip"
-                                title={browser.detected_apps[0]!.app_path}
-                                disabled={saving || stage !== "edit"}
-                                onClick={() => void saveBrowserPath(browser.detected_apps[0]!.app_path)}
-                              >
-                                {t.configBrowserUseDetected(browser.detected_apps[0]!.name)}
-                              </button>
-                            ) : null}
-                            <div class="config-browser-input-row">
-                              <label class="sr-only" for={browserPathId}>
-                                {t.configBrowserPathLabel}
-                              </label>
-                              <input
-                                id={browserPathId}
-                                type="text"
-                                class="config-browser-input"
-                                value={browserPathDraft}
-                                placeholder={browser.platform === "macos" ? t.configBrowserPathPlaceholderMac : t.configBrowserPathPlaceholder}
-                                disabled={saving || stage !== "edit" || configuredBrowser === "invalid"}
-                                onInput={(event) => {
-                                  setBrowserPathDraft(event.currentTarget.value);
-                                  setFailure(null);
-                                }}
-                                onKeyDown={(event) => {
-                                  if (event.key === "Enter") {
-                                    event.preventDefault();
-                                    void saveBrowserPath(browserPathDraft);
-                                  }
-                                }}
-                              />
-                              <button
-                                type="button"
-                                class="btn btn-primary config-browser-apply"
-                                disabled={
-                                  saving ||
-                                  stage !== "edit" ||
-                                  configuredBrowser === "invalid" ||
-                                  !browserPathDraft.trim() ||
-                                  browserPathDraft.trim() === configuredBrowser
-                                }
-                                onClick={() => void saveBrowserPath(browserPathDraft)}
-                              >
-                                {t.configBrowserPathApply}
-                              </button>
-                            </div>
-                          </div>
                         </div>
-                      )}
-                      {browser.problem && (
-                        <p class="config-browser-problem" role="alert">
-                          <Icon name="WarningCircle" size={14} />
-                          <span>
-                            {t.configBrowserProblem} {browser.problem}
-                          </span>
-                        </p>
-                      )}
-                      {(() => {
-                        const macTarget = (browserPathDraft.trim() || (typeof configuredBrowser === "string" ? configuredBrowser : "")).trim();
-                        const targetsMacApp =
-                          browser.platform === "macos" &&
-                          (browser.is_app_bundle ||
-                            (browserMode === "local" && (looksLikeMacAppBundle(browserPathDraft) || looksLikeMacAppBundle(typeof configuredBrowser === "string" ? configuredBrowser : null))));
-                        if (!targetsMacApp) return null;
-                        const macStatus = browser.app_management_status;
-                        if (macStatus === "granted" && !browser.problem) return null;
-                        const knownDenied = macStatus === "denied";
-                        const acked = !knownDenied && !browser.problem && Boolean(macTarget) && macAuthAck === macTarget;
-                        if (acked) return null;
-                        return (
-                          <div class={browser.problem ? "config-browser-auth is-warn" : "config-browser-auth"}>
-                            <div class="config-browser-auth-copy">
-                              <p class="config-browser-auth-title">
-                                <Icon name={browser.problem ? "Warning" : "Info"} size={14} />
-                                {knownDenied ? t.configBrowserMacAuthDeniedTitle : t.configBrowserMacAuthTitle}
-                              </p>
-                              <p class="config-browser-auth-desc">
-                                {knownDenied ? t.configBrowserMacAuthDeniedDesc(browser.app_management_host) : t.configBrowserMacAuthDesc}
-                              </p>
-                            </div>
-                            <div class="config-browser-auth-actions">
-                              {knownDenied ? (
-                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckMacAuth()}>
-                                  {t.configBrowserAttachRefresh}
-                                </button>
-                              ) : (
-                                !browser.problem &&
-                                macTarget && (
-                                  <button type="button" class="btn btn-sm" onClick={() => ackMacAuth(macTarget)}>
-                                    {t.configBrowserMacAuthAck}
-                                  </button>
-                                )
-                              )}
-                              {browser.can_open_app_management && (
-                                <button
-                                  type="button"
-                                  class="btn btn-sm"
-                                  disabled={openingAuth}
-                                  onClick={() => void handleOpenAppManagement()}
-                                >
-                                  {t.configBrowserMacAuthBtn}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })()}
-                    </div>
-                  )}
+                      );
+                    })()}
                   </div>
-                  {browser && (
-                    <>
-                      <div class="setting config-browser">
-                        <div class="config-browser-attach-head">
-                          <div class="setting-copy">
-                            <h3>{t.configBrowserAttachTitle}</h3>
-                            <p>{t.configBrowserAttachDesc}</p>
-                          </div>
-                          {!doc.read_only && (
-                            <div class="choice" role="radiogroup" aria-label={t.configBrowserAttachTitle}>
-                              {(
-                                [
-                                  ["off", t.configBrowserAttachOff],
-                                  ["fallback", t.configBrowserAttachFallback],
-                                  ["always", t.configBrowserAttachAlways],
-                                ] as const
-                              ).map(([mode, label]) => (
-                                <button
-                                  key={mode}
-                                  type="button"
-                                  role="radio"
-                                  aria-checked={configuredAttach === mode}
-                                  class={configuredAttach === mode ? "is-on" : undefined}
-                                  disabled={saving || stage !== "edit" || configuredAttach === "invalid"}
-                                  onClick={() => void saveBrowserAttach(mode)}
-                                >
-                                  {label}
-                                </button>
-                              ))}
-                            </div>
+                )}
+              </div>
+              {browser && (
+                <div class="setting config-browser">
+                  <div class="config-browser-attach-head">
+                    <div class="setting-copy">
+                      <h3 id="config-browser-attach-label">{t.configBrowserAttachTitle}</h3>
+                      <p>{t.configBrowserAttachDesc}</p>
+                    </div>
+                    {!doc.read_only && (
+                      <Choice
+                        labelledBy="config-browser-attach-label"
+                        value={configuredAttach === "invalid" ? null : configuredAttach}
+                        disabled={saving || stage !== "edit" || configuredAttach === "invalid"}
+                        options={[
+                          { value: "off", label: t.configBrowserAttachOff },
+                          { value: "fallback", label: t.configBrowserAttachFallback },
+                          { value: "always", label: t.configBrowserAttachAlways },
+                        ]}
+                        onChange={(mode) => void saveBrowserAttach(mode)}
+                      />
+                    )}
+                  </div>
+                  {(configuredAttach === "fallback" || configuredAttach === "always") && (
+                    browser.live_browsers && browser.live_browsers.length > 0 ? (
+                      <div class="config-browser-attach-status">
+                        <div class="config-browser-status is-ready">
+                          <Icon name="Check" size={15} />
+                          <span>
+                            {t.configBrowserAttachDetected(
+                              browser.live_browsers.map((b) => `${b.name} (:${b.port})`).join(", "),
+                            )}
+                          </span>
+                        </div>
+                        <div class="config-browser-attach-actions">
+                          <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                            {t.configBrowserAttachRefresh}
+                          </button>
+                        </div>
+                      </div>
+                    ) : browser.attach_permission_blocked && browser.attach_permission_blocked.length > 0 ? (
+                      <div class="config-browser-auth is-warn">
+                        <div class="config-browser-auth-copy">
+                          <p class="config-browser-auth-title">
+                            <Icon name="Warning" size={14} />
+                            {browser.platform === "macos"
+                              ? browser.attach_port_open
+                                ? t.configBrowserAttachPermPortTitle
+                                : t.configBrowserAttachPermTitle
+                              : browser.attach_port_open
+                                ? t.configBrowserAttachPermFsPortTitle
+                                : t.configBrowserAttachPermFsTitle}
+                          </p>
+                          <p class="config-browser-auth-desc">
+                            {browser.platform === "macos"
+                              ? browser.attach_port_open
+                                ? t.configBrowserAttachPermPortDesc(
+                                    browser.attach_permission_blocked.join(" / "),
+                                    browser.app_management_host,
+                                  )
+                                : t.configBrowserAttachPermDesc(
+                                    browser.attach_permission_blocked.join(" / "),
+                                    browser.app_management_host,
+                                  )
+                              : t.configBrowserAttachPermFsDesc(browser.attach_permission_blocked.join(" / "))}
+                          </p>
+                        </div>
+                        <div class="config-browser-auth-actions">
+                          <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
+                            {t.configBrowserAttachCopyUrl}
+                          </button>
+                          <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                            {t.configBrowserAttachRefresh}
+                          </button>
+                          {browser.platform === "macos" && browser.can_open_full_disk_access && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              disabled={openingDiskAuth}
+                              onClick={() => void handleOpenFullDiskAccess()}
+                            >
+                              {t.configBrowserAttachPermBtn}
+                            </button>
                           )}
                         </div>
-                        {(configuredAttach === "fallback" || configuredAttach === "always") && (
-                          browser.live_browsers && browser.live_browsers.length > 0 ? (
-                            <div class="config-browser-attach-status">
-                              <div class="config-browser-status is-ready">
-                                <Icon name="Check" size={15} />
-                                <span>
-                                  {t.configBrowserAttachDetected(
-                                    browser.live_browsers.map((b) => `${b.name} (:${b.port})`).join(", "),
-                                  )}
-                                </span>
-                              </div>
-                              <div class="config-browser-attach-actions">
-                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
-                                  {t.configBrowserAttachRefresh}
-                                </button>
-                              </div>
-                            </div>
-                          ) : browser.attach_permission_blocked && browser.attach_permission_blocked.length > 0 ? (
-                            <div class="config-browser-auth is-warn">
-                              <div class="config-browser-auth-copy">
-                                <p class="config-browser-auth-title">
-                                  <Icon name="Warning" size={14} />
-                                  {browser.platform === "macos"
-                                    ? browser.attach_port_open
-                                      ? t.configBrowserAttachPermPortTitle
-                                      : t.configBrowserAttachPermTitle
-                                    : browser.attach_port_open
-                                      ? t.configBrowserAttachPermFsPortTitle
-                                      : t.configBrowserAttachPermFsTitle}
-                                </p>
-                                <p class="config-browser-auth-desc">
-                                  {browser.platform === "macos"
-                                    ? browser.attach_port_open
-                                      ? t.configBrowserAttachPermPortDesc(
-                                          browser.attach_permission_blocked.join(" / "),
-                                          browser.app_management_host,
-                                        )
-                                      : t.configBrowserAttachPermDesc(
-                                          browser.attach_permission_blocked.join(" / "),
-                                          browser.app_management_host,
-                                        )
-                                    : t.configBrowserAttachPermFsDesc(browser.attach_permission_blocked.join(" / "))}
-                                </p>
-                              </div>
-                              <div class="config-browser-auth-actions">
-                                <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
-                                  {t.configBrowserAttachCopyUrl}
-                                </button>
-                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
-                                  {t.configBrowserAttachRefresh}
-                                </button>
-                                {browser.platform === "macos" && browser.can_open_full_disk_access && (
-                                  <button
-                                    type="button"
-                                    class="btn btn-sm"
-                                    disabled={openingDiskAuth}
-                                    onClick={() => void handleOpenFullDiskAccess()}
-                                  >
-                                    {t.configBrowserAttachPermBtn}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          ) : (
-                            <div class="config-browser-attach-status">
-                              <div class="config-browser-status">
-                                <Icon name="Info" size={15} />
-                                <span>{t.configBrowserAttachNotFound}</span>
-                              </div>
-                              <div class="config-browser-attach-actions">
-                                <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
-                                  {t.configBrowserAttachCopyUrl}
-                                </button>
-                                <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
-                                  {t.configBrowserAttachRefresh}
-                                </button>
-                              </div>
-                            </div>
-                          )
-                        )}
                       </div>
-                    </>
+                    ) : (
+                      <div class="config-browser-attach-status">
+                        <div class="config-browser-status">
+                          <Icon name="Info" size={15} />
+                          <span>{t.configBrowserAttachNotFound}</span>
+                        </div>
+                        <div class="config-browser-attach-actions">
+                          <button type="button" class="btn btn-sm" onClick={() => void copyInspectUrl()}>
+                            {t.configBrowserAttachCopyUrl}
+                          </button>
+                          <button type="button" class="btn btn-sm" disabled={saving} onClick={() => void recheckAttach()}>
+                            {t.configBrowserAttachRefresh}
+                          </button>
+                        </div>
+                      </div>
+                    )
                   )}
-              </>
-            )}
-            {desktopRelay && (
-              <>
-                {onOpenWebPageModeChange && (
-                  <div class="setting">
-                    <div class="setting-copy">
-                      <h3>{t.configOpenWebPageTitle}</h3>
-                      <p>{t.configOpenWebPageDesc}</p>
-                    </div>
-                    <div class="choice" role="radiogroup" aria-label={t.configOpenWebPageTitle}>
-                      {(
-                        [
-                          ["in_app", t.configOpenWebPageInApp],
-                          ["system", t.configOpenWebPageSystem],
-                        ] as const
-                      ).map(([mode, label]) => (
-                        <button
-                          key={mode}
-                          type="button"
-                          role="radio"
-                          aria-checked={openWebPageMode === mode}
-                          class={openWebPageMode === mode ? "is-on" : undefined}
-                          onClick={() => onOpenWebPageModeChange(mode)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
+                </div>
+              )}
+            </div>
+            {renderFailure("browser")}
+          </section>
+        )}
+        {desktopRelay && (
+          <section class="config-section config-builtin-browser-section" aria-labelledby="config-builtin-browser-title">
+            <h2 id="config-builtin-browser-title" class="group-title">
+              {t.configBuiltinBrowserTitle}
+            </h2>
+            <div class="config-card">
+              {onOpenWebPageModeChange && (
+                <div class="setting">
+                  <div class="setting-copy">
+                    <h3 id="config-open-webpage-label">{t.configOpenWebPageTitle}</h3>
+                    <p>{t.configOpenWebPageDesc(mac)}</p>
                   </div>
-                )}
-                {onRelayAutoFallbackChange && (
-                  <div class="setting">
-                    <div class="setting-copy">
-                      <h3 id="config-relay-autofallback-label">{t.configRelayAutoFallbackTitle}</h3>
-                      <p>{t.configRelayAutoFallbackDesc}</p>
-                    </div>
-                    <div class="choice" role="radiogroup" aria-labelledby="config-relay-autofallback-label">
-                      {(
-                        [
-                          [true, t.configRelayAutoFallbackOn],
-                          [false, t.configRelayAutoFallbackOff],
-                        ] as const
-                      ).map(([enabled, label]) => (
-                        <button
-                          key={String(enabled)}
-                          type="button"
-                          role="radio"
-                          aria-checked={relayAutoFallback === enabled}
-                          class={relayAutoFallback === enabled ? "is-on" : undefined}
-                          onClick={() => relayAutoFallback !== enabled && onRelayAutoFallbackChange(enabled)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
+                  <Choice
+                    labelledBy="config-open-webpage-label"
+                    value={openWebPageMode}
+                    options={[
+                      { value: "in_app", label: t.configOpenWebPageInApp },
+                      { value: "system", label: t.configOpenWebPageSystem },
+                    ]}
+                    onChange={onOpenWebPageModeChange}
+                  />
+                </div>
+              )}
+              {onRelayAutoFallbackChange && (
+                <div class="setting">
+                  <div class="setting-copy">
+                    <h3 id="config-relay-autofallback-label">{t.configRelayAutoFallbackTitle}</h3>
+                    <p>{t.configRelayAutoFallbackDesc}</p>
                   </div>
-                )}
-                <div class="setting config-relay-session">
+                  <Switch
+                    checked={relayAutoFallback}
+                    ariaLabelledBy="config-relay-autofallback-label"
+                    onChange={(enabled) => relayAutoFallback !== enabled && onRelayAutoFallbackChange(enabled)}
+                  />
+                </div>
+              )}
+              <div class="setting config-relay-session">
                 <div class="config-browser-attach-head">
                   <div class="setting-copy">
                     <h3>{t.configRelaySessionTitle}</h3>
@@ -1913,76 +1879,95 @@ export function ConfigSettings({
                       </div>
                     );
                   })()}
-                </div>
-              </>
-            )}
-            <div class="setting">
-              <div class="setting-copy">
-                <h3>{t.configBookmarkletTitle}</h3>
-                <p>{t.configBookmarkletDesc}</p>
-              </div>
-              <div class="config-browser-attach-actions">
-                <a
-                  class="btn btn-sm config-bookmarklet-link"
-                  href={bookmarkletHref}
-                  draggable={!clipBookmarkletPending}
-                  aria-disabled={clipBookmarkletPending || undefined}
-                  title={t.configBookmarkletDragHint}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    if (clipKeyState === "error") loadClipKey();
-                    else if (!clipBookmarkletPending) hintBookmarkletDrag();
-                  }}
-                >
-                  <Logo size={14} />
-                  <span>{t.configBookmarkletLink}</span>
-                </a>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={clipKeyState === "loading"}
-                  onClick={exportBookmarkletHtml}
-                  title={t.configBookmarkletExportHint}
-                >
-                  <Icon name="DownloadSimple" size={14} />
-                  {t.configBookmarkletExport}
-                </button>
-                <button type="button" class="btn btn-sm" disabled={clipKeyState === "loading"} onClick={() => void copyBookmarklet()}>
-                  {t.configBookmarkletCopy}
-                </button>
               </div>
             </div>
-          </div>
-          {renderFailure("browser")}
-        </section>
+          </section>
+        )}
+        {clipInbox && (
+          <section class="config-section config-clipper-section" aria-labelledby="config-web-clipper-title">
+            <h2 id="config-web-clipper-title" class="group-title">
+              {t.configWebClipperTitle}
+            </h2>
+            <div class="config-card">
+              <div class="setting">
+                <div class="setting-copy">
+                  <h3>{t.configBookmarkletTitle}</h3>
+                  <p>{t.configBookmarkletDesc}</p>
+                </div>
+                <div class="config-browser-attach-actions">
+                  <a
+                    class="btn btn-sm config-bookmarklet-link"
+                    href={bookmarkletHref}
+                    draggable={!clipBookmarkletPending}
+                    aria-disabled={clipBookmarkletPending || undefined}
+                    title={t.configBookmarkletDragHint}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      if (clipKeyState === "error") loadClipKey();
+                      else if (!clipBookmarkletPending) hintBookmarkletDrag();
+                    }}
+                  >
+                    <Logo size={14} />
+                    <span>{t.configBookmarkletLink}</span>
+                  </a>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={clipKeyState === "loading"}
+                    onClick={exportBookmarkletHtml}
+                    title={t.configBookmarkletExportHint}
+                  >
+                    <Icon name="DownloadSimple" size={14} />
+                    {t.configBookmarkletExport}
+                  </button>
+                  <button type="button" class="btn btn-sm" disabled={clipKeyState === "loading"} onClick={() => void copyBookmarklet()}>
+                    {t.configBookmarkletCopy}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
         <section class="config-section config-file-section" aria-labelledby="config-file-title">
           <h2 id="config-file-title" class="group-title">
             {t.configFileTitle}
           </h2>
           <div class={fileOpen ? "config-file-card is-open" : "config-file-card"}>
-            <button
-              type="button"
-              class="config-file-toggle"
-              aria-expanded={fileOpen}
-              aria-controls={fileOpen ? fileBodyId : undefined}
-              onClick={() => setFileToggled(!fileOpen)}
-            >
-              <span class="config-file-icon" aria-hidden="true">
-                <Icon name="FileCode" size={16} />
-              </span>
-              <span class="config-file-meta">
-                <span class="config-file-path">
-                  <code title={doc.path ?? undefined}>{doc.path ? shortenPath(doc.path) : "config.json"}</code>
-                  {!doc.exists && <span class="config-new"> · {t.configAbsent}</span>}
-                  {changed && !fileOpen && <span class="config-file-dirty"> · {t.configUnsavedHint}</span>}
+            <div class="config-file-head">
+              <button
+                type="button"
+                class="config-file-toggle"
+                aria-expanded={fileOpen}
+                aria-controls={fileOpen ? fileBodyId : undefined}
+                onClick={() => setFileToggled(!fileOpen)}
+              >
+                <span class="config-file-icon" aria-hidden="true">
+                  <Icon name="FileCode" size={16} />
                 </span>
-                <span class="config-file-desc">{doc.read_only ? t.configFileReadOnlyDesc : t.configFileDesc}</span>
-              </span>
-              <span class="config-file-action">
-                <span>{fileOpen ? t.configFileCollapse : t.configFileExpand}</span>
-                <Icon name="CaretDown" size={14} />
-              </span>
-            </button>
+                <span class="config-file-meta">
+                  <span class="config-file-path">
+                    <code>config.json</code>
+                    {!doc.exists && <span class="config-new"> · {t.configAbsent}</span>}
+                    {changed && !fileOpen && <span class="config-file-dirty"> · {t.configUnsavedHint}</span>}
+                  </span>
+                  <span class="config-file-desc">{doc.read_only ? t.configFileReadOnlyDesc : t.configFileDesc}</span>
+                </span>
+                <span class="config-file-action">
+                  <span>{fileOpen ? t.configFileCollapse : t.configFileExpand}</span>
+                  <Icon name="CaretDown" size={14} />
+                </span>
+              </button>
+              {doc.path && (
+                <button
+                  type="button"
+                  class="btn btn-sm config-copy-path"
+                  onClick={() => void copyConfigPath()}
+                >
+                  <Icon name={copiedPath ? "Check" : "Copy"} size={13} />
+                  <span>{copiedPath ? t.copied : t.configCopyPath}</span>
+                </button>
+              )}
+            </div>
             {fileOpen && (
               <div id={fileBodyId} class="config-file-body">
                 {fileContent}
@@ -1990,42 +1975,6 @@ export function ConfigSettings({
             )}
           </div>
         </section>
-        {showGeneral && (
-          <section class="config-section config-reset-section" aria-labelledby="config-reset-title">
-            <div class="config-card">
-              <div class="setting">
-                <div class="setting-copy">
-                  <h2 id="config-reset-title">{t.configResetTitle}</h2>
-                  <p>{t.configResetDesc}</p>
-                </div>
-                <button
-                  ref={resetButtonRef}
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={saving || stage !== "edit" || !canResetDefaults}
-                  aria-haspopup="dialog"
-                  aria-expanded={resetConfirmOpen}
-                  onClick={() => setResetConfirmOpen((open) => !open)}
-                >
-                  <Icon name="ArrowCounterClockwise" size={14} />
-                  {t.configResetBtn}
-                </button>
-              </div>
-              <ConfirmPopover
-                triggerLabel={t.configResetBtn}
-                title={t.configResetConfirmTitle}
-                description={t.configResetConfirmDesc}
-                confirmLabel={t.configResetBtn}
-                cancelLabel={t.cancel}
-                busyLabel={t.configResetBusy}
-                anchor={() => resetButtonRef.current}
-                open={resetConfirmOpen}
-                onClose={() => setResetConfirmOpen(false)}
-                onConfirm={handleResetDefaults}
-              />
-            </div>
-          </section>
-        )}
       </div>
     </section>
   );

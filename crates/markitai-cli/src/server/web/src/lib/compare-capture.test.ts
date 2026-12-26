@@ -217,9 +217,13 @@ test("captureErrorText and urlUnsupportedFormat localize URL capture failures ac
     unsupported: true,
   });
 
-  // Unknown render_failed detail preserves raw detail instead of PDF page-draw wording; empty detail returns null.
+  // Unknown raw-English render_failed detail never leaks English into zh; empty detail returns null.
   const errGeneric = { status: 422, body: { reason: "render_failed", detail: "unexpected custom upstream fault" } };
   assert.deepEqual(captureErrorText("zh", errGeneric, describe("zh")), {
+    text: "无法抓取此网页。",
+    unsupported: false,
+  });
+  assert.deepEqual(captureErrorText("en", errGeneric, describe("en")), {
     text: "unexpected custom upstream fault",
     unsupported: false,
   });

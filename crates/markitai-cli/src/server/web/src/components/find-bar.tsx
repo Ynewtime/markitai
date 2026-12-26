@@ -4,7 +4,8 @@
 import type { RefObject } from "preact";
 import { useEffect, useId, useRef } from "preact/hooks";
 import type { Dict } from "../i18n/index.ts";
-import { isTopLayer, pushLayer } from "../ui/layer-stack.ts";
+import { isImeKey } from "../lib/keys.ts";
+import { pushLayer } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
 
 export function FindBar({
@@ -47,18 +48,8 @@ export function FindBar({
       getHost: () => barRef.current,
       dismiss: () => closeRef.current(),
     });
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.key !== "Escape" || !isTopLayer(layerId)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      event.stopImmediatePropagation();
-      closeRef.current();
-    };
-    document.addEventListener("keydown", onEscape, true);
     return () => {
       pop();
-      document.removeEventListener("keydown", onEscape, true);
     };
   }, [layerId]);
 
@@ -86,15 +77,11 @@ export function FindBar({
         autoComplete="off"
         onInput={(event) => onQuery(event.currentTarget.value)}
         onKeyDown={(event) => {
-          if (event.isComposing || event.keyCode === 229) return;
+          if (isImeKey(event)) return;
           if (event.key === "Enter") {
             event.preventDefault();
             if (event.shiftKey) onPrev();
             else onNext();
-          } else if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            closeRef.current();
           }
         }}
       />

@@ -6,7 +6,7 @@
 // connection) and is marked as added below; selecting it opens that row.
 import { useState } from "preact/hooks";
 import type { ProviderCard } from "../api/types.ts";
-import { NARROW, useMedia } from "../hooks/use-media.ts";
+import { COMPACT, useMedia } from "../hooks/use-media.ts";
 import type { Dict } from "../i18n/index.ts";
 import { mergeKimi } from "../lib/kimi.ts";
 import { arrangeProviders, atOwnEndpoint, iconKey, providerLabel, savedAuth, type ProviderFilter } from "../lib/provider-catalog.ts";
@@ -41,7 +41,7 @@ export function ProviderPicker({
   const shown = view.filters.includes(filter) ? filter : "all";
   // A row of chips picks a type in one click; a phone, too narrow for the
   // row, keeps the menu button when there are more than three types.
-  const narrow = useMedia(NARROW);
+  const narrow = useMedia(COMPACT);
   const menu = narrow && view.filters.length > SEGMENTS_MAX;
   const searching = query.trim() !== "";
   const found = view.saved.length + view.common.length + view.all.length;

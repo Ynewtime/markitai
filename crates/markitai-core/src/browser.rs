@@ -494,11 +494,24 @@ fn macos_app_management_host() -> Option<String> {
 /// Inspect active browser resolution, managed headless-shell status, and
 /// macOS `.app` bundle opt-in candidates without launching any browser.
 pub(crate) fn status(cfg: &Value) -> BrowserStatus {
+    status_with(cfg, attach::inspect_live_browsers)
+}
+
+fn status_with(
+    cfg: &Value,
+    inspect_live: impl FnOnce() -> attach::LiveBrowserInventory,
+) -> BrowserStatus {
     let managed_path = crate::browser_install::installed();
     let managed_installed = managed_path.is_some();
     let can_install_managed = crate::browser_install::supported_platform();
     let detected_apps = detected_macos_app_browsers();
-    let attach_inventory = attach::inspect_live_browsers();
+    let attach_mode_enum = attach::attach_mode(cfg);
+    let attach_mode = attach_mode_enum.as_str();
+    let attach_inventory = if attach_mode_enum == attach::AttachMode::Off {
+        attach::LiveBrowserInventory::default()
+    } else {
+        inspect_live()
+    };
     let live_browsers: Vec<DetectedLiveBrowser> = attach_inventory
         .live_browsers
         .into_iter()
@@ -510,7 +523,6 @@ pub(crate) fn status(cfg: &Value) -> BrowserStatus {
         .collect();
     let attach_permission_blocked = attach_inventory.permission_blocked;
     let attach_port_open = attach_inventory.debugging_port_open;
-    let attach_mode = attach::attach_mode(cfg).as_str();
     let app_management_status = macos_app_management_status();
     let app_management_host = macos_app_management_host();
 
@@ -1560,5 +1572,56 @@ mod tests {
             assert!(!error.contains("private-value"));
         }
         assert!(final_http_url("https://example.test/page?token=private-value").is_ok());
+    }
+
+    #[test]
+    fn status_skips_live_browser_inspection_when_attach_mode_is_off() {
+        use std::cell::Cell;
+
+        let sample_inventory = || attach::LiveBrowserInventory {
+            live_browsers: vec![attach::LiveBrowserEndpoint {
+                name: "Google Chrome".into(),
+                port: 9222,
+                ws_path: "/devtools/browser/test".into(),
+                user_data_dir: PathBuf::from("/tmp/chrome-test"),
+            }],
+            permission_blocked: vec!["Brave Browser".into()],
+            debugging_port_open: true,
+        };
+
+        for off_cfg in [
+            json!({}),
+            json!({"fetch": {"playwright": {"attach": "off"}}}),
+        ] {
+            let called = Cell::new(false);
+            let st = status_with(&off_cfg, || {
+                called.set(true);
+                sample_inventory()
+            });
+            assert!(
+                !called.get(),
+                "attach=off must never inspect live browsers or sockets"
+            );
+            assert_eq!(st.attach_mode, "off");
+            assert!(st.live_browsers.is_empty());
+            assert!(st.attach_permission_blocked.is_empty());
+            assert!(!st.attach_port_open);
+        }
+
+        for mode in ["fallback", "always"] {
+            let called = Cell::new(false);
+            let cfg = json!({"fetch": {"playwright": {"attach": mode}}});
+            let st = status_with(&cfg, || {
+                called.set(true);
+                sample_inventory()
+            });
+            assert!(called.get(), "attach={mode} must inspect live browsers");
+            assert_eq!(st.attach_mode, mode);
+            assert_eq!(st.live_browsers.len(), 1);
+            assert_eq!(st.live_browsers[0].name, "Google Chrome");
+            assert_eq!(st.live_browsers[0].port, 9222);
+            assert_eq!(st.attach_permission_blocked, ["Brave Browser"]);
+            assert!(st.attach_port_open);
+        }
     }
 }

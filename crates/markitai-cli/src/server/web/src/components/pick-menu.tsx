@@ -16,7 +16,16 @@ function useMenu() {
   const items = () => [...(root.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)') ?? [])];
   useEffect(() => {
     if (!open) return;
-    const pop = pushLayer({ id: `pick-menu-${layerId}`, kind: "menu", modal: false, getHost: () => root.current, dismiss: () => setOpen(false) });
+    const pop = pushLayer({
+      id: `pick-menu-${layerId}`,
+      kind: "menu",
+      modal: false,
+      getHost: () => root.current,
+      dismiss: () => {
+        setOpen(false);
+        trigger.current?.focus();
+      },
+    });
     requestAnimationFrame(() => (items().find((item) => item.getAttribute("aria-checked") === "true") ?? items()[0])?.focus());
     const away = (event: PointerEvent) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);

@@ -1,11 +1,12 @@
-// An anchored confirmation for a destructive action. The card lives on <body>
-// so no scrolling container clips it, flips above its trigger when the space
-// below is short, and clamps height so actions remain reachable. Escape or a
-// click elsewhere cancels (blocked while an irreversible delete is in flight);
-// focus returns to the element that opened the card.
+// An anchored confirmation for a destructive action. The card portals into the
+// topmost modal host (or <body>), flips above its trigger when the space below
+// is short, and clamps height so actions remain reachable. Escape (handled by
+// LayerStack) or a click elsewhere cancels unless an irreversible action is in
+// flight; focus returns to the opener. Controlled mode returns `null` when
+// closed so it never inserts a phantom flex child that shifts sibling gaps (P8).
 import { createPortal } from "preact/compat";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { pushLayer, topModalHost } from "../ui/layer-stack.ts";
+import { isTopLayer, pushLayer, topModalHost } from "../ui/layer-stack.ts";
 import { Icon } from "./icons.tsx";
 
 let cards = 0;
@@ -129,14 +130,8 @@ export function ConfirmPopover({
       closeRef.current(false);
     };
     const keys = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!busyRef.current) closeRef.current();
-        return;
-      }
-      // Tab stays inside the card while it is up, keeping focus on the card if busy disables both buttons.
-      if (event.key === "Tab" && card.current) {
+      // Tab stays inside the card while it is topmost, keeping focus on the card if busy disables both buttons.
+      if (event.key === "Tab" && isTopLayer(id) && card.current) {
         const buttons = [...card.current.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
         const first = buttons[0];
         const last = buttons[buttons.length - 1];
@@ -176,58 +171,62 @@ export function ConfirmPopover({
     else cancel.current?.focus();
   };
 
+  const portal = open
+    ? createPortal(
+        <div
+          ref={card}
+          id={id}
+          tabIndex={-1}
+          class="confirm-card"
+          role="alertdialog"
+          aria-modal="false"
+          aria-labelledby={`${id}-title`}
+          aria-describedby={`${id}-text`}
+          aria-busy={busy || undefined}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div class="confirm-head">
+            <span class="confirm-icon" aria-hidden="true">
+              <Icon name="WarningFill" size={16} />
+            </span>
+            <strong id={`${id}-title`}>{title}</strong>
+          </div>
+          <p id={`${id}-text`} class="confirm-desc">
+            {description}
+          </p>
+          <div class="confirm-actions">
+            <button ref={cancel} type="button" class="btn" disabled={busy} onClick={() => close()}>
+              {cancelLabel}
+            </button>
+            <button type="button" class="btn btn-danger" disabled={busy} onClick={() => void confirm()}>
+              {busy ? busyLabel : confirmLabel}
+            </button>
+          </div>
+        </div>,
+        topModalHost() ?? document.body,
+      )
+    : null;
+
+  // Controlled popovers mount no wrapper element so flex/grid parents never get a phantom gap.
+  if (controlled) return portal;
+
   return (
     <span ref={root} class="confirm" onClick={(event) => event.stopPropagation()}>
-      {!controlled && (
-        <button
-          ref={trigger}
-          type="button"
-          class={triggerText ? "text-btn" : "row-icon is-danger"}
-          aria-label={triggerLabel}
-          title={triggerText ? undefined : triggerLabel}
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          aria-controls={open ? id : undefined}
-          disabled={disabled || busy}
-          onClick={() => setOpen((value) => !value)}
-        >
-          {triggerText ?? <Icon name="Trash" size={14} />}
-        </button>
-      )}
-      {open &&
-        createPortal(
-          <div
-            ref={card}
-            id={id}
-            tabIndex={-1}
-            class="confirm-card"
-            role="alertdialog"
-            aria-modal="false"
-            aria-labelledby={`${id}-title`}
-            aria-describedby={`${id}-text`}
-            aria-busy={busy || undefined}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div class="confirm-head">
-              <span class="confirm-icon" aria-hidden="true">
-                <Icon name="WarningFill" size={16} />
-              </span>
-              <strong id={`${id}-title`}>{title}</strong>
-            </div>
-            <p id={`${id}-text`} class="confirm-desc">
-              {description}
-            </p>
-            <div class="confirm-actions">
-              <button ref={cancel} type="button" class="btn" disabled={busy} onClick={() => close()}>
-                {cancelLabel}
-              </button>
-              <button type="button" class="btn btn-danger" disabled={busy} onClick={() => void confirm()}>
-                {busy ? busyLabel : confirmLabel}
-              </button>
-            </div>
-          </div>,
-          topModalHost() ?? document.body,
-        )}
+      <button
+        ref={trigger}
+        type="button"
+        class={triggerText ? "text-btn" : "row-icon is-danger"}
+        aria-label={triggerLabel}
+        title={triggerText ? undefined : triggerLabel}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        disabled={disabled || busy}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {triggerText ?? <Icon name="Trash" size={14} />}
+      </button>
+      {portal}
     </span>
   );
 }

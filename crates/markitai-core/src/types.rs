@@ -62,11 +62,14 @@ impl Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// One fetch strategy step attempted for a URL, with its outcome (`"ok"` or
-/// `"failed"`) and a concise, sanitized single-line reason on failure/fallback.
+/// `"failed"`), optional structured machine-readable `code`, and a concise,
+/// sanitized single-line reason on failure/fallback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchAttempt {
     pub strategy: String,
     pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -76,6 +79,17 @@ impl FetchAttempt {
         Self {
             strategy: strategy.into(),
             outcome: "ok".into(),
+            code: None,
+            reason: None,
+        }
+    }
+
+    pub fn ok_with_code(strategy: impl Into<String>, code: impl Into<String>) -> Self {
+        let code = code.into();
+        Self {
+            strategy: strategy.into(),
+            outcome: "ok".into(),
+            code: (!code.trim().is_empty()).then_some(code),
             reason: None,
         }
     }
@@ -84,6 +98,21 @@ impl FetchAttempt {
         Self {
             strategy: strategy.into(),
             outcome: "failed".into(),
+            code: None,
+            reason: reason.filter(|r| !r.trim().is_empty()),
+        }
+    }
+
+    pub fn failed_with_code(
+        strategy: impl Into<String>,
+        code: impl Into<String>,
+        reason: Option<String>,
+    ) -> Self {
+        let code = code.into();
+        Self {
+            strategy: strategy.into(),
+            outcome: "failed".into(),
+            code: (!code.trim().is_empty()).then_some(code),
             reason: reason.filter(|r| !r.trim().is_empty()),
         }
     }

@@ -174,6 +174,8 @@ class WebDistTest(unittest.TestCase):
             ["bun", "run", "typecheck"],
             ["bun", "scripts/check-css-scale.mjs"],
             ["bun", "scripts/check-contrast.mjs"],
+            ["bun", "scripts/check-copy.mjs"],
+            ["bun", "scripts/check-test-style.mjs"],
         ]:
             result = bounded_run.run(command, cwd=WEB, encoding="utf-8", errors="replace", timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-4000:])

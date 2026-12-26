@@ -296,6 +296,29 @@
         }
       }
     },
+    "/api/jobs/{job_id}/items/{item_id}/attempts": {
+      "post": {
+        "tags": ["jobs"],
+        "operationId": "recordFetchAttempt",
+        "summary": "Record a failed built-in browser capture attempt on an errored URL item",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/ItemId" }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FetchAttemptReportRequest" } } }
+        },
+        "responses": {
+          "200": { "description": "Updated item", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Item" } } } },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
+          "413": { "$ref": "#/components/responses/Error" },
+          "422": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/api/jobs/{job_id}/items/{item_id}": {
       "delete": {
         "tags": ["jobs"],
@@ -1224,7 +1247,7 @@
           "reason": {
             "type": "string",
             "description": "Stable machine code of the specific cause. The list is the set the service writes; new codes may be added.",
-            "examples": ["ambiguous_legacy_model_name", "archive_too_large", "auth_rate_limited", "batch_pending", "browser_install_failed", "browser_install_in_progress", "client_not_trusted", "clip_key_invalid", "clip_not_found", "config_changed", "config_missing", "config_too_large", "discovery_timeout", "empty_job", "empty_url_list", "enhancement_failed", "file_not_found", "file_too_large", "form_field_too_large", "history_empty", "host_not_allowed", "internal_error", "invalid_allowed_host", "invalid_clip", "invalid_config", "invalid_convert_defaults", "invalid_delete_request", "invalid_json", "invalid_label", "invalid_max_bytes", "invalid_multipart", "invalid_options", "invalid_provider_request", "invalid_retry_body", "invalid_settings_request", "invalid_ticket_path", "invalid_weight", "invalid_output_name", "invalid_page_request", "invalid_url", "invalid_url_list", "invalid_urls", "item_busy", "item_not_found", "job_id_collision", "job_not_found", "job_not_running", "job_running", "json_required", "key_or_address_required", "llm_unavailable", "method_not_allowed", "model_limit", "no_output", "no_source", "not_retryable", "nothing_to_stop", "origin_not_allowed", "original_unavailable", "output_conflict", "output_identity_conflict", "page_not_found", "persistence_failed", "provider_busy", "provider_unavailable", "remote_url_forbidden", "remote_processing_forbidden", "remote_processing_confirmation_required", "remote_processing_disabled", "render_busy", "render_failed", "cloudflare_unavailable", "request_too_large", "result_too_large", "result_unavailable", "route_not_found", "server_address", "server_credentials", "settings_durability_unknown", "settings_entry_missing", "settings_forbidden", "settings_io_failed", "settings_read_only", "shutting_down", "stale_revision", "ticket_invalid", "token_disabled", "token_limit", "token_not_found", "token_persistence_failed", "token_required", "too_many_items", "too_many_tickets", "unknown_preset", "unsupported_format", "unsupported_platform", "unsupported_url_scheme", "upload_missing", "url_list_too_large", "user_token_required", "control_forbidden", "not_cancellable", "update_forbidden", "update_running", "update_unavailable", "updating", "version_changed"]
+            "examples": ["ambiguous_legacy_model_name", "archive_too_large", "auth_rate_limited", "batch_pending", "browser_install_failed", "browser_install_in_progress", "client_not_trusted", "clip_key_invalid", "clip_not_found", "config_changed", "config_missing", "config_too_large", "discovery_timeout", "empty_job", "empty_url_list", "enhancement_failed", "file_not_found", "file_too_large", "form_field_too_large", "history_empty", "host_not_allowed", "internal_error", "invalid_allowed_host", "invalid_attempt_body", "invalid_clip", "invalid_config", "invalid_convert_defaults", "invalid_delete_request", "invalid_json", "invalid_label", "invalid_max_bytes", "invalid_multipart", "invalid_options", "invalid_provider_request", "invalid_retry_body", "invalid_settings_request", "invalid_ticket_path", "invalid_weight", "invalid_output_name", "invalid_page_request", "invalid_url", "invalid_url_list", "invalid_urls", "item_busy", "item_not_found", "job_id_collision", "job_not_found", "job_not_running", "job_running", "json_required", "key_or_address_required", "llm_unavailable", "method_not_allowed", "model_limit", "no_output", "no_source", "not_retryable", "nothing_to_stop", "origin_not_allowed", "original_unavailable", "output_conflict", "output_identity_conflict", "page_not_found", "persistence_failed", "provider_busy", "provider_unavailable", "remote_url_forbidden", "remote_processing_forbidden", "remote_processing_confirmation_required", "remote_processing_disabled", "render_busy", "render_failed", "cloudflare_unavailable", "request_too_large", "result_too_large", "result_unavailable", "route_not_found", "server_address", "server_credentials", "settings_durability_unknown", "settings_entry_missing", "settings_forbidden", "settings_io_failed", "settings_read_only", "shutting_down", "stale_revision", "ticket_invalid", "token_disabled", "token_limit", "token_not_found", "token_persistence_failed", "token_required", "too_many_items", "too_many_tickets", "unknown_preset", "unsupported_format", "unsupported_platform", "unsupported_url_scheme", "upload_missing", "url_list_too_large", "user_token_required", "control_forbidden", "not_cancellable", "update_forbidden", "update_running", "update_unavailable", "updating", "version_changed"]
           }
         }
       },
@@ -1272,7 +1295,7 @@
           "preset_options": { "type": "object", "additionalProperties": { "type": "object", "properties": { "llm": { "type": "boolean" }, "ocr": { "type": "boolean" }, "alt": { "type": "boolean" }, "desc": { "type": "boolean" }, "screenshot": { "type": "boolean" } } } },
           "extras": { "type": "object", "properties": { "browser": { "type": "boolean" }, "svg": { "type": "boolean" } } },
           "limits": { "type": "object", "properties": { "max_job_items": { "type": "integer" }, "history_retention_days": { "type": ["integer", "null"], "description": "Days a finished job is kept; null when it is kept until deleted" } } },
-          "access": { "type": "object", "required": ["role"], "description": "Who is asking: `admin` (the server token, or a loopback client with --no-auth) or `user` (a user token, with its `label`; an anonymous --no-auth client is a `user` without one)", "properties": { "role": { "type": "string", "enum": ["admin", "user"] }, "label": { "type": "string" } } },
+          "access": { "type": "object", "required": ["role"], "description": "Who is asking: `admin` (the server token, or a loopback client with --no-auth) or `user` (a user token, with its `label`; an anonymous --no-auth client is a `user` without one)", "properties": { "role": { "type": "string", "enum": ["admin", "user"] }, "label": { "type": "string" }, "auth_required": { "type": "boolean", "description": "Whether this server requires an access token (false under --no-auth); absent from older backends" } } },
           "ocr_languages": { "type": "array", "items": { "type": "string" }, "description": "v1.20, with `features.ocr_lang`: the `ocr_lang` values a job may choose, the automatic default `en` first; the configured `ocr.lang` is appended when it is none of them" },
           "ocr_lang": { "type": "string", "description": "v1.20, with `features.ocr_lang`: the configured `ocr.lang`, what a job without `ocr_lang` reads with" },
           "update": { "type": "object", "description": "v1.24, only for the admin of a server that listens on loopback (v1.29: and is not supervised): the summary of `GET /api/update`; v1.28 adds the last-check fields", "required": ["current", "latest", "newer", "can_apply", "method", "state", "checked_at", "retry_at", "checking"], "properties": { "current": { "type": ["string", "null"] }, "latest": { "type": ["string", "null"] }, "newer": { "type": "boolean" }, "can_apply": { "type": "boolean" }, "method": { "type": "string" }, "state": { "type": "string" }, "checked_at": { "type": ["string", "null"], "format": "date-time", "description": "v1.28: the last successful check, RFC 3339" }, "retry_at": { "type": ["string", "null"], "format": "date-time", "description": "v1.28: when the release host allows the next ask after a 403 or 429; null otherwise" }, "checking": { "type": "boolean", "description": "v1.28: a manual or automatic check is in flight" } } },
@@ -1293,7 +1316,7 @@
       "Features": {
         "type": "object",
         "description": "What this service implements beyond the base job API, for a client shared with other backends",
-        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "job_rename", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings", "clip_inbox", "captured_html_retry"],
+        "required": ["cancel", "download_tickets", "url_lists", "history_items", "original", "original_capture", "result_excerpt", "job_labels", "job_rename", "item_assets", "item_archive", "token_regenerate", "user_tokens", "config_edit", "batch_delete", "user_models", "user_config", "pdf_outline", "convert_defaults", "document_json", "text_only", "ocr_lang", "ocr_all_pages", "page_markers", "browser_settings", "clip_inbox", "captured_html_retry", "fetch_attempt_report"],
         "properties": {
           "cancel": { "type": "boolean", "description": "POST /api/jobs/{job_id}/cancel" },
           "download_tickets": { "type": "boolean", "description": "POST /api/download-tickets" },
@@ -1321,7 +1344,8 @@
           "page_markers": { "type": "boolean", "description": "v1.20: `page_markers` in job options and convert defaults" },
           "browser_settings": { "type": "boolean", "description": "v1.32: GET /api/settings/browser, POST /api/settings/browser/install, POST /api/settings/browser/open-app-management, and optional POST /api/settings/browser/open-full-disk-access" },
           "clip_inbox": { "type": "boolean", "description": "v1.34: GET /api/clips/key, POST /api/clips, GET /api/clips/events and POST /api/clips/{clip_id}/claim (scoped bookmarklet clip inbox)" },
-          "captured_html_retry": { "type": "boolean", "description": "POST /api/jobs/{job_id}/items/{item_id}/retry accepts optional captured_html to retry a URL item in-place from browser-rendered HTML" }
+          "captured_html_retry": { "type": "boolean", "description": "POST /api/jobs/{job_id}/items/{item_id}/retry accepts optional captured_html to retry a URL item in-place from browser-rendered HTML" },
+          "fetch_attempt_report": { "type": "boolean", "description": "POST /api/jobs/{job_id}/items/{item_id}/attempts records a failed built-in browser attempt on an errored URL item" }
         }
       },
       "ClipPayload": {
@@ -1592,6 +1616,32 @@
           "captured_html": { "type": ["string", "null"], "description": "Optional browser-captured HTML (up to 50 MiB, URL items and operation='retry' only, requires trusted auth) to convert in-place when direct fetching was blocked." }
         }
       },
+      "FetchAttemptReportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["strategy", "outcome", "code"],
+        "properties": {
+          "strategy": { "type": "string", "enum": ["builtin_browser"] },
+          "outcome": { "type": "string", "enum": ["failed"] },
+          "code": {
+            "type": "string",
+            "enum": [
+              "verification_required",
+              "navigation_failed",
+              "timeout",
+              "cancelled",
+              "empty",
+              "too_large",
+              "probe_failed",
+              "extract_failed"
+            ]
+          },
+          "expected_finished_at": {
+            "type": ["string", "null"],
+            "description": "Optional item finished_at timestamp for optimistic concurrency check (409 stale_revision when mismatched)"
+          }
+        }
+      },
       "Pricing": {
         "type": "object",
         "required": ["priced_requests", "unpriced_requests", "cost_status"],
@@ -1657,11 +1707,12 @@
       "FetchAttempt": {
         "type": "object",
         "additionalProperties": false,
-        "description": "v1.35. One fetch strategy step attempted for a URL item, with its outcome and optional concise single-line failure/fallback reason",
+        "description": "v1.35. One fetch strategy step attempted for a URL item, with its outcome, optional structured code, and optional concise single-line failure/fallback reason",
         "required": ["strategy", "outcome"],
         "properties": {
           "strategy": { "type": "string", "description": "Strategy identifier (e.g. static, playwright, attach, vxtwitter, defuddle, jina, cloudflare, builtin_browser)" },
           "outcome": { "type": "string", "enum": ["ok", "failed"], "description": "Whether this strategy step succeeded or failed/fell back" },
+          "code": { "type": ["string", "null"], "pattern": "^[a-z0-9_]{1,64}$", "description": "Optional machine-readable attempt code (e.g. browser_unavailable, partial_text, timeout, verification_required, cancelled)" },
           "reason": { "type": ["string", "null"], "description": "Concise, sanitized single-line failure or fallback reason when outcome is failed; omitted when outcome is ok" }
         }
       },

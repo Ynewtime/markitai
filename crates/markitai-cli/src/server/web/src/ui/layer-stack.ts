@@ -1,7 +1,8 @@
-// Central document-level overlay stack (Stage 1 foundation for unified top-layer
-// arbitration and nested portal hosts). Tracks open modals, popovers, menus, and
-// sheets in push order so Escape, background shortcut suppression, and portal
-// mounting inside modals all consult one authoritative registry.
+// Central document-level overlay stack (P8): tracks open modals, popovers,
+// menus, and sheets in push order, and owns the single window-capture Escape
+// listener (ignoring IME composition via `isImeKey`) so nested overlays unwind
+// strictly one layer at a time without hardcoded DOM selector queries.
+import { isImeKey } from "../lib/keys.ts";
 
 export type LayerKind = "modal" | "popover" | "menu" | "sheet";
 
@@ -19,8 +20,33 @@ export interface LayerEntry {
 
 const stack: LayerEntry[] = [];
 const listeners = new Set<() => void>();
+let escapeBound = false;
+
+function onWindowEscape(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || isImeKey(event)) return;
+  const top = topRegisteredLayer();
+  if (!top) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+  if (!top.isBusy?.()) {
+    top.dismiss?.();
+  }
+}
+
+function syncEscapeListener(): void {
+  if (typeof window === "undefined") return;
+  if (stack.length > 0 && !escapeBound) {
+    window.addEventListener("keydown", onWindowEscape, true);
+    escapeBound = true;
+  } else if (stack.length === 0 && escapeBound) {
+    window.removeEventListener("keydown", onWindowEscape, true);
+    escapeBound = false;
+  }
+}
 
 function notify(): void {
+  syncEscapeListener();
   for (const listener of listeners) listener();
 }
 
