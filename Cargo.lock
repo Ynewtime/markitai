@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "markitai-cli"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "axum",
  "caseless",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "markitai-core"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "anydoc",
  "base64",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "markitai-ffi"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "markitai-core",
  "serde_json",
@@ -2170,7 +2170,7 @@ dependencies = [
 
 [[package]]
 name = "markitai-node"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "markitai-core",
  "napi",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "markitai-python"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "markitai-cli",
  "markitai-core",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "markitai-vision"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "image",
  "libc",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "markitai-vision-reader"
-version = "2.12.0"
+version = "2.13.0"
 dependencies = [
  "markitai-vision",
 ]

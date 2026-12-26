@@ -8,6 +8,27 @@
 1.x 版本是 Python 实现，见
 [1.2.0 更新日志](https://github.com/Ynewtime/markitai/blob/v1.2.0/CHANGELOG.zh.md)。
 
+## [2.13.0] - 2026-12-26
+
+全链路 URL 抓取策略链与逐步失败诊断、工作台信息架构与系统设置重构（含统一失败归因与自动化防回归门禁）、macOS 桌面端内置浏览器回退编排与原生内联状态横幅及完整 Chrome Cookie 站点列举、轻量 `markitai-vision` 工作区拆分，以及 CI 与测试确定性升级。
+
+### 新增
+
+- **URL 抓取策略链、结构化状态码与尝试上报接口**：在全链路追踪有序策略链 `fetch_chain` 与逐步结果 `fetch_attempts`（`{ strategy, outcome, code?, reason? }`，覆盖 `static`、`playwright`、`attach`、`vxtwitter`、`defuddle`、`jina`、`cloudflare`、`builtin_browser`），写入 `browser_unavailable`（复用 `attempts.browser_strategy`）与 `partial_text`（保留 JS 壳正文）等结构化状态码，记录本机 CDP 复用 `fetch_strategy: "attach"` 与 `captured_html` 重试 `fetch_strategy: "builtin_browser"`，并新增 `POST /api/jobs/{job_id}/items/{item_id}/attempts`（`features.fetch_attempt_report`，向后兼容 `FORMAT = 2`，TypeScript 侧可选）以持久化失败、超时或取消的内置浏览器尝试。
+- **统一失败原因分类、回退捕获协调器与 macOS 原生内联横幅**：新增统一失败原因分类器（`failure-cause.ts`）、按运行能力区分的恢复提示及按原因分组的批次失败筛选；新增串行 `RelayRun` 捕获协调器，为每次捕获配备 `AbortController` 并收敛至单个中性 `tone: "progress"` 进度槽（取消后立即停止且绝不回退服务端）；在 `mw_macos_app.m` 工具栏与 `WKWebView` 之间新增 32pt 原生内联状态/验证横幅以替代静默 `NSBeep()` 与无效网址静默丢弃（`OpenRelay` 支持可选第 4 参数 `reason="verification_required"`），并新增 `capabilities.access.auth_required` 在 `--no-auth` 下隐藏「访问令牌」。
+- **轻量 `markitai-vision` crate、ZIP 预检与工作台自动化门禁**：拆分轻量 `markitai-vision` 工作区 crate，使 macOS wheel 构建 `markitai-vision-reader` 时仅编译约 30 个 crate 而非重编 411 个；在 `update::install` 中新增 ZIP `O(1)` 入口上限预检；新增并扩展工作台自动化校验脚本（`check-copy.mjs`、`check-test-style.mjs`、含无用类/断点/容器检查的 `check-css-scale.mjs` 与 145 对 `check-contrast.mjs`）。
+
+### 变更
+
+- **任务详情、批次排查与选项交互精简**：精简任务「详情」页并按结果形态呈现「抓取方式」（单步直连 `static` 显示纯文本，多步回退直接在「抓取方式」行内以单行不换行的方式内联展示回退轨迹——前置失败步骤与精简原因 `→` 胜出策略，失败条目在行内显示精简状态并在诊断区内联展示完整尝试链，旧服务端/历史记录自动降级读取 `fetch_chain` 或 frontmatter）；移除任务「详情」页中重复的结果摘录，未请求或未运行 LLM 时省略费用指标，单文件输出不再显示 `.zip` 下载，单标签失败条目采用紧凑贴顶高度，统一批次/总览排查视图（严格区分 `skipped ≠ done` 并移出「有提示」，按原因分组筛选失败项并展示 URL 抓取方式分布），按任务重命名「选项」分组并折叠 CLI 命令区，将版本/构建/更新状态合并为侧栏底部单个按钮。
+- **按用途归类的系统设置 → 配置与内置浏览器偏好**：将**系统设置 → 配置**拆分为按用途归类的**网页抓取**、**内置浏览器**、**网页剪藏**卡片，纯布尔项统一使用 `<Switch>`、多态 `<Choice>` 遵循「关闭居左」、只读保留旧版 CLI `ask`、隐藏 `config.json` 绝对路径并采用紧凑自适应编辑器，配置页顶栏提供安全的**恢复默认**（覆盖 `macAuthAck` 与桌面端偏好并在存在未保存/无效 JSON 草稿时阻止重置）；将**内置浏览器自动回退**开关（`relayAutoFallback`，经 `NSUserDefaults` `MarkitaiRelayAutoFallback` / `localStorage` `markitai.relay.auto_fallback` 持久化）归入**系统设置 → 配置 → 内置浏览器**，无已保存站点会话时隐藏空态占位；收敛为单一 `760px` 断点（仅叶容器使用 `container-type`）并统一 `LayerStack` 弹层与 `Escape` 仲裁。
+- **GitHub Actions CI 调优与基准文档刷新**：全面调优 GitHub Actions（`desktop-web.yml` 非发版 push 无 LTO 快速构建与并发组隔离、`website-check.yml` 路径收窄与 debug 二进制缓存、`check.yml` 纯 Rust vendor 缓存键 + 旧缓存自动修剪 + `intel-lint` 解耦 + `hash:1/2` 分片 + PR 纯文档收窄、Windows Defender 排除、`smoke_sdist` 快速构建、`test_web_dist.py` CI fail-closed、`release.yml` 仅干跑 `skip_tests` 与 `native.yml` 绑定/MSRV 触发）；同步基于 `v2.13.0`（`558ca3cf`）刷新全部 10 篇中英文基准测试文档与图表。
+
+### 修复
+
+- **macOS 回退生命周期、Chrome Cookie 导入与本机浏览器探测**：全量透传 `navGen` 并在关闭时立即递增失效与去重、校验 `CloseRelay` `operationId`、地址栏手动导航自动解绑 `retry` 身份并移除旧 `markitai:relay-pane` 事件；Chrome Cookie 导入（`mw_macos_cookies.m`）取消站点列表 64 条静默截断，改为显式返回 `maxDomains: 64` 与 `too_many_domains` 错误；`fetch.playwright.attach` 为 `off` 时 `browser::status()` 跳过本机浏览器探测；全量补齐 WebKit 输入法 `isComposing || keyCode === 229` 保护。
+- **测试确定性与子进程泄漏清理**：加固剩余墙钟与 Windows tick 时序单测（含限定 `workbench.test.ts` 中 Windows 高亮缩放校准边界并提高 Bun 测试超时），并消除 3 个 macOS `ocr::reader` 子进程 `LEAK` 警告。
+
 ## [2.12.0] - 2026-12-25
 
 全面升级 HTML、PDF、Office、EPUB、邮件、Apple Numbers、Notebook、标记语言与本地 OCR 的抽取质量与安全边界，增强工作台 Callout、任务列表与表格渲染，上线覆盖五大格式套件的 10 篇中英文公开基准测试文档与图表，并完成 Rust 与前端依赖整体升级。

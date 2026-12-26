@@ -11,7 +11,7 @@ Markitai 以纯 Rust 原生转换 9 种 Office、OpenDocument 与 RTF 格式（`
 ## 先看结论 {#key-takeaways}
 
 - **9 种格式 `263` 份文档零报错：** 唯一在标准套件（`76`）、`SpreadsheetBench V2`（`60`）与 `jgm/pandoc` 压力套件（`127`）上实现 `0` 报错、`0` 崩溃的工具；`anydoc-stock` 与 `kreuzberg` 在 `3/3` 旧版 `.doc` 均失败，`kreuzberg` 在 DOCX 报错 `1/82`。
-- **`6.1–9.0 ms` 基准驱动冷启动（`11–15 MiB` 峰值 RSS）：** 原生 Rust 驱动比 `kreuzberg` 快 `5.8×–8.3×`，比 `markitdown` 快 `46×`，比 `docling`（`1,325–1,371 ms`）快 `148×–183×`。
+- **`6.0–9.1 ms` 基准驱动冷启动（`11–15 MiB` 峰值 RSS）：** 原生 Rust 驱动比 `kreuzberg` 快 `5.7×–8.4×`，比 `markitdown` 快 `45×–48×`，比 `docling`（`1,307–1,340 ms`）快 `144×–183×`。
 - **显示精度舍入与原始浮点数的取舍：** Excel 显示格式使 Markitai 原始 `SpreadsheetBench V2` F1（**0.642**）低于 `kreuzberg`（`0.819`），但缓存工作簿文本召回达 `1.0000`，一对一匹配召回率达 `0.9856`（`n=29`）。
 
 ## 快速对比 {#at-a-glance}
@@ -38,7 +38,7 @@ Markitai 以纯 Rust 原生转换 9 种 Office、OpenDocument 与 RTF 格式（`
 
 <BenchmarkChart id="office-cold-start" />
 
-库调用热态耗时中位数在标准套件为 `0.09–1.55 ms`，在 `SpreadsheetBench V2` 为 `0.65 ms`（`p95 43.3 ms`），工作进程峰值 RSS `110.9 MiB`（对比 `kreuzberg` `1.67 ms` / `p95 33.2 ms` / `112.3 MiB` 与 `docling` `9.47 ms` / `p95 590.8 ms` / `586.0 MiB`）；另见[转换性能](./performance.md)。
+库调用热态耗时中位数在标准套件为 `0.09–1.54 ms`，在 `SpreadsheetBench V2` 为 `0.65 ms`（`p95 43.2 ms`），工作进程峰值 RSS `110.7 MiB`（对比 `kreuzberg` `1.64 ms` / `p95 33.3 ms` / `118.8 MiB` 与 `docling` `9.30 ms` / `p95 575.9 ms` / `585.8 MiB`）；另见[转换性能](./performance.md)。
 
 <a id="canonical-overview"></a><a id="canonical-suite"></a>
 
@@ -46,7 +46,7 @@ Markitai 以纯 Rust 原生转换 9 种 Office、OpenDocument 与 RTF 格式（`
 
 <BenchmarkChart id="office-meta-delta" />
 
-在全部 `9` 种标准格式（`76` 份样本）上，Markitai 在 `DOCX`/`ODT`/`ODP`/`RTF`/`DOC`/`XLS` 均达 `1.000` S3-F1，`ODS` 为 `0.892`，OOXML/ODF/RTF 标题与作者元数据精确命中 `70/70`（`100.0%`），Excel 单元格超链接召回 `1.000`（同类均为 `0.000`）；`anydoc-stock` 因省略幻灯片批注、单工作表标题与超链接，在标准 `PPTX`（`0.939` 对 `0.925`）与 `XLSX`（`0.940` 对 `0.924`）上原始 S3-F1 略高。
+在全部 `9` 种标准格式（`76` 份样本）上，Markitai 在 `DOCX`/`ODT`/`ODP`/`RTF`/`DOC`/`XLS` 均达 `1.000` S3-F1，`ODS` 为 `0.892`，OOXML/ODF/RTF 标题与作者元数据精确命中 `70/70`（`100.0%`），Excel 单元格超链接召回 `1.000`（同类均为 `0.000`）；`anydoc-stock` 因省略幻灯片批注、单工作表标题与超链接，在标准 `PPTX`（`0.939` 对 `0.925`）与 `XLSX`（`0.940` 对 `0.924`）上原始 S3-F1 略高。相比同场配对的 `v2.12.0`（`4e8ea104`），`v2.13.0`（`558ca3cf`）在全部 `263` 份文档上实现 `0` 差异，配对单文档中位耗时比为 `0.995×`（全集热态总耗时 `617.86 → 619.22 ms`）。
 
 ## 该选哪款工具？ {#which-tool}
 
@@ -76,8 +76,8 @@ Markitai 以纯 Rust 原生转换 9 种 Office、OpenDocument 与 RTF 格式（`
 - **Pandoc 运行与许可。** 仅限本地 GPL-2.0+ 对照；因 `pypandoc-binary 1.17` 附带 x86_64 macOS 二进制，评测将 `PYPANDOC_PANDOC` 指向官方 arm64 `pandoc 3.15`。
 - **旧版 DOC 样本。** macOS `textutil` 导出 `canon_doc_02_textedit_table_links.doc` 时移除了 `<a href>` URL 字节（`Link-R = 0.000` 源于导出器）；真实 Word 97 `HYPERLINK` 域与 `Data` 流超链接由 `vendor/anydoc` 单元测试覆盖。
 - **隐藏内容策略。** Markitai 跳过 Word `w:vanish`、ODT 隐藏文本与 `tracked_del`，保留 `tracked_ins`，对隐藏幻灯片、批注与非缓存隐藏工作表/行发出警告后保留，并对已确认的 `veryHidden` 插件 XML 缓存（`__FDSCACHE__`、`XLinkMeta`）告警跳过。
-- **指标与回退。** 采用 CJK 感知 NFKC 3-shingle F1（`S3-F1`）、工作表完整度（`Sec-Comp`）、文本词召回与归一化精确元数据；相比 `84fdad67`，标准套件热态中位耗时增加 `+0.002–0.042 ms`（Pandoc DOCX `+0.014 ms`、`.doc` `-0.021 ms`、`SpreadsheetBench V2` `-0.004 ms`），DOCX/PPTX/XLSX/RTF 驱动冷启动增加 `+0.26–1.23 ms`，ODT 缩短 `-0.31 ms`。
-- **工具版本。** Rust（`rustc 1.100.1`）：`markitai`（`a26c00f4`、`84fdad67`）、`anydoc-stock 0.2.4`。Python（`3.13.18`）/ Haskell：`kreuzberg 4.10.4`、`markitdown 0.1.10`、`docling 2.159.2`、`mammoth 1.13.1` + `markdownify 1.2.4`、`pypandoc-binary 1.17` + `pandoc 3.15`。
+- **指标与回退。** 采用 CJK 感知 NFKC 3-shingle F1（`S3-F1`）、工作表完整度（`Sec-Comp`）、文本词召回与归一化精确元数据；相比同场配对的 `v2.12.0`（`4e8ea104`），`v2.13.0`（`558ca3cf`）实现 `0/263` 输出差异与 `0.995×` 配对单文档中位耗时（热态总耗时 `617.86 → 619.22 ms`；驱动冷启动 p50：DOCX `8.35 → 9.08 ms`、PPTX `6.76 → 7.16 ms`、XLSX `7.57 → 7.46 ms`、ODT `7.06 → 6.22 ms`、RTF `6.05 → 5.98 ms`）。上图中历史 `84fdad67` 对比为跨会话历史基线（`‡`）。
+- **工具版本。** Rust（`rustc 1.100.1`）：`markitai`（`558ca3cf`，同场配对 `v2.12.0` `4e8ea104`；跨会话 `84fdad67`‡）、`anydoc-stock 0.2.4`。Python（`3.13.18`）/ Haskell：`kreuzberg 4.10.4`、`markitdown 0.1.10`、`docling 2.159.2`、`mammoth 1.13.1` + `markdownify 1.2.4`、`pypandoc-binary 1.17` + `pandoc 3.15`。
 
 </details>
 
@@ -97,12 +97,12 @@ cargo test -p markitai-core --locked office_structural_gate
 | `jgm/pandoc` 压力套件（`n=127`） | `github.com/jgm/pandoc`（`82` DOCX + `45` ODT） | `94dc4a9f4f27` | GPL-2.0+（仅本地） | `66b00bb2cb21c7c1`（参考） |
 
 ```text
-markitai_after_commit:   a26c00f4baf2acc4bc6522405bed1cdb563d7df7
-markitai_before_commit:  84fdad67aee8d6977b55ca2f0adc494684ef12ba
-markitai_after_binary:   199f9af786e50b26af7f2192e05ba4aa01883bd10f3714121c9292415221d3b7
-markitai_before_binary:  1d723fae540cec36a888e628342afa169329421d3e5f66b2c0af77945f13287e
+markitai_after_commit:   558ca3cf6934e6b080ac0034694d31bdd97cd916
+markitai_before_commit:  4e8ea104f01350c7a6bb4c23b87a9f9ab6a357e5
+markitai_after_binary:   be8d2736e2c6de067c057dbba2a6652c18d19b9e53616133496f51e4f4c8c083
+markitai_before_binary:  67ce1e940390d1e3afb26560f3c30857fda26ca7f3fef74b462b35071326edc6
 anydoc_stock_binary:     07bc1a15ad30671ea3493bef9e92dac21647d6f66c8782fa07bd19b62f30235d
-cargo_lock_sha256:       7fc57a9facb8bc3ce3e5743c73bc0d9c8cf9bc9f8dd1a3beaaf1102d47196ef2
+cargo_lock_sha256:       d8c6f1c682514281aefaf9892de921af182b8c201db201cd393cec59ab1ebacb
 scorer_binary_sha256:    ef028b6550d95f3956f631e30279904ebf871f57e68de649bf239e2b08bf7d65
 corpus_manifest_sha256:  a6886bb1b3560a22bb6d1f1b649307aa18dc7ba817b2f7e95713ceabffc72d10
 ```

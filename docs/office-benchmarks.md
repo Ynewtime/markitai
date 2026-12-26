@@ -11,7 +11,7 @@ Markitai converts 9 Office, OpenDocument, and RTF formats (`DOCX`, `PPTX`, `XLSX
 ## Key takeaways {#key-takeaways}
 
 - **Zero errors across all `263` documents and `9` formats:** Only tool with `0` errors and `0` panics across Canonical (`76`), `SpreadsheetBench V2` (`60`), and `jgm/pandoc` Torture (`127`), whereas `anydoc-stock` and `kreuzberg` fail `3/3` legacy `.doc` files and `kreuzberg` errors on `1/82` DOCX files.
-- **`6.1–9.0 ms` cold benchmark-driver startup (`11–15 MiB` RSS):** The native Rust driver runs `5.8×–8.3×` faster than `kreuzberg`, `46×` faster than `markitdown`, and `148×–183×` faster than `docling` (`1,325–1,371 ms`).
+- **`6.0–9.1 ms` cold benchmark-driver startup (`11–15 MiB` RSS):** The native Rust driver runs `5.7×–8.4×` faster than `kreuzberg`, `45×–48×` faster than `markitdown`, and `144×–183×` faster than `docling` (`1,307–1,340 ms`).
 - **Display rounding trades against raw-float scoring:** Excel display formatting lowers Markitai's raw `SpreadsheetBench V2` F1 (**0.642** vs. `kreuzberg` `0.819`), while cached-workbook text recall reaches `1.0000` and consuming 1:1 numeric recall reaches `0.9856` (`n=29`).
 
 ## At a glance {#at-a-glance}
@@ -38,7 +38,7 @@ Markitai converts 9 Office, OpenDocument, and RTF formats (`DOCX`, `PPTX`, `XLSX
 
 <BenchmarkChart id="office-cold-start" />
 
-Warm library medians are `0.09–1.55 ms` across canonical formats and `0.65 ms` (`p95 43.3 ms`) on `SpreadsheetBench V2` at `110.9 MiB` worker RSS (vs. `kreuzberg` `1.67 ms` / `p95 33.2 ms` / `112.3 MiB` and `docling` `9.47 ms` / `p95 590.8 ms` / `586.0 MiB`); see [Conversion performance](./performance.md).
+Warm library medians are `0.09–1.54 ms` across canonical formats and `0.65 ms` (`p95 43.2 ms`) on `SpreadsheetBench V2` at `110.7 MiB` worker RSS (vs. `kreuzberg` `1.64 ms` / `p95 33.3 ms` / `118.8 MiB` and `docling` `9.30 ms` / `p95 575.9 ms` / `585.8 MiB`); see [Conversion performance](./performance.md).
 
 <a id="canonical-overview"></a><a id="canonical-suite"></a>
 
@@ -46,7 +46,7 @@ Warm library medians are `0.09–1.55 ms` across canonical formats and `0.65 ms`
 
 <BenchmarkChart id="office-meta-delta" />
 
-Across all `9` canonical formats (`76` fixtures), Markitai reaches `1.000` S3-F1 on `DOCX`/`ODT`/`ODP`/`RTF`/`DOC`/`XLS`, `0.892` on `ODS`, `70/70` (`100.0%`) Title/Author metadata across OOXML/ODF/RTF, and `1.000` Excel hyperlink recall (peers `0.000`), while `anydoc-stock` scores slightly higher raw S3-F1 on `PPTX` (`0.939` vs. `0.925`) and `XLSX` (`0.940` vs. `0.924`) by omitting slide comments, single-sheet headings, and hyperlinks.
+Across all `9` canonical formats (`76` fixtures), Markitai reaches `1.000` S3-F1 on `DOCX`/`ODT`/`ODP`/`RTF`/`DOC`/`XLS`, `0.892` on `ODS`, `70/70` (`100.0%`) Title/Author metadata across OOXML/ODF/RTF, and `1.000` Excel hyperlink recall (peers `0.000`), while `anydoc-stock` scores slightly higher raw S3-F1 on `PPTX` (`0.939` vs. `0.925`) and `XLSX` (`0.940` vs. `0.924`) by omitting slide comments, single-sheet headings, and hyperlinks. Versus in-session paired `v2.12.0` (`4e8ea104`), `v2.13.0` (`558ca3cf`) has `0/263` markdown diffs and a `0.995×` matched per-doc median latency ratio (`617.86 → 619.22 ms` total warm sum).
 
 ## Which tool? {#which-tool}
 
@@ -76,8 +76,8 @@ Across all `9` canonical formats (`76` fixtures), Markitai reaches `1.000` S3-F1
 - **Pandoc runtime and license.** GPL-2.0+ local peer only; worker points `PYPANDOC_PANDOC` to official arm64 `pandoc 3.15` because `pypandoc-binary 1.17` bundled an x86_64 macOS executable.
 - **Legacy DOC.** macOS `textutil` stripped `<a href>` URL bytes from `canon_doc_02_textedit_table_links.doc` (`Link-R = 0.000` reflects the exporter); real Word 97 `HYPERLINK` fields and `Data`-stream records are exercised by `vendor/anydoc` unit tests.
 - **Hidden content.** Markitai skips Word `w:vanish`, ODT hidden text, and `tracked_del`, retains `tracked_ins`, emits hidden slides, slide comments, and non-cache hidden sheets/rows with warnings, and skips verified `veryHidden` add-in XML caches (`__FDSCACHE__`, `XLinkMeta`) with warnings.
-- **Scoring and regressions.** CJK-aware NFKC 3-shingle F1 (`S3-F1`), sheet completeness (`Sec-Comp`), text-word recall, and normalized exact metadata; versus `84fdad67`, canonical warm medians added `+0.002–0.042 ms` (Pandoc DOCX `+0.014 ms`, `.doc` `-0.021 ms`, `SpreadsheetBench V2` `-0.004 ms`) and cold driver medians added `+0.26–1.23 ms` on DOCX/PPTX/XLSX/RTF while improving `-0.31 ms` on ODT.
-- **Tool versions.** Rust (`rustc 1.100.1`): `markitai` (`a26c00f4`, `84fdad67`), `anydoc-stock 0.2.4`. Python (`3.13.18`) / Haskell: `kreuzberg 4.10.4`, `markitdown 0.1.10`, `docling 2.159.2`, `mammoth 1.13.1` + `markdownify 1.2.4`, `pypandoc-binary 1.17` + `pandoc 3.15`.
+- **Scoring and regressions.** CJK-aware NFKC 3-shingle F1 (`S3-F1`), sheet completeness (`Sec-Comp`), text-word recall, and normalized exact metadata; versus in-session paired `v2.12.0` (`4e8ea104`), `v2.13.0` (`558ca3cf`) has `0/263` output diffs and `0.995×` matched median warm latency (`617.86 → 619.22 ms` warm sum; cold driver p50 `8.35 → 9.08 ms` DOCX, `6.76 → 7.16 ms` PPTX, `7.57 → 7.46 ms` XLSX, `7.06 → 6.22 ms` ODT, `6.05 → 5.98 ms` RTF). Historical `84fdad67` comparisons in the chart above are cross-session (`‡`).
+- **Tool versions.** Rust (`rustc 1.100.1`): `markitai` (`558ca3cf`, paired `v2.12.0` `4e8ea104`; cross-session `84fdad67`‡), `anydoc-stock 0.2.4`. Python (`3.13.18`) / Haskell: `kreuzberg 4.10.4`, `markitdown 0.1.10`, `docling 2.159.2`, `mammoth 1.13.1` + `markdownify 1.2.4`, `pypandoc-binary 1.17` + `pandoc 3.15`.
 
 </details>
 
@@ -97,12 +97,12 @@ cargo test -p markitai-core --locked office_structural_gate
 | `jgm/pandoc` Torture (`n=127`) | `github.com/jgm/pandoc` (`82` DOCX + `45` ODT) | `94dc4a9f4f27` | GPL-2.0+ (local only) | `66b00bb2cb21c7c1` (GT) |
 
 ```text
-markitai_after_commit:   a26c00f4baf2acc4bc6522405bed1cdb563d7df7
-markitai_before_commit:  84fdad67aee8d6977b55ca2f0adc494684ef12ba
-markitai_after_binary:   199f9af786e50b26af7f2192e05ba4aa01883bd10f3714121c9292415221d3b7
-markitai_before_binary:  1d723fae540cec36a888e628342afa169329421d3e5f66b2c0af77945f13287e
+markitai_after_commit:   558ca3cf6934e6b080ac0034694d31bdd97cd916
+markitai_before_commit:  4e8ea104f01350c7a6bb4c23b87a9f9ab6a357e5
+markitai_after_binary:   be8d2736e2c6de067c057dbba2a6652c18d19b9e53616133496f51e4f4c8c083
+markitai_before_binary:  67ce1e940390d1e3afb26560f3c30857fda26ca7f3fef74b462b35071326edc6
 anydoc_stock_binary:     07bc1a15ad30671ea3493bef9e92dac21647d6f66c8782fa07bd19b62f30235d
-cargo_lock_sha256:       7fc57a9facb8bc3ce3e5743c73bc0d9c8cf9bc9f8dd1a3beaaf1102d47196ef2
+cargo_lock_sha256:       d8c6f1c682514281aefaf9892de921af182b8c201db201cd393cec59ab1ebacb
 scorer_binary_sha256:    ef028b6550d95f3956f631e30279904ebf871f57e68de649bf239e2b08bf7d65
 corpus_manifest_sha256:  a6886bb1b3560a22bb6d1f1b649307aa18dc7ba817b2f7e95713ceabffc72d10
 ```

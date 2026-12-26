@@ -11,7 +11,7 @@ Markitai converts saved HTML into Markdown natively in Rust without a browser, L
 ## Key takeaways {#key-takeaways}
 
 - **Highest content retention on WebMainBench (`n=545`):** Markitai keeps **96.3%** of reference text and `95.1%` near article endings, with only `2.4%` low-coverage pages (vs. `9.5%–13.8%` for peers).
-- **Sub-millisecond to `1 ms` warm speed with top technical fidelity:** Median latency is **1.00 ms/page** (`92.0 MiB/s`, `89.1 MiB` RSS) alongside top code (`0.873`) and math (`0.820`) similarity on WebMainBench.
+- **Sub-millisecond to `1 ms` warm speed with top technical fidelity:** Median latency is **1.00 ms/page** (`90.2 MiB/s`, `87.2 MiB` RSS) alongside top code (`0.873`) and math (`0.820`) similarity on WebMainBench.
 - **Clear clutter trade-off on news and blogs:** Markitai trails aggressive cleaners on AEB precision (**0.820** vs. `0.902–0.904` for Trafilatura, Readability, and `dom-smoothie`) and WCXB boilerplate exclusion (`0.858` vs. `0.923–0.924`).
 
 ## At a glance {#at-a-glance}
@@ -40,15 +40,15 @@ Independent WebMainBench denominators: body `545`, endings `544`, code `91`, mat
 
 | Tool | Median ms ↓ | p95 ms ↓ | MiB/s ↑ | Peak RSS MiB ↓ |
 |---|---:|---:|---:|---:|
-| **Markitai** | **1.00** | **4.00** | **92.0** | 89.1 |
-| Defuddle | 32.09 | 137.48 | 2.8 | 825.0 |
-| `dom-smoothie` | 1.15 | 5.07 | 76.6 | **73.4** |
-| Readability | 6.06 | 38.17 | 10.4 | 674.4 |
-| `rs-trafilatura` | 6.24 | 27.45 | 13.3 | 317.3 |
-| Trafilatura | 10.24 | 48.97 | 7.7 | 297.6 |
-| Webxtract | 2.25 | 9.42 | 40.6 | 377.4 |
+| **Markitai** | **1.00** | **4.08** | **90.2** | 87.2 |
+| Defuddle | 30.48 | 132.23 | 3.0 | 830.2 |
+| `dom-smoothie` | 1.16 | 5.13 | 76.1 | **74.3** |
+| Readability | 6.06 | 36.89 | 10.6 | 894.5 |
+| `rs-trafilatura` | 6.18 | 27.29 | 13.3 | 316.4 |
+| Trafilatura | 10.45 | 48.46 | 7.7 | 295.0 |
+| Webxtract | 2.22 | 8.90 | 40.9 | 376.3 |
 
-Measured on WebMainBench (`n=545`; Defuddle timed `544/545` due to one extraction error). On WCXB (`n=511`), Markitai runs at `1.09 ms` p50 (`63.1 MiB/s`, `24.2 MiB` RSS). For CLI concurrency, caching, and browser fallback, see [Conversion performance](./performance.md).
+Measured on WebMainBench (`n=545`; Defuddle timed `544/545` due to one extraction error). On WCXB (`n=511`), Markitai runs at `1.09 ms` p50 (`62.3 MiB/s`, `20.8 MiB` RSS). For CLI concurrency, caching, and browser fallback, see [Conversion performance](./performance.md).
 
 <a id="metadata"></a>
 
@@ -56,7 +56,7 @@ Measured on WebMainBench (`n=545`; Defuddle timed `544/545` due to one extractio
 
 <BenchmarkChart id="html-meta-delta" />
 
-Versus `v2.11.0` (`afa7a161`), WCXB metadata rose `+17.0` to `+27.2pp`, WebMainBench language rose `0.0% → 66.1%`, and primary-corpus errors fell `6 → 4` with zero lost headings or code/table/formula blocks. Trade-offs: uncredited-author emissions rose `0.0% → 0.8%` (`2/256` consensus-filtered; `2.1%`, `6/291` HTML-meta-only, vs. `9.0%–16.8%` / `14.1%–25.8%` for peers), two pages lost `>=5pp` recall, and small `defuddle_250` fixtures added `+0.006 ms` matched median (`0.08 → 0.09 ms`).
+Versus in-session paired `v2.12.0` (`4e8ea104`), `v2.13.0` (`558ca3cf`) matches byte-for-byte across all `1,672` pages (`0` markdown and `0` metadata diffs) with combined 5-primary-corpus wall time `2,041.0 → 2,035.3 ms` (`0.997×`). Versus cross-session historical `v2.11.0` (`afa7a161`‡), WCXB metadata rose `+17.0` to `+27.2pp`, WebMainBench language rose `0.0% → 66.1%`, and primary-corpus errors fell `6 → 4` with zero lost headings or code/table/formula blocks; trade-offs remain `0.0% → 0.8%` strict uncredited-author emissions (`2/256` consensus-filtered; `2.1%`, `6/291` HTML-meta-only, vs. `9.0%–16.8%` / `14.1%–25.8%` for peers).
 
 ## Which tool? {#which-tool}
 
@@ -75,10 +75,10 @@ Versus `v2.11.0` (`afa7a161`), WCXB metadata rose `+17.0` to `+27.2pp`, WebMainB
 <summary>Measurement protocol, fairness and dataset caveats</summary>
 
 - **Execution.** Warm persistent library workers (`default-features=false`), single thread, 3 interleaved rounds, warmup `30`, seed `42`, `30.0 s` deadline, `TZ=UTC`, isolated `HOME`/`MARKITAI_HOME`, `Darwin arm64`, `rustc 1.100.1`, Node `v26.15.1`, Python `3.13.18`. Persistent workers omit process startup, favoring Node and Python peers over single-shot CLI runs.
-- **Configurations.** Rust: `markitai` (`a26c00f4`, `afa7a161`), `dom_smoothie 0.20.0` + `htmd 0.8.1` (`0` fallbacks), `rs-trafilatura 0.2.2` (`include_comments=false`, plain-text fallbacks `14/14/4/3/3/0` across WMB/WCXB/Defuddle/Readability/AEB/`modern_diag`). Node ESM: `webxtract 0.0.6` (`69222b91`), `defuddle 0.19.13` + `linkedom 0.18.15`, `@mozilla/readability 0.6.0` + `turndown 7.2.5` + `gfm 1.0.2` (`stock-linkedom`, `stock-jsdom 26.1.0`, `tuned-linkedom` with `keepClasses` and custom code/table rules). Python: `trafilatura 2.4.0` (`include_comments=True`).
+- **Configurations.** Rust: `markitai` (`558ca3cf`, paired `v2.12.0` `4e8ea104`; cross-session `v2.11.0` `afa7a161`‡), `dom_smoothie 0.20.0` + `htmd 0.8.1` (`0` fallbacks), `rs-trafilatura 0.2.2` (`include_comments=false`, plain-text fallbacks `14/14/4/3/3/0` across WMB/WCXB/Defuddle/Readability/AEB/`modern_diag`). Node ESM: `webxtract 0.0.6` (`69222b91`), `defuddle 0.19.13` + `linkedom 0.18.15`, `@mozilla/readability 0.6.0` + `turndown 7.2.5` + `gfm 1.0.2` (`stock-linkedom`, `stock-jsdom 26.1.0`, `tuned-linkedom` with `keepClasses` and custom code/table rules). Python: `trafilatura 2.4.0` (`include_comments=True`).
 - **Scoring.** CJK-aware NFKC 3-token multiset precision/recall/F1; ending recall covers the final 20% (`>=15` GT tokens); errors score `0.0`; failed timings are excluded from latency. Code and formula use banded Levenshtein similarity; `Tbl-Cell`/`Tbl-Struct` measure cell-token F1 and `(row, col)` layout alignment.
 - **Independent reference.** WebMainBench (`545` pages, Apache-2.0 annotations) uses human/LLM-curated Markdown independent of every tested extractor.
-- **WCXB exposure.** Post-`v2.11.0` Markitai development inspected `wcxb_test` failure clusters, so `a26c00f4` results are development-exposed (the `v2.11.0` baseline predates inspection). WCXB (`CC-BY-4.0`) shares an author with `rs-trafilatura`, and `504/511` references carry `rs-trafilatura-draft` markers.
+- **WCXB exposure.** Post-`v2.11.0` Markitai development inspected `wcxb_test` failure clusters, so `558ca3cf` and `v2.12.0` results are development-exposed (the `v2.11.0` baseline predates inspection). WCXB (`CC-BY-4.0`) shares an author with `rs-trafilatura`, and `504/511` references carry `rs-trafilatura-draft` markers.
 - **Empty references.** Six shell pages are excluded from the `505`-page WCXB body macro: Markitai returned `1/6` clean abstention, `3/6` errors (`0` credit), and `2/6` non-empty outputs (vs. `3/6` clean for `defuddle`, `2/6` for `trafilatura-py`/`webxtract`/`readability-*`, `0/6` for `rs-trafilatura`/`dom-smoothie`).
 - **Clutter.** Markitai trails the strongest independent peers on AEB precision (`0.820` vs. `0.902–0.904`) and WCXB unwanted-snippet exclusion (`0.858` vs. `0.923–0.924`).
 - **False authors.** Of `323` null-author WCXB pages, `67` have explicit HTML author metadata (`32`) or `>=3`-tool-family consensus (`66`), leaving `256` strict-uncredited pages (`0.0% → 0.8%`, `2/256` for Markitai vs. `9.0%–16.8%` peers). HTML-meta-only filtering (`n=291`) gives `2.1%` (`6/291`) vs. `14.1%–25.8%` peers.
@@ -86,7 +86,7 @@ Versus `v2.11.0` (`afa7a161`), WCXB metadata rose `+17.0` to `+27.2pp`, WebMainB
 - **Readability.** `readability_130` uses Readability-generated references; `dom-smoothie` is a Readability port, and Webxtract v10.4 training includes `71/130` pages. Markitai S3-F1 `0.893 → 0.896`, lang `0.0% → 95.9%`.
 - **AEB.** `aeb_181` has `181/181` Webxtract v10.4 training overlap; Markitai S3-F1 `0.874 → 0.887` (`S3-R 0.988`).
 - **Diagnostic slice.** `modern_diag` reuses `50` primary-corpus pages plus `5` synthetic challenge pages (quality `n=50`, timing `n=55`, thin output `5/5` across all tools); never count it as an independent sixth corpus.
-- **Regressions.** Per-page recall drops `>=5pp` occurred on 2 primary-corpus pages (`webmainbench_545` `3d05a75c` formula `-0.095` and `readability_130` `social-buttons` `-0.194`), errors fell `6 → 4`, and only `defuddle_250` triggered the `>=3%` latency flag (`+11.4%` marginal / `+7.9%` matched, `+0.006 ms`).
+- **Regressions.** Versus paired `v2.12.0` (`4e8ea104`), all `1,672` pages have `0` quality/metadata diffs and `0` new errors; marginal p50 shifts on `readability_130` (`1.01 → 1.05 ms`, matched `+0.009 ms`, within `±0.06 ms` round spread) and `modern_diag` (`1.05 → 1.16 ms`, matched `+0.024 ms`, within `±0.20 ms` round spread) stay within run-to-run noise while WCXB improved `-0.031 ms` matched median. Versus cross-session `v2.11.0` (`afa7a161`‡), the prior 2 per-page recall drops `>=5pp` (`webmainbench_545` `3d05a75c` formula `-0.095` and `readability_130` `social-buttons` `-0.194`) are unchanged.
 
 </details>
 
@@ -112,10 +112,11 @@ cargo test -p markitai-core --release --locked html_perf_stress
 | `aeb_181` | `github.com/scrapinghub/article-extraction-benchmark` | `4a3bc979f76c` | `c70dfd16c3bd6b1f` |
 
 ```text
-markitai_after_commit:  a26c00f4baf2acc4bc6522405bed1cdb563d7df7
-markitai_before_commit: afa7a161ca529f9bde99a14324fe4654051bbe7d
-markitai_after_driver:  2c10db603a05b14e6684b38156dfd5ed433ef141ff19465d46172022c5feb310
-markitai_before_driver: c64cb177703c9ec75322854f6982f4398573cf3cdc6272cddd3b84df238de392
+markitai_after_commit:  558ca3cf6934e6b080ac0034694d31bdd97cd916
+markitai_before_commit: 4e8ea104f01350c7a6bb4c23b87a9f9ab6a357e5
+markitai_after_driver:  883d0614724c5281515d4125f3ca11bae5163bd0c40b071b05813809275cde8f
+markitai_before_driver: ada8608372732f69e6ea9c604854f058f8976969ab35d675b68bd0f4a0a9cdb8
+cargo_lock_sha256:      d8c6f1c682514281aefaf9892de921af182b8c201db201cd393cec59ab1ebacb
 scorer_sha256:          36b08d406cfac5bf9b1ca1d14c7df6836d4f68ff56bc3b3bc2c1eb95bff8efac
 corpus_manifest_sha256: 265b9060e47a8ca0a47b1fc29039ae635020ba9fe3e420a5dacb0c2e029c661a
 ```

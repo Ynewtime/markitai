@@ -10,9 +10,9 @@ Markitai converts EPUB, email (`.eml` and `.msg`), Apple `.numbers`, lightweight
 
 ## Key takeaways {#key-takeaways}
 
-- **Full valid EPUB coverage and reading order:** Markitai converts **42/42** valid EPUBs (`0.9694` Spine NID, `0.9300` S3-F1, `0.9940` OPF metadata) in `90.7 ms` total (`34×` faster than `pypandoc`, `9.5×` faster than `markitdown`).
-- **Fast Apple `.numbers` decoding with one known exception:** Markitai converts **92/93** valid workbooks (`4/4` directory packages, `52/52` merges) `15.5×` faster total (`138.1` vs. `2,139.4 ms`) and with `3.1×` lower RSS than `numbers-parser`, leaving `1` unsupported IWA fixture (`issue-32.numbers`).
-- **Clean output-level checks across email and structured files:** Markitai passes `12/12` synthetic `.eml`, `9/9` valid `.msg`, `6/6` markup canary checks, and **5/5** JSON/XML negative rejections (`0.024–0.113 ms` p50), scoped to rendered output rather than syscall tracing.
+- **Full valid EPUB coverage and reading order:** Markitai converts **42/42** valid EPUBs (`0.9694` Spine NID, `0.9300` S3-F1, `0.9940` OPF metadata) in `90.4 ms` total (`34×` faster than `pypandoc`, `9.5×` faster than `markitdown`).
+- **Fast Apple `.numbers` decoding with one known exception:** Markitai converts **92/93** valid workbooks (`4/4` directory packages, `52/52` merges) `15.7×` faster total (`135.5` vs. `2,132.3 ms`) and with `3.0×` lower RSS than `numbers-parser`, leaving `1` unsupported IWA fixture (`issue-32.numbers`).
+- **Clean output-level checks across email and structured files:** Markitai passes `12/12` synthetic `.eml`, `9/9` valid `.msg`, `6/6` markup canary checks, and **5/5** JSON/XML negative rejections (`0.027–0.116 ms` p50), scoped to rendered output rather than syscall tracing.
 
 ## At a glance {#at-a-glance}
 
@@ -31,10 +31,10 @@ Apple `.numbers` supports ZIP archives and directory packages, whereas `.pages` 
 | Format/tool | Header ↑ | Body ↑ | CID bound ↑ | Clean output ↑ | p50 ms ↓ |
 |---|---:|---:|---:|---:|---:|
 | EML · **Markitai** | **1.0000** | **1.0000** | **2/2** | **12/12** | **0.042** |
-| EML · `stdlib-email-html2text` | **1.0000** | 0.9583 | 1/2 | 10/12 | 0.359 |
-| MSG · **Markitai** | **1.0000** | **1.0000** | **2/2** | **9/9** | **0.113** |
-| MSG · `extract-msg` | 0.3448 | 0.6667 | 0/2 | 8/9 | 1.292 |
-| MSG · `markitdown` | 0.8966 | 0.2593 | 0/2 | 8/9 | 1.789 |
+| EML · `stdlib-email-html2text` | **1.0000** | 0.9583 | 1/2 | 10/12 | 0.361 |
+| MSG · **Markitai** | **1.0000** | **1.0000** | **2/2** | **9/9** | **0.116** |
+| MSG · `extract-msg` | 0.3448 | 0.6667 | 0/2 | 8/9 | 1.232 |
+| MSG · `markitdown` | 0.8966 | 0.2593 | 0/2 | 8/9 | 1.773 |
 
 Synthetic checks cover `12` `.eml` and `9` valid `.msg` fixtures (`+1` negative `.msg`: Markitai and `extract-msg` `1/1`, `markitdown` `0/1`); `.eml` p50 covers all `92` files (`8.6×` faster than stdlib). On the `80` SpamAssassin `easy_ham` emails, Markitai matches the stdlib reference at `0.9586` S3-F1.
 
@@ -44,14 +44,14 @@ Synthetic checks cover `12` `.eml` and `9` valid `.msg` fixtures (`+1` negative 
 
 | Format | Fixtures | Primary result | Output/negative check | p50 ms ↓ |
 |---|---:|---|---|---:|
-| `RST` | 6 | `0.8915` S3-F1 | `2/2` local inclusion canaries | 0.061 |
-| `Org` | 6 | `0.8222` S3-F1 | `2/2` inclusion/drawer clean | 0.057 |
-| `TeX` | 11 | `0.7215` S3-F1 | `2/2` local inclusion canaries | 0.065 |
-| `CSV/TSV` | 10 | `10/10` exact | Bounded parsing | 0.048 |
-| `IPYNB` | 7 | `1.0000` term recall | `1/1` ANSI/`\r` clean | 0.079 |
-| `JSON` | 7 | `5/5` valid exact | `2/2` depth-cap rejections | 0.039 |
-| `XML` | 7 | `4/4` valid exact | `3/3` XXE/depth rejections | 0.056 |
-| `TXT` | 11 | `11/11` exact | 8 charsets + BOM coverage | 0.024 |
+| `RST` | 6 | `0.8915` S3-F1 | `2/2` local inclusion canaries | 0.058 |
+| `Org` | 6 | `0.8222` S3-F1 | `2/2` inclusion/drawer clean | 0.054 |
+| `TeX` | 11 | `0.7215` S3-F1 | `2/2` local inclusion canaries | 0.064 |
+| `CSV/TSV` | 10 | `10/10` exact | Bounded parsing | 0.042 |
+| `IPYNB` | 7 | `1.0000` term recall | `1/1` ANSI/`\r` clean | 0.062 |
+| `JSON` | 7 | `5/5` valid exact | `2/2` depth-cap rejections | 0.033 |
+| `XML` | 7 | `4/4` valid exact | `3/3` XXE/depth rejections | 0.043 |
+| `TXT` | 11 | `11/11` exact | 8 charsets + BOM coverage | 0.027 |
 
 `pypandoc` generates the `RST`/`Org`/`TeX` references (leaking `1/2` RST local canaries and erring on `1/11` TeX files) and `nbconvert` generates the `IPYNB` reference (`0/1` ANSI clean), so treat both as self-generated ceilings rather than independent rankings.
 
@@ -75,8 +75,8 @@ Synthetic checks cover `12` `.eml` and `9` valid `.msg` fixtures (`+1` negative 
 <details>
 <summary>Measurement protocol, fairness and dataset caveats</summary>
 
-- **Execution.** Warm native Rust library (`default-features=false`), `rounds=3`, `warmup=2`, `TZ=UTC`, isolated `HOME`/`USERPROFILE`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR`, `Darwin arm64`, `rustc 1.100.1`, Python `3.13.18`: `markitai` (`a26c00f4`, `84fdad67`), `anydoc-stock 0.2.4`, `markitdown 0.1.10`, `pypandoc 1.17` + arm64 `pandoc 3.15`, `numbers-parser 4.23.2`, `extract-msg 0.59.0`, `nbconvert 7.18.0`, `docutils 0.23.2`, `html2text 2025.4.15`. See [Implemented readers](./formats.md#implemented-readers).
-- **EPUB.** Patched `anydoc 0.2.4` plus OPF metadata, `<rootfile>` filtering, and SVG spine support vs. unpatched `anydoc-stock 0.2.4` (`0.9694` vs. `0.9002` reading-order NID, `0.9300` vs. `0.8522` S3-F1, `0.9940` vs. `0.0000` OPF); stock retains a slight per-file median edge (`0.18` vs. `0.20 ms` p50) while Markitai finishes the 43-file suite faster total (`90.7` vs. `128.0 ms`).
+- **Execution.** Warm native Rust library (`default-features=false`), `rounds=3`, `warmup=2`, `TZ=UTC`, isolated `HOME`/`USERPROFILE`/`MARKITAI_HOME`/`XDG_*`/`TMPDIR`, `Darwin arm64`, `rustc 1.100.1`, Python `3.13.18`: `markitai` (`558ca3cf`, `84fdad67`), `anydoc-stock 0.2.4`, `markitdown 0.1.10`, `pypandoc 1.17` + arm64 `pandoc 3.15`, `numbers-parser 4.23.2`, `extract-msg 0.59.0`, `nbconvert 7.18.0`, `docutils 0.23.2`, `html2text 2025.4.15`. Cross-session (`‡`) parity check against `v2.12.0` (`a26c00f4`) confirms `0/317` output or metadata diffs. See [Implemented readers](./formats.md#implemented-readers).
+- **EPUB.** Patched `anydoc 0.2.4` plus OPF metadata, `<rootfile>` filtering, and SVG spine support vs. unpatched `anydoc-stock 0.2.4` (`0.9694` vs. `0.9002` reading-order NID, `0.9300` vs. `0.8522` S3-F1, `0.9940` vs. `0.0000` OPF); stock retains a slight per-file median edge (`0.17` vs. `0.19 ms` p50) while Markitai finishes the 43-file suite faster total (`90.4` vs. `125.7 ms`).
 - **Numbers.** `numbers-parser` generates its own reference (`93` valid + `14` negative); `Cell Exact` (`0.9464`) checks exact text while `Cell Equiv` (`0.9963`) checks numeric/date equivalence (Markitai outputs raw duration seconds rather than locale labels).
 - **Email references.** `12` synthetic `.eml` fixtures test header/body/CID/security rules; `80` SpamAssassin `easy_ham` emails measure similarity against Python stdlib; `.msg` covers `9` valid fixtures plus `1` negative.
 - **Email scorer.** `Header` checks case-insensitive substrings in Markdown and metadata; `Body` checks Markdown substrings; `CID bound` counts non-`cid:` Markdown image targets up to the expected count without validating exact asset-map associations.
@@ -84,7 +84,7 @@ Synthetic checks cover `12` `.eml` and `9` valid `.msg` fixtures (`+1` negative 
 - **Markup and notebooks.** `pypandoc` and `nbconvert` are self-generated reference ceilings (`docutils` scores `0.8706` on RST; `pypandoc` reaches `0.8788` on IPYNB; `markitdown` rejects `0/5` JSON/XML negative inputs).
 - **Licenses.** `pypandoc`/`pandoc` (GPL-2.0+) and `extract-msg`/`html2text` (GPL-3.0) are isolated local peers only, never shipped in Markitai.
 - **Negative fixtures.** Expected rejections (`12/14` `.numbers` incl. `numbers_invalid-missing`, `1/1` EPUB, `1/1` `.msg`, `2/2` JSON, `3/3` XML) are counted separately from unexpected valid-file errors.
-- **Performance.** Distinguishes per-file p50, total suite runtime, and peak RSS; versus `84fdad67`, larger suites stayed at `1.00×–1.01×` matched median (`epub`, `eml`, `numbers`), while sub-`0.1 ms` micro-fixtures (`org`, `tex`, `ipynb`, `json`) added `0.006–0.022 ms` (`1.11×–1.14×`) from richer table/drawer parsing. See [Conversion performance](./performance.md).
+- **Performance.** Distinguishes per-file p50, total suite runtime, and peak RSS; versus `84fdad67`, larger suites stayed at `0.98×–1.02×` matched median (`epub` `1.01×`, `eml` `0.98×`, `numbers` `1.02×`), while sub-`0.1 ms` micro-fixtures (`org`, `tex`, `txt`) added `0.001–0.018 ms` (`1.10×–1.27×`) from richer table/drawer parsing and microsecond scheduling variance. See [Conversion performance](./performance.md).
 
 </details>
 
@@ -107,12 +107,12 @@ cargo test -p markitai-core --locked markup_structured_gate
 | SpamAssassin `easy_ham` (`80`) | Apache SpamAssassin corpus | `2b7b65904bcfcc31` (tar SHA-256) | Apache-2.0 / Public |
 
 ```text
-markitai_after_commit:   a26c00f4baf2acc4bc6522405bed1cdb563d7df7
+markitai_after_commit:   558ca3cf6934e6b080ac0034694d31bdd97cd916
 markitai_before_commit:  84fdad67aee8d6977b55ca2f0adc494684ef12ba
-markitai_after_binary:   cdef1edb72a98517561e6f484128089bdc83e3ed6ea4ff50a0f476f3374fae1e
+markitai_after_binary:   89dd6a856f00152ae531f1e7e322edc83e6529db0bf678f931d27376e80bc75e
 markitai_before_binary:  8591df56227aac066e826c5a188d46d2f3b81a1c0bcef377110aa8f29c352569
 anydoc_stock_binary:     6a94e48a1dfc770ded912f1384b09ddfa3336b488339cc45a02e0d024fee820b
-cargo_lock_sha256:       7fc57a9facb8bc3ce3e5743c73bc0d9c8cf9bc9f8dd1a3beaaf1102d47196ef2
+cargo_lock_sha256:       d8c6f1c682514281aefaf9892de921af182b8c201db201cd393cec59ab1ebacb
 corpus_manifest_sha256:  9ab8eff96b2c0d56588e543460875a332d079b25ef90606230fa3870077c8a75
 ```
 
